@@ -96,7 +96,6 @@ impl WriteTable {
             maintenance: Mutex::new(MaintenanceState::default()),
             maintenance_scheduled: AtomicBool::new(false),
             maintenance_idle: watch::channel(true).0,
-            compaction_deferred: watch::channel(None).0,
             timer_done: watch::channel(true).0,
             index_scheduled: AtomicBool::new(false),
             index_stopped: AtomicBool::new(false),
@@ -643,8 +642,8 @@ impl WriteTable {
         checkpointing::request_build(&self.inner, false)
     }
 
-    /// Build a physical rewrite at fixed C. Publication uses the same owner as
-    /// flush. Disabling compaction leaves logical visibility unchanged.
+    /// Check immediately for structurally eligible maintenance at fixed C.
+    /// The ticket completes without a publication when no work qualifies.
     pub fn request_compaction(&self) -> Result<PendingCheckpointBuild, EngineError> {
         compaction::request(&self.inner, compaction::Request::Explicit)
     }

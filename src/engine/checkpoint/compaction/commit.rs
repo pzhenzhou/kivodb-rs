@@ -191,42 +191,56 @@ pub(crate) async fn prepare(
             }
         }
     }
-    let live_counts: Vec<_> = inputs.iter().map(|input| input.live()).collect();
-    let total: u128 = live_counts.iter().map(|count| u128::from(*count)).sum();
-    if inputs.len() > 1
-        && (total == 0
-            || live_counts
-                .iter()
-                .any(|count| u128::from(*count) * config.merge_base as u128 > total))
+    if outputs.len() > inputs.len()
+        || outputs
+            .windows(2)
+            .any(|pair| pair[0].0.max >= pair[1].0.min)
+        || (inputs.len() > 1 && !super::plan::balanced(&inputs, config.merge_base))
     {
         return Err(reject());
     }
-    if outputs.len() > inputs.len() {
-        return Err(reject());
-    }
-    // New deletes remain physically present in the outputs. Only capture's dead
-    // rows were removed, so D_new alone cannot supply strict progress.
-    let witness = candidate.inputs.iter().enumerate().any(|(index, _)| {
-        commit
-            .origins
-            .values()
-            .any(|origin| origin.input == index && !origin.deleted)
-            && inputs[index].live() > 0
-    });
-    // The caller verifies a specific live overlap witness below. This check
-    // only establishes whether any captured live rows remain.
-    // Outputs contain only fresh Base data. Revalidated input overrides are removed.
-    let consolidated = inputs
-        .iter()
-        .any(|i| i.state.patches().objects().next().is_some());
-    if capture_dead == 0 && outputs.len() == inputs.len() && !witness && !consolidated {
-        return Err(reject());
-    }
-    if candidate.reason == Reason::OpenFiles
-        && super::plan::gain(&live_inputs, &live_outputs, &candidate.reference)
-            < config.min_read_gain
-    {
-        return Err(reject());
+    // D_new stays physically present. It cannot supply a purge or improve
+    // the packing ratio. Reject a disappearing input before using its span.
+    match candidate.reason {
+        Reason::DeadRows if capture_dead > 0 && candidate.inputs[0].purge(config) => {}
+        Reason::SmallFiles
+            if super::plan::packing_gain(&inputs, outputs.len(), candidate.threshold, config)
+                .is_some() => {}
+        Reason::Overlap if inputs.len() == live_inputs.len() => {
+            let segments = super::fanout::scan(&files, config.max_boundaries)?;
+            let urgent = super::fanout::relieves_warning(&inputs, &segments, config.warn_fanout);
+            if !candidate.quiet && !urgent && !super::plan::homogeneous(&inputs, config) {
+                return Err(reject());
+            }
+            // Output files partition the sorted merge. Discount new tombstones
+            // from each coverage run without reading any row a second time.
+            let mut mass = super::fanout::Mass::default();
+            let mut runs = mapping.coverage.iter();
+            let mut run = runs.next();
+            let mut offset = 0;
+            for ((_, rows), deleted) in outputs.iter().zip(&commit.deleted) {
+                let mut pos = 0;
+                while pos < *rows {
+                    let &(end, count) = run.ok_or_else(reject)?;
+                    if end <= offset + pos {
+                        return Err(reject());
+                    }
+                    let stop = (end - offset).min(*rows);
+                    let removed = deleted.partition_point(|&n| n < stop)
+                        - deleted.partition_point(|&n| n < pos);
+                    mass.add((stop - pos - removed as u64) as f64, count);
+                    pos = stop;
+                    if end == offset + pos {
+                        run = runs.next();
+                    }
+                }
+                offset += rows;
+            }
+            if run.is_some() || mass.gain(candidate.threshold, urgent, config).is_none() {
+                return Err(reject());
+            }
+        }
+        _ => return Err(reject()),
     }
     if Instant::now() >= deadline {
         return Err(EngineError::MaintenanceDeadline {

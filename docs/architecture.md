@@ -169,6 +169,12 @@ one generation. JSON is restricted to small control metadata so pointers stay
 inspectable, while records, indexes, selections, Bloom filters, and results use
 binary formats. Object references pin immutable version, length, and digest.
 
+A same-`C` publication can change column storage while preserving Base
+file identities and row ordinals. This mode carries the exact directory
+forward without moving keys or pausing indexing. A physical rewrite
+publishes new PK locations with the relocated rows. See the
+[exact directory generation contract](write-path.md#exact-directory-generation-coverage).
+
 Queries pin one history, schema, generation, and required memory runs. Later
 checkpoints or drops never reclaim objects held by active readers. Garbage
 collection requires positive proof that no manifest, pending publication, or

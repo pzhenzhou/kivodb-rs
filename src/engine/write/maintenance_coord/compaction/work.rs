@@ -33,18 +33,32 @@ pub(super) async fn turn(
     input: checkpoint::build::Input,
     permit: OwnedSemaphorePermit,
 ) {
+    if table
+        .index_stopped
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        complete_check(table, Err(EngineError::Closed));
+        return;
+    }
     #[cfg(test)]
     table.service.executors.probe.record("compaction");
     let Ok(work) = compaction_work(table) else {
         mark_service_failed(&table.service);
         return;
     };
+    let ordinal = match super::compaction_lock(table) {
+        Ok(state) => state.building_ordinal(),
+        Err(error) => {
+            complete_check(table, Err(error));
+            return;
+        }
+    };
     let readers = {
         let Ok(mut state) = work.lock() else {
             mark_service_failed(&table.service);
             return;
         };
-        state.start_build()
+        state.start_build(ordinal)
     };
     let backend = match table.checkpoint.lock() {
         Ok(state) => match state.compaction_backend() {
@@ -93,7 +107,16 @@ pub(super) async fn turn(
         mark_service_failed(&table.service);
         return;
     };
-    state.complete_build(built);
+    if ordinal
+        && built.as_ref().is_err_and(|failure| {
+            matches!(failure.error, EngineError::CompactionNoBenefit)
+                && failure.cleanup_failure.is_none()
+        })
+    {
+        state.finish_check(Ok(()));
+    } else {
+        state.complete_build(built);
+    }
 }
 
 /// Only an idle publication lane may accept this proposal. A flush already in

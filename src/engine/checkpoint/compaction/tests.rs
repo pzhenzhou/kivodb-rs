@@ -156,17 +156,10 @@ fn full_files_and_unbalanced_inputs_have_no_open_files_candidate() {
     assert!(!plan::balanced(&files, 2));
     for threshold in [4, 2] {
         assert!(
-            select::evaluate(
-                files.to_vec(),
-                &files,
-                &config(8192),
-                threshold,
-                false,
-                &select::references(&files, 32)
-            )
-            .unwrap()
-            .candidate()
-            .is_none()
+            select::evaluate(files.to_vec(), &files, &config(8192), threshold, false)
+                .unwrap()
+                .candidate()
+                .is_none()
         );
     }
 }
@@ -181,7 +174,8 @@ fn moved_row_bound_rejects_larger_input_sets() {
         entry("b", 2, 29, 10, 0, 100),
         entry("c", 3, 28, 10, 0, 100),
     ];
-    let settings = config(30);
+    let mut settings = config(30);
+    settings.fan_in = 2;
     let select = |moved_rows| {
         select::choose(
             &catalog(&files),
@@ -190,14 +184,11 @@ fn moved_row_bound_rejects_larger_input_sets() {
             false,
             moved_rows,
             Instant::now() + Duration::from_secs(10),
-            |_| false,
+            |candidate| candidate.inputs.len() < (moved_rows / 10).min(3) as usize,
         )
         .unwrap()
     };
-    assert_eq!(
-        select(u64::MAX).candidate.expect("unbounded").inputs.len(),
-        3
-    );
+    assert_eq!(select(u64::MAX).candidate.unwrap().inputs.len(), 3);
     let bounded = select(19);
     assert!(bounded.candidate.is_none());
     assert!(bounded.rejections.count(Rejection::MovedRows) > 0);
@@ -248,30 +239,18 @@ pub(crate) fn example() -> Vec<Arc<Entry>> {
 }
 
 #[test]
-fn gap_queries_charge_new_output_envelopes() {
-    let inputs = vec![
-        Bounds {
-            min: vec![1],
-            max: vec![100],
-        },
-        Bounds {
-            min: vec![201],
-            max: vec![255],
-        },
+fn protected_gap_prevents_a_synthetic_packing_gain() {
+    let files = [
+        entry("a", 1, 100, 10, 0, 100),
+        entry("b", 201, 255, 10, 0, 100),
+        entry("gap", 120, 150, 2, 0, 20),
     ];
-    let outputs = vec![Bounds {
-        min: vec![1],
-        max: vec![255],
-    }];
-    let refs = vec![plan::ReferenceRange {
-        bounds: Bounds {
-            min: vec![120],
-            max: vec![150],
-        },
-        weight: 1.0,
-        open: false,
-    }];
-    assert_eq!(plan::gain(&inputs, &outputs, &refs), -1.0);
+    assert!(
+        select::evaluate(files[..2].to_vec(), &files, &config(20), 2, false)
+            .unwrap()
+            .candidate()
+            .is_none()
+    );
 }
 
 #[test]
@@ -287,18 +266,17 @@ fn nine_outputs_are_rejected_and_purge_cannot_expand_file_count() {
         files.push(entry(&format!("n{i}"), min, max, 2, 0, 20));
     }
     let settings = config(100);
-    let refs = select::references(&files, 32);
     assert!(
-        select::evaluate(inputs.clone(), &files, &settings, 4, true, &refs)
+        select::evaluate(inputs.clone(), &files, &settings, 4, true)
             .unwrap()
             .candidate()
             .is_none()
     );
-    let candidate = select::evaluate(inputs, &files, &settings, 4, false, &refs)
+    let candidate = select::evaluate(inputs, &files, &settings, 4, false)
         .unwrap()
         .candidate()
         .unwrap();
-    assert_eq!(candidate.reason, Reason::OpenFiles);
+    assert_eq!(candidate.reason, Reason::SmallFiles);
     let file = entry("purge", 1, 100, 100, 50, 1000);
     let files = [file];
     assert!(choose(&files, &config(10)).candidate.is_none());
@@ -314,17 +292,10 @@ fn layout_fingerprint_tracks_neighbors_but_ignores_unrelated_generations() {
         entry("next", 10, 11, 2, 0, 200),
         entry("far", 100, 101, 2, 0, 200),
     ];
-    let candidate = select::evaluate(
-        files[..2].to_vec(),
-        &files,
-        &config(8),
-        4,
-        false,
-        &select::references(&files, 32),
-    )
-    .unwrap()
-    .candidate()
-    .unwrap();
+    let candidate = select::evaluate(files[..2].to_vec(), &files, &config(8), 2, false)
+        .unwrap()
+        .candidate()
+        .unwrap();
     let mut appended = files.clone();
     appended.push(entry("farther", 200, 201, 2, 0, 200));
     assert!(plan::matches_layout(&candidate.identity, &appended));
@@ -339,17 +310,10 @@ fn layout_fingerprint_tracks_neighbors_but_ignores_unrelated_generations() {
 fn metadata_overlap_is_not_live_progress_evidence() {
     let files = vec![entry("a", 1, 10, 2, 0, 200), entry("b", 2, 9, 2, 0, 200)];
     let settings = config(8);
-    let candidate = select::evaluate(
-        files.clone(),
-        &files,
-        &settings,
-        2,
-        false,
-        &select::references(&files, 32),
-    )
-    .unwrap()
-    .candidate()
-    .unwrap();
+    let candidate = select::evaluate(files.clone(), &files, &settings, 2, false)
+        .unwrap()
+        .candidate()
+        .unwrap();
     let outputs = vec![
         Bounds {
             min: 1u64.to_be_bytes().to_vec(),
@@ -428,16 +392,10 @@ fn exhaustive_small_rewrites_strictly_reduce_potential() {
             .collect();
         for indexes in [vec![0], vec![1], vec![0, 1]] {
             let inputs: Vec<_> = indexes.iter().map(|index| files[*index].clone()).collect();
-            let Some(candidate) = select::evaluate(
-                inputs,
-                &files,
-                &settings,
-                2,
-                false,
-                &select::references(&files, 32),
-            )
-            .unwrap()
-            .candidate() else {
+            let Some(candidate) = select::evaluate(inputs, &files, &settings, 2, false)
+                .unwrap()
+                .candidate()
+            else {
                 continue;
             };
             let mut merged: Vec<_> = indexes
@@ -514,20 +472,35 @@ fn exhaustive_small_rewrites_strictly_reduce_potential() {
     );
 }
 
-#[test]
-fn commit_metadata_reduces_fan_in_before_upload() {
+#[tokio::test(start_paused = true)]
+async fn commit_metadata_reduces_fan_in_before_upload() {
     let files: Vec<_> = ["a", "b", "c", "d"]
         .into_iter()
         .map(|id| entry(id, 1, 100, 65536, 0, 100))
         .collect();
     let mut cfg = config(4 * 65536);
+    cfg.fan_in = 3;
     cfg.max_inputs = 4;
     cfg.memory_bytes = 64 << 20;
-    let choice = choose(&files, &cfg);
-    assert!(choice.rejections.count(Rejection::MovedRows) > 0);
-    assert_eq!(choice.candidate.unwrap().inputs.len(), 3);
+    // Isolate admission from score ordering by testing each fan-in directly.
+    let select = |cfg: &CompactionConfig, count| {
+        select::choose(
+            &catalog(&files),
+            cfg,
+            cfg.fan_in,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(1),
+            |c| c.inputs.len() != count,
+        )
+        .unwrap()
+    };
+    let blocked = select(&cfg, 4);
+    assert!(blocked.candidate.is_none());
+    assert!(blocked.rejections.count(Rejection::MovedRows) > 0);
+    assert_eq!(select(&cfg, 3).candidate.unwrap().inputs.len(), 3);
     cfg.memory_bytes += 4 * 24 * 1024;
-    assert_eq!(choose(&files, &cfg).candidate.unwrap().inputs.len(), 4);
+    assert_eq!(select(&cfg, 4).candidate.unwrap().inputs.len(), 4);
 }
 
 pub(crate) fn with_patch(file: &Arc<Entry>, bytes: u64) -> Arc<Entry> {
@@ -543,4 +516,196 @@ pub(crate) fn with_patch(file: &Arc<Entry>, bytes: u64) -> Arc<Entry> {
     );
     let refs = crate::format::FilePatches::new(Some(fixed), vec![1].into(), None).unwrap();
     super::catalog::entry(file.state.clone().with_patches(refs), None).unwrap()
+}
+
+fn disjoint(rows: &[u64]) -> Vec<Arc<Entry>> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            let key = i as u64 * 200000;
+            entry(&format!("base{i}"), key, key + n - 1, n, 0, 100)
+        })
+        .collect()
+}
+
+#[test]
+fn m9_open_files_job39_rejected() {
+    let files = disjoint(&[131072, 10, 131072, 71392]);
+    // Use the diagnostic budget. The default commit cap stops this job before selection.
+    let cfg = CompactionConfig {
+        memory_bytes: 162_179_754,
+        target_rows: 131_072,
+        ..Default::default()
+    };
+    assert!(super::catalog::commit_bytes(333546, 4) <= cfg.memory_bytes);
+    // The diagnostic selected four inputs inside a larger catalog. Check
+    // that unrelated endpoints cannot change this decision.
+    for outside in [0, 16] {
+        let mut all = files.clone();
+        all.extend((0..outside).map(|i| {
+            let k = 1_000_000 + i * 200_000;
+            entry(&format!("remote{i}"), k, k + 131071, 131072, 0, 100)
+        }));
+        assert!(
+            select::evaluate(files.clone(), &all, &cfg, cfg.fan_in, false)
+                .unwrap()
+                .candidate()
+                .is_none(),
+            "outside={outside}"
+        );
+    }
+}
+
+#[test]
+fn m9_full_file_cascade_requires_overlap() {
+    for rows in [&[96, 96, 96, 10][..], &[96, 96, 96, 96, 10]] {
+        assert!(choose(&disjoint(rows), &config(100)).candidate.is_none());
+    }
+}
+
+#[test]
+fn m9_io_window_independent_eligibility() {
+    for window in [2u64 << 30, 10u64 << 30] {
+        let mut cfg = config(100);
+        cfg.io_budget_bytes_per_window = window;
+        assert!(
+            choose(&disjoint(&[30, 30, 30, 30]), &cfg)
+                .candidate
+                .is_some()
+        );
+        assert!(
+            choose(&disjoint(&[90, 90, 90, 10]), &cfg)
+                .candidate
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn m9_weighted_overlap_sliver_and_four_way() {
+    let mut cfg = config(100);
+    cfg.fan_in = 2;
+    let sliver = [
+        entry("left", 1, 99, 60, 0, 100),
+        entry("right", 99, 200, 60, 0, 100),
+    ];
+    assert!(choose(&sliver, &cfg).candidate.is_none());
+    cfg.fan_in = 4;
+    let full: Vec<_> = (0..4)
+        .map(|i| entry(&format!("f{i}"), 1, 100, 100, 0, 100))
+        .collect();
+    assert_eq!(choose(&full, &cfg).candidate.unwrap().inputs.len(), 4);
+    let partial = entry("partial", 1, 10, 10, 7, 100);
+    assert_eq!(
+        fanout::scan(&[partial], 10)
+            .unwrap()
+            .iter()
+            .map(|s| s.weight)
+            .sum::<f64>(),
+        3.0
+    );
+}
+
+#[test]
+fn m9_catalog_urgent_peak_subset() {
+    let cfg = config(100);
+    let pair = vec![
+        entry("left", 1, 99, 100, 0, 100),
+        entry("right", 99, 200, 100, 0, 100),
+    ];
+    let mut files = pair.clone();
+    for i in 2..cfg.warn_fanout {
+        files.push(entry(&format!("other{i}"), 90, 110, 100, 0, 100));
+    }
+    let eligible = |files: &[Arc<Entry>]| {
+        select::evaluate(pair.clone(), files, &cfg, cfg.quiet_fan_in, false)
+            .unwrap()
+            .candidate()
+            .is_some()
+    };
+    assert!(eligible(&files));
+    assert!(!eligible(&files[0..files.len() - 1]));
+}
+
+fn overlapping_sizes(rows: &[u64]) -> Vec<Arc<Entry>> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, &n)| entry(&format!("s{i}"), 1, 100, n, 0, n * 10))
+        .collect()
+}
+
+#[test]
+fn m9_extensive_roi_prefers_larger_overlap_batch() {
+    let cfg = config(100);
+    let full = overlapping_sizes(&[100; 8]);
+    let best = choose(&full, &cfg).candidate.unwrap();
+    assert_eq!(best.inputs.len(), 8);
+    assert_eq!(best.reason, Reason::Overlap);
+    let packed = overlapping_sizes(&[50; 4]);
+    let both = choose(&packed, &cfg).candidate.unwrap();
+    assert_eq!(both.reason, Reason::Overlap);
+    assert_eq!(both.gain, 0.75);
+}
+
+#[test]
+fn m9_extensive_roi_tie_uses_larger_benefit() {
+    let cfg = config(100);
+    let files = disjoint(&[50; 8]);
+    let best = choose(&files, &cfg).candidate.unwrap();
+    assert_eq!((best.inputs.len(), best.estimated.len()), (8, 4));
+    assert_eq!(best.reason, Reason::SmallFiles);
+}
+
+#[test]
+fn m9_small_files_requires_threshold() {
+    let cfg = config(100);
+    let files = disjoint(&[50; 4]);
+    let pair = &files[..2];
+    let two = catalog(pair);
+    assert!(!two.due(&cfg, cfg.fan_in));
+    assert!(two.due(&cfg, cfg.quiet_fan_in));
+    assert!(choose(pair, &cfg).candidate.is_none());
+    let mut pack = select::evaluate(pair.to_vec(), pair, &cfg, cfg.quiet_fan_in, false)
+        .unwrap()
+        .candidate()
+        .unwrap();
+    assert_eq!(pack.estimated.len(), 1);
+    pack.threshold = cfg.fan_in;
+    assert!(pack.verify(&pack.estimated, &[50, 50], None, &cfg).is_err());
+    let four = choose(&files, &cfg).candidate.unwrap();
+    assert_eq!((four.inputs.len(), four.estimated.len()), (4, 2));
+}
+
+#[test]
+fn m9_active_homogeneous_and_urgent_mixed() {
+    let mut cfg = config(100);
+    let files = overlapping_sizes(&[40, 80, 40, 80]);
+    assert!(choose(&files, &cfg).candidate.is_none());
+    cfg.warn_fanout = cfg.fan_in;
+    let urgent = choose(&files, &cfg).candidate.unwrap();
+    assert!(urgent.urgent);
+    assert_eq!(urgent.reason, Reason::Overlap);
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_interleaved_homogeneous_windows() {
+    let cfg = config(100);
+    let files = overlapping_sizes(&[40, 80, 40, 80, 40, 80, 40, 80]);
+    let catalog = catalog(&files);
+    for small in [true, false] {
+        let plan = select::choose(
+            &catalog,
+            &cfg,
+            cfg.fan_in,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(10),
+            |c| c.inputs.iter().any(|f| f.small(&cfg) != small),
+        )
+        .unwrap()
+        .candidate
+        .unwrap();
+        assert_eq!(plan.inputs.len(), 4);
+        assert!(plan.inputs.iter().all(|f| f.small(&cfg) == small));
+    }
 }

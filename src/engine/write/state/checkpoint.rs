@@ -774,7 +774,7 @@ impl CheckpointState {
     pub(in crate::write) fn compaction_uploaded_bytes(&self) -> Option<u64> {
         self.round
             .bundle()
-            .filter(|bundle| bundle.proposal.physical_rewrite())
+            .filter(|bundle| bundle.proposal.compacting())
             .map(|bundle| bundle.proposal.stats().attempt_bytes)
     }
 

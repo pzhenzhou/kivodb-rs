@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidates, charge};
 use crate::checkpoint::analytics::{format_error, schedule_error};
-use crate::checkpoint::compaction::catalog::FileChange;
+use crate::checkpoint::compaction::catalog::{Catalog, FileChange};
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::{bound, corrupt};
 use crate::common::config::AnalyticsFormatLimits;
@@ -29,6 +29,20 @@ use crate::write::table_core::{
     check_compaction_enabled, compaction_lock, prepare_compaction_catalog,
 };
 
+struct Roots {
+    schema: Arc<ObjectRef>,
+    retired: RetirementCandidates,
+    manifest_limit: usize,
+    generation: u64,
+    target: u64,
+    exact: crate::directory::checkpoint::Completed,
+    files: Arc<crate::format::zonemap::Snapshot>,
+    operations: Option<Arc<PageRef>>,
+    revisions: Option<Arc<PageRef>>,
+    relocation: Option<Relocation>,
+    catalog: Option<Result<Arc<Catalog>, EngineError>>,
+}
+
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) async fn freeze_inner(
         &self,
@@ -43,7 +57,29 @@ impl<S: DataObjects + 'static> Ready<S> {
             .ok_or_else(|| corrupt("missing captured directories"))?
             .clone();
         previous.validate(self.view.schema())?;
-        let target = if self.physical_rewrite() {
+        if let Some(changes) = &self.ordinal {
+            if self.view.base_manifest() != head.base_manifest()
+                || self
+                    .view
+                    .directories()
+                    .is_none_or(|v| v.generation != previous.generation)
+                || self.view.checkpoint_csn() != previous.checkpoint
+            {
+                return Err(EngineError::CompactionNoBenefit);
+            }
+            if changes.is_empty()
+                || self.mapping.is_some()
+                || self.cut.is_some()
+                || !self.removed.is_empty()
+                || self.evidence.is_some()
+                || !state.data.files.is_empty()
+                || self.view.indexed_csn() != previous.checkpoint
+                || self.view.tail().records().next().is_some()
+            {
+                return Err(corrupt("ordinal proposal changes row domain"));
+            }
+        }
+        let target = if self.compacting() {
             previous.checkpoint
         } else {
             self.view.indexed_csn()
@@ -94,6 +130,34 @@ impl<S: DataObjects + 'static> Ready<S> {
         } else {
             None
         };
+        if let (Some(commit), Some(mapping), Some(evidence)) =
+            (&commit, &self.mapping, &self.evidence)
+        {
+            let survives = evidence.live_overlap.as_ref().is_some_and(|witness| {
+                crate::checkpoint::compaction::commit::live_overlap(
+                    &commit.live_inputs,
+                    &witness.cluster,
+                ) && mapping
+                    .inputs
+                    .iter()
+                    .position(|file| FileKey::from_file(file.data()) == witness.file)
+                    .is_some_and(|input| {
+                        commit.origins.values().any(|origin| {
+                            origin.input == input
+                                && origin.ordinal == witness.ordinal
+                                && !origin.deleted
+                        })
+                    })
+            });
+            if evidence.removed_dead_rows == 0
+                && state.data.files.len() == mapping.inputs.len()
+                && !survives
+            {
+                let policy =
+                    compaction_lock(self.table.upgrade().ok_or(EngineError::Closed)?.as_ref())?;
+                return Err(policy.no_benefit_error()?);
+            }
+        }
         let mut expectations = BTreeMap::new();
         let mut expected_skips = BTreeSet::new();
         let mut output_states = Vec::new();
@@ -155,6 +219,47 @@ impl<S: DataObjects + 'static> Ready<S> {
             false,
         )
         .await?;
+        if let Some(changes) = &self.ordinal {
+            let exact = crate::directory::checkpoint::Completed::carry(&previous)?;
+            self.publish_columns(
+                changes,
+                state,
+                &previous,
+                &mut zonemap_entries,
+                &mut file_changes,
+                &mut retired,
+            )
+            .await?;
+            let catalog = self.table.upgrade().and_then(|table| {
+                prepare_compaction_catalog(
+                    &table,
+                    &previous,
+                    generation,
+                    &file_changes,
+                    |key, field, block| changes.get(key)?.known(field, block),
+                )
+            });
+            let files = self
+                .file_metadata(state, &previous, zonemap_entries, &file_changes)
+                .await?;
+            return self.seal(
+                state,
+                &head,
+                Roots {
+                    schema,
+                    retired,
+                    manifest_limit,
+                    generation,
+                    target,
+                    exact,
+                    files,
+                    operations: previous.operations.clone(),
+                    revisions: previous.revisions.clone(),
+                    relocation: None,
+                    catalog,
+                },
+            );
+        }
         let mut pk_writer = crate::directory::change_run::PkChangeWriter::new(
             state.data.sorted.dir(),
             self.config.analytics_sort_chunk_bytes(),
@@ -672,42 +777,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         let primary_changes = tokio::task::spawn_blocking(move || pk_writer.finish())
             .await
             .map_err(crate::checkpoint::worker_error)??;
-        let exact = Some(
-            self.exact_directory(state, &previous, target, primary_changes, &mut retired)
-                .await?,
-        );
-        if let (Some(commit), Some(mapping), Some(evidence)) =
-            (&commit, &self.mapping, &self.evidence)
-        {
-            let survives = evidence.live_overlap.as_ref().is_some_and(|witness| {
-                crate::checkpoint::compaction::commit::live_overlap(
-                    &commit.live_inputs,
-                    &witness.cluster,
-                ) && mapping
-                    .inputs
-                    .iter()
-                    .position(|file| FileKey::from_file(file.data()) == witness.file)
-                    .is_some_and(|input| {
-                        commit.origins.values().any(|origin| {
-                            origin.input == input
-                                && origin.ordinal == witness.ordinal
-                                && !origin.deleted
-                        })
-                    })
-            });
-            if evidence.removed_dead_rows == 0
-                && state.data.files.len() == mapping.inputs.len()
-                && !mapping
-                    .inputs
-                    .iter()
-                    .any(|f| f.patches().objects().next().is_some())
-                && !survives
-            {
-                let policy =
-                    compaction_lock(self.table.upgrade().ok_or(EngineError::Closed)?.as_ref())?;
-                return Err(policy.no_benefit_error()?);
-            }
-        }
+        let exact = self
+            .exact_directory(state, &previous, target, primary_changes, &mut retired)
+            .await?;
         // The origin and PK maps are dead before the zonemap workspace
         // opens. Keep the mapping readers and relocated deletions charged.
         drop(expectations);
@@ -720,12 +792,17 @@ impl<S: DataObjects + 'static> Ready<S> {
             lease.keep_deletions(rows, mapping.inputs.len());
         }
         let catalog = self.table.upgrade().and_then(|table| {
-            prepare_compaction_catalog(&table, &previous, generation, &file_changes)
+            prepare_compaction_catalog(
+                &table,
+                &previous,
+                generation,
+                &file_changes,
+                |key, field, block| self.cut.as_ref()?.columns.get(key)?.known(field, block),
+            )
         });
-        let files = Some(
-            self.file_metadata(state, &previous, zonemap_entries, &file_changes)
-                .await?,
-        );
+        let files = self
+            .file_metadata(state, &previous, zonemap_entries, &file_changes)
+            .await?;
         let operations = self
             .directory(state, "operations", operation_tree, operation_changes)
             .await?;
@@ -737,6 +814,53 @@ impl<S: DataObjects + 'static> Ready<S> {
                 revision_changes,
             )
             .await?;
+        self.seal(
+            state,
+            &head,
+            Roots {
+                schema,
+                retired,
+                manifest_limit,
+                generation,
+                target,
+                exact,
+                files,
+                operations,
+                revisions,
+                catalog,
+                relocation: self.mapping.clone().map(|mapping| Relocation {
+                    page_work: state.page_work.clone().expect("compaction page allowance"),
+                    mapping,
+                    outputs: output_states,
+                    deleted: relocated.expect("relocation commit"),
+                }),
+            },
+        )
+    }
+
+    fn seal(
+        &self,
+        state: &FreezeState,
+        head: &ReadView,
+        roots: Roots,
+    ) -> Result<Frozen, EngineError> {
+        let Roots {
+            schema,
+            retired,
+            manifest_limit,
+            generation,
+            target,
+            exact,
+            files,
+            operations,
+            revisions,
+            catalog,
+            relocation,
+        } = roots;
+        let previous = head
+            .directories()
+            .ok_or_else(|| corrupt("missing captured directories"))?;
+        let format = previous.format.clone();
         let coverage = match revisions.as_ref().map(|p| p.summary()) {
             Some(SubtreeSummary::Revisions(c)) => *c,
             _ => return Err(corrupt("missing revision coverage")),
@@ -779,9 +903,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             parent: head.base_manifest(),
             retired: &retired,
             schema: &schema,
-            pk: exact.as_ref().map(|directory| directory.metadata()),
-            zonemap_index: &files.as_ref().expect("frozen file metadata").index,
-            deletions: &files.as_ref().expect("frozen file metadata").deletions,
+            pk: Some(exact.metadata()),
+            zonemap_index: &files.index,
+            deletions: &files.deletions,
             operations: &operations,
             revisions: &revisions,
             coverage,
@@ -805,7 +929,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .sum::<u64>()
             + (64 << 10);
         let mut inputs = Vec::new();
-        for view in [&self.view, &head] {
+        for view in [self.view.as_ref(), head] {
             let root = view
                 .protection
                 .clone()
@@ -818,20 +942,15 @@ impl<S: DataObjects + 'static> Ready<S> {
         Ok(Frozen {
             construction: sealed.construction,
             upload_work: state.upload_work.clone(),
-            relocation: self.mapping.clone().map(|mapping| Relocation {
-                page_work: state.page_work.clone().expect("compaction page allowance"),
-                mapping,
-                outputs: output_states,
-                deleted: relocated.expect("relocation commit"),
-            }),
+            relocation,
             catalog,
             snapshot: DirectorySnapshot {
                 identity: previous.identity.clone(),
                 manifest: None,
                 generation,
                 checkpoint: target,
-                exact: exact.map(|directory| directory.into_version()),
-                files,
+                exact: Some(exact.into_version()),
+                files: Some(files),
                 operations,
                 revisions,
                 format,

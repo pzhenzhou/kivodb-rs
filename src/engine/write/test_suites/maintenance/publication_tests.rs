@@ -33,6 +33,7 @@ impl From<CheckpointPhase> for Hold {
 #[derive(Default)]
 pub(super) struct Hooks {
     phase: Mutex<Option<Hold>>,
+    pub(super) pause_acquisitions: AtomicUsize,
     pub(super) busy: AtomicUsize,
     pub(super) advisory: AtomicBool,
     pub(super) expire: AtomicBool,
@@ -66,6 +67,7 @@ impl Hooks {
 }
 #[derive(Default)]
 pub(crate) struct Memory {
+    pub(in crate::write) pk_puts: AtomicUsize,
     pub(crate) patch_uploads: Mutex<Vec<(ObjectKey, usize)>>,
     response: Hooks,
     pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
@@ -222,6 +224,9 @@ impl MetadataObjects for Memory {
         bytes: ObjectBytes,
         condition: WriteCondition,
     ) -> Result<ObjectIdentity, ObjectError> {
+        if key.as_str().contains("/pk-") {
+            self.pk_puts.fetch_add(1, Ordering::Relaxed);
+        }
         if key.as_str().contains("/data-block-") {
             self.patch_uploads
                 .lock()

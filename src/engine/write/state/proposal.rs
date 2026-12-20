@@ -77,8 +77,20 @@ impl Backend for UnavailableBackend {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProposalMode {
+    Checkpoint,
+    PhysicalRewrite,
+    OrdinalMaintenance,
+}
+
 pub(crate) trait Proposal: Send + Sync {
-    fn physical_rewrite(&self) -> bool;
+    fn mode(&self) -> ProposalMode;
+    fn compacting(&self) -> bool {
+        self.mode() != ProposalMode::Checkpoint
+    }
+    #[cfg(test)]
+    fn stage_ordinal_fixture(&mut self);
     fn view(&self) -> &Arc<ReadView>;
     fn stats(&self) -> file_write::UploadStats;
     fn freeze(

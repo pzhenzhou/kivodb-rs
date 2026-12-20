@@ -70,6 +70,7 @@ impl PendingPack {
 
 pub(super) struct Replacement {
     prior: FilePatches,
+    widths: BTreeMap<(u64, u32), bool>,
     kept: Vec<PatchPack>,
     pending: Vec<PendingPack>,
     migrated: bool,
@@ -78,7 +79,34 @@ pub(super) struct Replacement {
     _lease: Option<Arc<crate::resources::Lease>>,
 }
 
+// Exercise a real descriptor replacement without involving the selection policy.
+#[cfg(test)]
+pub(super) fn ordinal_fixture(view: &ReadView) -> Changes {
+    let files = view.directories().unwrap().files.as_ref().unwrap();
+    let entry = files.directory.shards[0]
+        .shard
+        .entry(&files.layout, 0, usize::MAX)
+        .unwrap();
+    BTreeMap::from([(
+        FileKey::from_file(&entry.file),
+        Replacement {
+            kept: entry.patches.packs().cloned().collect(),
+            widths: BTreeMap::new(),
+            prior: entry.patches,
+            pending: Vec::new(),
+            migrated: false,
+            statistics: entry.statistics,
+            removed: BTreeSet::new(),
+            _lease: None,
+        },
+    )])
+}
+
 impl Replacement {
+    pub(super) fn known(&self, field: u64, block: u32) -> Option<bool> {
+        self.widths.get(&(field, block)).copied()
+    }
+
     pub(super) fn stage(&mut self, id: &str, pending: &mut BTreeMap<String, Arc<EncodedFile>>) {
         for (slot, pack) in self.pending.iter_mut().enumerate() {
             if let Some(file) = pack.file.take() {
@@ -120,29 +148,30 @@ impl ChangesByBlock {
     }
 }
 
-/// Compare uncompressed column buffers. Both representations have the same
-/// descriptor. Use observed changed value widths for variable-length cells.
-fn prefer_dense(a: &ArrayRef, n: usize, nullable: bool) -> bool {
-    let d = a.len();
-    let value = |count: usize| {
-        let validity = if nullable { count.div_ceil(8) } else { 0 };
-        validity
-            + match a.data_type() {
-                arrow_schema::DataType::Boolean => count.div_ceil(8),
-                t => match t.primitive_width() {
-                    Some(width) => count * width,
-                    None => a.get_buffer_memory_size().saturating_mul(count).div_ceil(d),
-                },
-            }
-    };
-    value(d).saturating_add(2 * d) >= value(n)
+fn materialize(
+    base: &ArrayRef,
+    values: &ArrayRef,
+    positions: &[u16],
+) -> Result<ArrayRef, EngineError> {
+    let mut picks = (0..base.len()).map(|i| (0, i)).collect::<Vec<_>>();
+    for (i, &offset) in positions.iter().enumerate() {
+        *picks
+            .get_mut(offset as usize)
+            .ok_or_else(|| corrupt("dense offset"))? = (1, i);
+    }
+    arrow_select::interleave::interleave(&[base.as_ref(), values.as_ref()], &picks).map_err(corrupt)
 }
+mod background;
+pub(super) use background::maintain;
+
+use crate::checkpoint::compaction::ordinal::prefer_dense;
 
 struct Builder<'a, S: DataObjects> {
     view: &'a ReadView,
     writer: &'a Arc<FileWriter<S>>,
     reader: Arc<ObjectReader<S>>,
     budget: u64,
+    defer: bool,
     deadline: Instant,
 }
 pub(super) async fn prepare<S: DataObjects>(
@@ -177,6 +206,8 @@ pub(super) async fn prepare<S: DataObjects>(
             selection_cache: Some(table.service.queries.read_cache()),
         }
         .object_reader(),
+        defer: crate::write::table_core::compaction_lock(table)?
+            .enabled(&table.service.config.compaction),
         budget: cfg.analytics_materialize_bytes() / 2,
         deadline,
     };
@@ -243,6 +274,7 @@ impl<S: DataObjects> Builder<'_, S> {
             .ok_or_else(|| corrupt("patch history"))?;
         let updates = self.view.roots().updates();
         let mut plan = Replacement {
+            widths: BTreeMap::new(),
             prior: entry.patches.clone(),
             kept: Vec::new(),
             pending: Vec::new(),
@@ -286,10 +318,36 @@ impl<S: DataObjects> Builder<'_, S> {
                     .legacy(crate::format::LegacyPatch::Dynamic)
                     .is_some(),
         );
-        self.consolidate(&mut plan, &mut outputs, legacy, &mut remaining)
+        self.finish(entry, plan, outputs, legacy, &mut remaining, false)
+            .await
+    }
+
+    async fn finish(
+        &self,
+        entry: &zonemap::Entry,
+        mut plan: Replacement,
+        mut outputs: Outputs,
+        legacy: usize,
+        remaining: &mut u64,
+        preventive: bool,
+    ) -> Result<Option<Replacement>, EngineError> {
+        self.consolidate(&mut plan, &mut outputs, legacy, remaining, preventive)
             .await?;
+        background::remember_widths(
+            self.view.schema(),
+            entry.file.row_count(),
+            &outputs,
+            &mut plan,
+            remaining,
+        )?;
+
         let slots = MAX_PATCH_OBJECTS - legacy - PatchPack::groups(&plan.kept).count();
-        for fields in packing::plan(outputs, slots, &mut remaining)? {
+        let slots = if preventive {
+            slots.saturating_sub(2)
+        } else {
+            slots
+        };
+        for fields in packing::plan(outputs, slots, remaining)? {
             let (packed, bindings) = packing::pack_fields(fields)?;
             let extent = (
                 packed.num_rows() as u32,
@@ -304,7 +362,8 @@ impl<S: DataObjects> Builder<'_, S> {
                 file: Some(file),
             });
         }
-        let bytes = plan.statistics.get_array_memory_size()
+        let bytes = plan.widths.len() * size_of::<((u64, u32), bool)>()
+            + plan.statistics.get_array_memory_size()
             + entry.patches.directory_bytes()
             + plan
                 .pending
@@ -407,12 +466,16 @@ impl<S: DataObjects> Builder<'_, S> {
             )
             .map_err(corrupt)?;
             let width = (end - origin) as usize;
-            dense |= prefer_dense(&values, width, f.nullable);
+            let complete = values.len() == width;
+            dense |=
+                complete || ((dynamic || !self.defer) && prefer_dense(&values, width, f.nullable));
             if dense && dynamic {
                 return Ok(false);
             }
             let def = self.view.schema();
-            let batch = if dense {
+            let batch = if complete {
+                vec![values]
+            } else if dense {
                 let base = if let Some(a) = source {
                     a
                 } else {
@@ -439,15 +502,7 @@ impl<S: DataObjects> Builder<'_, S> {
                     remaining,
                     base.get_array_memory_size() as u64 + width as u64 * 16,
                 )?;
-                let mut picks = (0..width).map(|i| (0, i)).collect::<Vec<_>>();
-                for (i, &offset) in local.values().iter().enumerate() {
-                    *picks
-                        .get_mut(offset as usize)
-                        .ok_or_else(|| corrupt("dense offset"))? = (1, i);
-                }
-                let all =
-                    arrow_select::interleave::interleave(&[base.as_ref(), values.as_ref()], &picks)
-                        .map_err(corrupt)?;
+                let all = materialize(&base, &values, local.values())?;
                 vec![all]
             } else {
                 vec![Arc::new(local) as ArrayRef, values]
@@ -509,6 +564,7 @@ impl<S: DataObjects> Builder<'_, S> {
         outputs: &mut Outputs,
         legacy: usize,
         remaining: &mut u64,
+        preventive: bool,
     ) -> Result<(), EngineError> {
         let mut groups = Vec::new();
         for group in plan.prior.groups() {
@@ -541,7 +597,11 @@ impl<S: DataObjects> Builder<'_, S> {
                 groups.push((domain, retained));
             }
         }
-        while let Some(index) = packing::victim(&groups, outputs, legacy) {
+        while let Some(index) = if preventive {
+            packing::preventive_victim(&groups, outputs, legacy)
+        } else {
+            packing::victim(&groups, outputs, legacy)
+        } {
             let (domain, retained) = groups.remove(index);
             for p in retained {
                 let blocks = outputs

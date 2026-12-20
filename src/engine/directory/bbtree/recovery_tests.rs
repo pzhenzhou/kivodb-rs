@@ -502,3 +502,159 @@ fn unknown_persisted_shard_layout_is_corruption() {
         Err(EngineError::Corruption { .. })
     ));
 }
+
+fn with_carries(remote: &persist::Remote, ranges: &[(u64, u64)]) -> persist::Remote {
+    let mut wire = serde_json::to_value(remote).unwrap();
+    wire["carried_generations"] = serde_json::json!(ranges);
+    serde_json::from_value(wire).unwrap()
+}
+
+fn delta_chain(objects: &mut Objects, generations: &[u64]) -> persist::Remote {
+    let mut remote = persist::Remote {
+        snapshot_generation: 1,
+        ..Default::default()
+    };
+    for &g in generations {
+        remote.deltas.push(objects.add(
+            &format!("pk-delta-{g}"),
+            ObjectKind::PkDelta,
+            persist::delta(&history(0), Generation(g - 1), Generation(g), 3, &[], CAPS).unwrap(),
+        ));
+    }
+    remote
+}
+
+#[tokio::test]
+async fn m9_carry_canonical_generation_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = ExactResources::new(ExactConfig::default()).unwrap();
+    let mut objects = Objects::default();
+    let remote = delta_chain(&mut objects, &[3, 5]);
+    let check = |ranges: &[(u64, u64)]| {
+        request(
+            dir.path(),
+            with_carries(&remote, ranges),
+            6,
+            resources.clone(),
+        )
+    };
+    for bad in [
+        &[(2, 2), (4, 4)][..],
+        &[(2, 2), (4, 4), (7, 7)],
+        &[(1, 1), (4, 4), (6, 6)],
+        &[(2, 2), (6, 6), (4, 4)],
+        &[(2, 3), (3, 3)],
+        &[(2, 2), (3, 4)],
+        &[(2, 2), (4, 3), (6, 6)],
+        &[(2, 2), (3, 3), (4, 4), (6, 6)],
+        &[(2, 4)],
+    ] {
+        assert!(check(bad).load(&objects).await.is_err(), "{bad:?}");
+    }
+    let view = check(&[(2, 2), (4, 4), (6, 6)])
+        .load(&objects)
+        .await
+        .unwrap();
+    assert_eq!(view.generation, Generation(6));
+    let empty = delta_chain(&mut objects, &[]);
+    let huge = with_carries(&empty, &[(2, u64::MAX)]);
+    assert_eq!(
+        request(dir.path(), huge, u64::MAX, resources)
+            .load(&objects)
+            .await
+            .unwrap()
+            .generation
+            .0,
+        u64::MAX
+    );
+}
+
+#[tokio::test]
+async fn m9_carry_next_delta_and_snapshot_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = ExactResources::new(ExactConfig::default()).unwrap();
+    let mut objects = Objects::default();
+    let legacy = serde_json::to_value(delta_chain(&mut objects, &[2])).unwrap();
+    assert!(legacy.get("carried_generations").is_none());
+    request(
+        dir.path(),
+        serde_json::from_value(legacy).unwrap(),
+        2,
+        resources.clone(),
+    )
+    .load(&objects)
+    .await
+    .unwrap();
+    let remote = delta_chain(&mut objects, &[4]);
+    let mut view = request(dir.path(), with_carries(&remote, &[(2, 3)]), 4, resources)
+        .load(&objects)
+        .await
+        .unwrap();
+    assert_eq!(view.generation, Generation(4));
+    let index = objects.add(
+        "pk-index",
+        ObjectKind::PkIndex,
+        view.snapshot_bytes(3, CAPS).unwrap(),
+    );
+    view.snapshot_uploaded(index, remote.deltas[0].clone());
+    assert_eq!(view.remote.snapshot_generation, 4);
+    assert!(view.remote.deltas.is_empty());
+    assert!(
+        serde_json::to_value(&view.remote)
+            .unwrap()
+            .get("carried_generations")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn m9_carried_warm_shards_zero_redownload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exact");
+    let mut objects = Objects::default();
+    let entries: Vec<_> = (0..128)
+        .map(|number| ExactMutation {
+            key: key(number, 10),
+            value: Some(location(1, number)),
+        })
+        .collect();
+    let mut base = BbtreeDirectory::from_entries(
+        history(0),
+        Generation(1),
+        path.clone(),
+        ExactResources::new(ExactConfig::default()).unwrap(),
+        &entries,
+    )
+    .unwrap();
+    let shard = objects.add(
+        "pk-shard-0",
+        ObjectKind::PkShard,
+        base.shard_payload(0).to_vec(),
+    );
+    base.bind_shards(vec![shard]).unwrap();
+    base.remote.snapshot = Some(objects.add(
+        "pk-index",
+        ObjectKind::PkIndex,
+        base.snapshot_bytes(1, CAPS).unwrap(),
+    ));
+    base.install_local().unwrap();
+    let remote = with_carries(&base.remote, &[(2, 4)]);
+    drop(base);
+    let view = request(
+        &path,
+        remote,
+        4,
+        ExactResources::new(ExactConfig::default()).unwrap(),
+    )
+    .load(&objects)
+    .await
+    .unwrap();
+    assert_eq!(
+        view.scan_prefix(&[], 1 << 20)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len(),
+        128
+    );
+    assert_eq!(*objects.reads.lock().unwrap(), vec![ObjectKind::PkIndex]);
+}

@@ -21,6 +21,7 @@ async fn owned_runtimes_isolate_compaction_from_put_and_index() {
     let mut config = publication_tests::configured(&directory);
     config.threads.total = 5;
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let runtimes = RuntimeSet::new(&config).unwrap();
     let executors = runtimes.clone_executors();

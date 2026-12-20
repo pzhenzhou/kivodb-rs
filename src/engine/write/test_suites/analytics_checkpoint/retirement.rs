@@ -195,6 +195,7 @@ async fn analytics_checkpoint_retirement_metadata_failure_prevents_cas() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&dir);
         config.compaction.enabled = true;
+        config.compaction.fan_in = 3;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (_service, table, memory, reader) = setup(&config).await;
         compaction_flush_values(&table, vec![1, 2]).await;

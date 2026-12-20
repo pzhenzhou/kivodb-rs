@@ -410,7 +410,6 @@ pub(crate) struct Table {
     pub(in crate::write) maintenance: Mutex<MaintenanceState>,
     pub(in crate::write) maintenance_scheduled: AtomicBool,
     pub(in crate::write) maintenance_idle: watch::Sender<bool>,
-    pub(in crate::write) compaction_deferred: watch::Sender<Option<tokio::time::Instant>>,
     pub(in crate::write) timer_done: watch::Sender<bool>,
     pub(in crate::write) index_scheduled: AtomicBool,
     pub(in crate::write) index_stopped: AtomicBool,
@@ -952,6 +951,7 @@ pub(in crate::write) fn prepare_compaction_catalog(
     parent: &crate::directory::DirectorySnapshot,
     generation: u64,
     changes: &[FileChange],
+    known: impl Fn(&crate::format::page::FileKey, u64, u32) -> Option<bool>,
 ) -> Option<Result<Arc<Catalog>, EngineError>> {
     let previous = match compaction_lock(table) {
         Ok(state) => state.active_catalog(),
@@ -985,7 +985,11 @@ pub(in crate::write) fn prepare_compaction_catalog(
                 changes,
                 table.service.config.compaction.catalog_bytes,
             )
-            .map(Arc::new),
+            .map(|mut catalog| {
+                catalog.update_ordinals(&previous, changes, &table.definition, known);
+                catalog.prepare_debt(&table.service.config.compaction);
+                Arc::new(catalog)
+            }),
     )
 }
 

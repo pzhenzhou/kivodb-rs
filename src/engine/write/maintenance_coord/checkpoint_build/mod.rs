@@ -29,7 +29,9 @@ use crate::storage::analytics::file_write::{
 use crate::storage::analytics::tree::scheduler::Scheduler;
 use crate::storage::analytics::{ObjectKind, ObjectRef, PageRef, pack};
 use crate::visibility::ReadView;
-pub(crate) use crate::write::proposal::{Backend, Bundle, Frozen, Proposal, Relocation};
+pub(crate) use crate::write::proposal::{
+    Backend, Bundle, Frozen, Proposal, ProposalMode, Relocation,
+};
 use crate::write::table_core::{Table, check_compaction_enabled, compaction_commit_limits};
 
 /// Per-generation hints only. Published reachability remains the GC authority.
@@ -145,6 +147,7 @@ struct FreezeState {
 }
 struct Ready<S: DataObjects> {
     cut: Option<cut::Cut>,
+    ordinal: Option<columns::Changes>,
     exact_resources: Arc<ExactResources>,
     exact_work: Arc<Semaphore>,
     exact_directory: PathBuf,
@@ -400,8 +403,19 @@ impl<S: DataObjects + 'static> Ready<S> {
     }
 }
 impl<S: DataObjects + 'static> Proposal for Ready<S> {
-    fn physical_rewrite(&self) -> bool {
-        !self.removed.is_empty()
+    fn mode(&self) -> ProposalMode {
+        if self.ordinal.is_some() {
+            ProposalMode::OrdinalMaintenance
+        } else if self.mapping.is_some() {
+            ProposalMode::PhysicalRewrite
+        } else {
+            ProposalMode::Checkpoint
+        }
+    }
+
+    #[cfg(test)]
+    fn stage_ordinal_fixture(&mut self) {
+        self.ordinal = Some(columns::ordinal_fixture(&self.view));
     }
 
     fn view(&self) -> &Arc<ReadView> {
@@ -426,13 +440,16 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
             let deadline = state.deadline.map_or(deadline, |old| old.min(deadline));
             self.round.publishing(deadline)?;
             state.deadline = Some(deadline);
-            if let Some(mapping) = &self.mapping
-                && state.page_work.is_none()
-            {
+            if self.compacting() && state.page_work.is_none() {
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
                 let limits = compaction_commit_limits(&table)?;
-                let rows = mapping.counts.iter().sum();
-                bound("compaction commit rows", rows, limits.rows)?;
+                if let Some(mapping) = &self.mapping {
+                    bound(
+                        "compaction commit rows",
+                        mapping.counts.iter().sum(),
+                        limits.rows,
+                    )?;
+                }
                 state.page_work = Some(Arc::new(WorkLimit::new(
                     "compaction directory page work",
                     limits.pages,

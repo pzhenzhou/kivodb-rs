@@ -17,9 +17,7 @@ use super::{
 enum Stage {
     Idle,
     /// A task checks the candidate before a build is authorized.
-    Checking {
-        explicit: bool,
-    },
+    Checking,
     /// The job waits for a compaction worker, or a worker builds it.
     Building,
     /// The bundle waits for handoff to the checkpoint round.
@@ -104,8 +102,8 @@ impl Work {
     }
 
     /// Record a compaction build start and capture the bound readers.
-    pub(in crate::write) fn start_build(&mut self) -> Option<Readers> {
-        self.builds += 1;
+    pub(in crate::write) fn start_build(&mut self, ordinal: bool) -> Option<Readers> {
+        self.builds += u64::from(!ordinal);
         self.readers.clone()
     }
 
@@ -118,7 +116,6 @@ impl Work {
     pub(in crate::write) fn begin_check(
         &mut self,
         target: CommitPoint,
-        explicit: bool,
     ) -> Result<BeginCheck, EngineError> {
         match self.stage {
             Stage::Idle => {}
@@ -127,10 +124,7 @@ impl Work {
                     resource: "compaction cleanup debt",
                 });
             }
-            Stage::Checking { .. } | Stage::Building | Stage::Ready { .. } | Stage::HandedOff => {
-                if let Stage::Checking { explicit: pending } = &mut self.stage {
-                    *pending |= explicit;
-                }
+            Stage::Checking | Stage::Building | Stage::Ready { .. } | Stage::HandedOff => {
                 return Ok(BeginCheck::Existing(PendingCheckpointBuild {
                     completion: self.completion.subscribe(),
                 }));
@@ -139,7 +133,7 @@ impl Work {
         self.target = Some(target);
         self.failure = None;
         self.completion = watch::channel(None).0;
-        self.enter(Stage::Checking { explicit });
+        self.enter(Stage::Checking);
         Ok(BeginCheck::Started(PendingCheckpointBuild {
             completion: self.completion.subscribe(),
         }))
@@ -148,32 +142,20 @@ impl Work {
     /// Replace the stage and publish the derived idle signal: no task runs.
     fn enter(&mut self, stage: Stage) {
         self.stage = stage;
-        self.idle.send_replace(!matches!(
-            self.stage,
-            Stage::Checking { .. } | Stage::Building
-        ));
+        self.idle
+            .send_replace(!matches!(self.stage, Stage::Checking | Stage::Building));
     }
 
     /// Checking -> Building: the check queued a build.
     pub(in crate::write) fn queued(&mut self) {
-        if matches!(self.stage, Stage::Checking { .. }) {
+        if matches!(self.stage, Stage::Checking) {
             self.enter(Stage::Building);
         }
     }
 
-    /// Decide under the same lock as begin_check. An explicit caller
-    /// either joins this check before completion or starts a new one.
-    pub(in crate::write) fn finish_automatic_or_escalate(&mut self) -> bool {
-        if matches!(self.stage, Stage::Checking { explicit: true }) {
-            return true;
-        }
-        self.finish_check(Ok(()));
-        false
-    }
-
     /// Complete a check or aborted build without a bundle and notify waiters.
     pub(in crate::write) fn finish_check(&mut self, result: Result<(), EngineError>) {
-        if matches!(self.stage, Stage::Checking { .. } | Stage::Building) {
+        if matches!(self.stage, Stage::Checking | Stage::Building) {
             self.enter(Stage::Idle);
         }
         self.failure = result.as_ref().err().cloned();

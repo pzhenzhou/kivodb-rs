@@ -52,7 +52,8 @@ pub(super) async fn ensure_catalog(
         Err(error) => Err(error),
     };
     match loaded {
-        Ok(catalog) => {
+        Ok(mut catalog) => {
+            catalog.recover_ordinals(&table.definition);
             catalog.seed_schema(
                 &table.definition,
                 table.service.config.compaction_canonical_target(),
@@ -93,14 +94,41 @@ pub(in crate::write) async fn prepare(
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
 ) -> Result<Option<Candidate>, EngineError> {
-    prepare_selection(table, snapshot, readers, Request::Explicit).await
+    prepare_selection(table, snapshot, readers).await
+}
+
+// One owner per history. A selected relocation supersedes any ordinal
+// work on those files. An exhausted physical layout stays exhausted.
+async fn choose_job(
+    table: &Arc<Table>,
+    snapshot: Arc<DirectorySnapshot>,
+    readers: &Readers,
+) -> Result<Option<f64>, EngineError> {
+    let config = &table.service.config.compaction;
+    let catalog = ensure_catalog(table, snapshot.clone(), readers).await?;
+    let policy = compaction_lock(table)?;
+    if (!catalog.ordinal_due || policy.physical_due(config))
+        && let Some(candidate) = prepare_selection(table, snapshot, readers).await?
+    {
+        return Ok(Some(candidate.score));
+    }
+    if !catalog.ordinal_due {
+        return Ok(None);
+    }
+    update(table, |state| {
+        state.admit_ordinal(
+            super::compaction_state::Batch::select(&catalog, config),
+            catalog.generation,
+            config,
+            table.service.config.analytics_write.retry_attempts,
+        )
+    })
 }
 
 async fn prepare_selection(
     table: &Arc<Table>,
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
-    request: Request,
 ) -> Result<Option<Candidate>, EngineError> {
     let config = &table.service.config.compaction;
     // Data and its format-bound artifacts must fit the rewrite target.
@@ -117,6 +145,10 @@ async fn prepare_selection(
             config.target_bytes,
         ));
     }
+    let exact = crate::directory::checkpoint::RelocationCost::capture(
+        &snapshot,
+        super::table_core::exact_rewrite_requested(table)?,
+    );
     let catalog = ensure_catalog(table, snapshot, readers).await?;
     let now = Instant::now();
     let Admission {
@@ -146,39 +178,24 @@ async fn prepare_selection(
         .await
         .map_err(checkpoint::worker_error)?;
     let workspace = reserve_compaction_workspace(table)?;
-    let mut policy_exclusions = 0;
     let mut selected = {
         let _cpu = cpu;
         let _workspace = workspace;
         select::choose_for_rewrite(
             &work,
             select::Limits {
+                quiet,
                 config: &settings,
+                exact,
                 canonical_target: table.service.config.compaction_canonical_target(),
             },
             threshold,
             serve_dead,
             moved_rows,
             deadline,
-            |candidate| {
-                let id = &candidate.identity;
-                if !allow_rewrite(
-                    request,
-                    quiet,
-                    candidate,
-                    config.deleted_percent,
-                    work.generation,
-                ) {
-                    policy_exclusions += 1;
-                    return true;
-                }
-                excluded.iter().any(|old| {
-                    old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
-                })
-            },
+            |candidate| excluded.contains(&candidate.identity),
         )?
     };
-    selected.policy_exclusions = policy_exclusions;
     let account = accounting(table)?;
     if let Some(candidate) = &mut selected.candidate {
         let bounds_bytes = candidate
@@ -187,14 +204,10 @@ async fn prepare_selection(
             .chain(&candidate.protected)
             .map(|bounds| bounds.min.len() + bounds.max.len() + 48)
             .sum::<usize>();
-        let reference_bytes = candidate
-            .reference
-            .iter()
-            .map(|range| range.bounds.min.len() + range.bounds.max.len() + 64)
-            .sum::<usize>();
         candidate.allocation = Some(account.reserve(
             candidate.identity.bytes()
-                + (bounds_bytes + reference_bytes + candidate.inputs.len() * 16) as u64,
+                + (bounds_bytes + candidate.inputs.len() * (16 + 4 * size_of::<(u64, usize)>()))
+                    as u64,
         )?);
     }
     update(table, |state| {
@@ -208,16 +221,6 @@ async fn prepare_selection(
         )
     })?;
     Ok(selected.candidate)
-}
-
-fn allow_rewrite(
-    request: Request,
-    quiet: bool,
-    candidate: &Candidate,
-    percent: u64,
-    generation: crate::checkpoint::compaction::catalog::Generation,
-) -> bool {
-    request == Request::Explicit || quiet || select::worth_rewrite(candidate, percent, generation)
 }
 
 fn finish_check(table: &Table, error: Option<&EngineError>) -> Result<(), EngineError> {
@@ -286,53 +289,25 @@ mod work;
 pub(super) use work::{close_work, handoff};
 
 #[test]
-fn compaction_override_cools_for_one_generation_unless_urgent_quiet_or_explicit() {
-    use crate::checkpoint::compaction::catalog::{FileChange, Generation};
-    use crate::checkpoint::compaction::tests::{catalog, entry, with_patch};
+fn compaction_patch_age_and_size_never_authorize_physical_rewrite() {
+    use crate::checkpoint::compaction::tests::{entry, with_patch};
     let base = entry("a", 1, 10, 10, 0, 1000);
     let config = CompactionConfig::default();
-    let mut cat = catalog(std::slice::from_ref(&base));
-    for (generation, bytes, eligible) in [
-        (2, 500, false),
-        (3, 500, true),
-        (4, 600, false),
-        (5, 1000, true),
-    ] {
+    for bytes in [500, 600, 1000] {
         let file = with_patch(&base, bytes);
-        cat = cat
-            .apply(
-                Generation(generation),
-                &[FileChange {
-                    key: file.key.clone(),
-                    value: Some(file.state.clone()),
-                    floor: None,
-                }],
-                u64::MAX,
-            )
-            .unwrap();
-        let input = cat.entries.values().next().unwrap().clone();
-        let plan = select::evaluate(
-            vec![input.clone()],
-            &[input],
-            &config,
-            config.fan_in,
-            false,
-            &[],
-        )
-        .unwrap()
-        .candidate()
-        .unwrap();
-        let allow = |request, quiet| {
-            allow_rewrite(
-                request,
-                quiet,
-                &plan,
-                config.deleted_percent,
-                cat.generation,
-            )
-        };
-        assert_eq!(allow(Request::Automatic, false), eligible);
-        assert!(allow(Request::Automatic, true));
-        assert!(allow(Request::Explicit, false));
+        for threshold in [config.fan_in, config.quiet_fan_in] {
+            assert!(
+                select::evaluate(
+                    vec![file.clone()],
+                    std::slice::from_ref(&file),
+                    &config,
+                    threshold,
+                    false
+                )
+                .unwrap()
+                .candidate()
+                .is_none()
+            );
+        }
     }
 }

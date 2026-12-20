@@ -87,6 +87,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     let removed = candidate.inputs.iter().map(|f| f.key.clone()).collect();
     let mut moved = vec![0u64; files.len()];
     let mut overlap = None;
+    let mut coverage = Vec::<(u64, usize)>::new();
+    let mut merged = 0;
+    let prove_overlap = candidate.reason == super::plan::Reason::Overlap;
     let batch_budget = config.analytics_sort_chunk_bytes() / (2 * settings.max_inputs) as u64;
     let mut cursors = Vec::new();
     let mut heads = Vec::new();
@@ -95,6 +98,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             .map(|index| directory.path.join(format!("mapping-{index}.bin")))
             .collect(),
         counts: vec![0; files.len()],
+        coverage: Vec::new(),
         inputs: files.clone(),
     };
     // The cursor owns at most two heads, including the prefetched one.
@@ -189,8 +193,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                     .await?;
             }
             moved[i] += 1;
-            if overlap.is_none()
-                && candidate
+            let mut fanout = 0;
+            if prove_overlap || overlap.is_none() {
+                fanout = candidate
                     .inputs
                     .iter()
                     .filter(|input| {
@@ -198,9 +203,19 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                             && input.bounds().0 <= row.cluster.as_slice()
                             && row.cluster.as_slice() <= input.bounds().1
                     })
-                    .count()
-                    > 1
-            {
+                    .count();
+            }
+            if prove_overlap {
+                merged += 1;
+                if let Some(last) = coverage.last_mut()
+                    && last.1 == fanout
+                {
+                    last.0 = merged;
+                } else {
+                    coverage.push((merged, fanout));
+                }
+            }
+            if overlap.is_none() && fanout > 1 {
                 let ordinal = heads[i].as_ref().expect("selected head").0.ordinals[positions[i]];
                 overlap = Some(LiveWitness {
                     cluster: row.cluster.clone(),
@@ -330,7 +345,19 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         })
         .collect();
     *stage = AttemptStage::Verify;
-    let evidence = candidate.verify(&outputs, &moved, overlap, &settings)?;
+    let mut evidence = candidate.verify(&outputs, &moved, overlap, &settings)?;
+    if prove_overlap {
+        let mut mass = super::fanout::Mass::default();
+        let mut start = 0;
+        for &(end, count) in &coverage {
+            mass.add((end - start) as f64, count);
+            start = end;
+        }
+        evidence.read_gain = mass
+            .gain(candidate.threshold, candidate.urgent, &settings)
+            .ok_or(EngineError::CompactionNoBenefit)?;
+        output.mapping.as_mut().expect("build mapping").coverage = coverage;
+    }
     // One complete ordinal witness is sufficient while the capture parent is
     // required at commit. Its binary record is owned and charged as temp data.
     let temp_limit = config.temp_bytes;

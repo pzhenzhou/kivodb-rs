@@ -40,6 +40,7 @@ enum Schedule {
 async fn compete(schedule: Schedule) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = configured(&dir);
+    config.compaction.fan_in = 2;
     config.checkpoint.interval = Duration::ZERO;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     assert_eq!(config.analytics_write.jobs, 1);

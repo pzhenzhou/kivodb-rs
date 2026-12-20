@@ -89,6 +89,7 @@ async fn analytics_compaction_disable_during_build_abandons_owned_work() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (service, table, _objects, reader) = setup(&config).await;
     compaction_flush_values(&table, vec![1, 2]).await;
@@ -139,7 +140,7 @@ async fn analytics_compaction_disable_during_build_abandons_owned_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn analytics_compaction_timer_checks_without_building_full_files() {
+async fn analytics_compaction_timer_skips_disjoint_full_files() {
     use crate::write::lanes::MaintenanceHost;
 
     let directory = tempfile::tempdir().unwrap();
@@ -174,10 +175,15 @@ async fn analytics_compaction_timer_checks_without_building_full_files() {
         maintenance::turn(&table.inner).await;
         tests::until(|| !table.maintenance_sample().compaction_active).await;
         let checked = table.maintenance_sample().compaction;
-        assert_eq!(checked.checks, 1);
-        assert_eq!(checked.lifecycle.no_candidate, 1);
+        assert_eq!(checked.checks, 0);
+        assert_eq!(checked.lifecycle.no_candidate, 0);
         assert_eq!(checked.lifecycle.builds, 0);
-        assert!(checked.lifecycle.selection_rejections().any(|(_, n)| n > 0));
+        assert!(
+            checked
+                .lifecycle
+                .selection_rejections()
+                .all(|(_, n)| n == 0)
+        );
         assert_eq!(table.checkpoint_sample().phase, CheckpointPhase::Idle);
     }
     table.inner.release_maintenance();
@@ -192,6 +198,7 @@ async fn analytics_compaction_close_and_drop_join_actual_build() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&directory);
         config.compaction.enabled = true;
+        config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (service, table, _objects, reader) = setup(&config).await;
         compaction_flush_values(&table, vec![1, 2]).await;
@@ -242,6 +249,7 @@ async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_tick
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (service, table, _objects, reader) = setup(&config).await;
     compaction_flush_values(&table, vec![1, 2]).await;
@@ -320,6 +328,7 @@ async fn analytics_compaction_close_retains_failed_cleanup_debt() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (_, table, _, reader) = setup(&config).await;
     compaction_flush_values(&table, vec![1, 2]).await;
@@ -376,6 +385,7 @@ async fn analytics_compaction_uploads_overlap_and_disable_drains_tickets() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     // Statistics now live in the shard. Opt in to Bloom so this fixture still
     // has three independent uploads: data, sparse boundaries, and Bloom.

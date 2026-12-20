@@ -27,6 +27,9 @@ pub(crate) struct Remote {
     pub snapshot: Option<Arc<ObjectRef>>,
     pub snapshot_generation: crate::common::identity::ManifestGeneration,
     pub deltas: Vec<Arc<ObjectRef>>,
+    /// Inclusive runs of unchanged exact state after the snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_generations: Vec<(u64, u64)>,
     /// Publication evidence already included in the snapshot; recovery does not replay it.
     pub covered_delta: Option<Arc<ObjectRef>>,
     #[serde(skip)]

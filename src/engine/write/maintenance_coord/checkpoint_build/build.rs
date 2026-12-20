@@ -48,7 +48,20 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     .ok_or_else(|| crate::checkpoint::corrupt("missing compaction base"))?
                     .clone();
                 let lease = reserve_compaction_workspace(&table)?;
-                let candidate = compaction_lock(&table)?.require_candidate()?;
+                let policy = compaction_lock(&table)?;
+                if let Some(inputs) = policy.ordinal_inputs(snapshot.generation)? {
+                    check_compaction_enabled(&table)?;
+                    *stage = AttemptStage::Encode;
+                    let changes =
+                        super::columns::maintain(&table, &view, &writer, &config, deadline, inputs)
+                            .await?;
+                    let data = crate::checkpoint::analytics::data::LocalData {
+                        files: Vec::new(),
+                        sorted: sort::Sorter::default().finish(&mut directory, &config)?,
+                    };
+                    return Ok((data, Vec::new(), None, None, None, Some(changes)));
+                }
+                let candidate = policy.require_candidate()?;
                 let commit_lease = compaction_accounting(&table)?.reserve_commit(
                     candidate.inputs.iter().map(|f| f.live()).sum(),
                     candidate.inputs.len(),
@@ -75,6 +88,16 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     readers,
                 )
                 .await
+                .map(|built| {
+                    (
+                        built.data,
+                        built.removed,
+                        Some(built.evidence),
+                        Some(built.mapping),
+                        Some(built.commit_lease),
+                        None,
+                    )
+                })
             }
             .await
             .and_then(|built| {
@@ -83,12 +106,17 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             });
             match result {
                 Ok((built, output)) => {
-                    let data = built.data;
-                    let removed = built.removed;
-                    let evidence = built.evidence;
+                    let (data, removed, evidence, mapping, commit_lease, mut ordinal) = built;
+                    let mut columns = BTreeMap::new();
+                    if let Some(changes) = &mut ordinal {
+                        for (key, change) in changes {
+                            change.stage(key.file_id(), &mut columns);
+                        }
+                    }
+                    let bytes = columns.values().map(|f| f.length()).sum::<u64>();
                     let id = output.publication().to_owned();
                     let report = LocalReady {
-                        compaction: Some(evidence.clone()),
+                        compaction: evidence.clone(),
                         target: CommitPoint {
                             history: view.identity().clone(),
                             csn: view.indexed_csn(),
@@ -97,22 +125,24 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         utilization: Utilization {
                             winners: data.files.iter().map(|f| f.rows).sum(),
                             result_records: view.indexed_csn() - view.checkpoint_csn(),
-                            artifact_bytes: data.files.iter().map(|f| f.length).sum(),
-                            artifact_count: data.files.len(),
+                            artifact_bytes: bytes
+                                + data.files.iter().map(|f| f.length).sum::<u64>(),
+                            artifact_count: data.files.len() + columns.len(),
                             workspace_bytes: config.memory_bytes,
                             build_time: started.elapsed(),
                             ..Default::default()
                         },
                     };
                     let proposal = Arc::new(Ready {
+                        ordinal,
                         cut: None,
                         exact_resources: self.exact_resources.clone(),
                         exact_work: self.exact_work.clone(),
                         exact_directory: self.exact_directory.clone(),
                         view,
                         removed,
-                        mapping: Some(built.mapping),
-                        evidence: Some(evidence),
+                        mapping,
+                        evidence,
                         output,
                         config,
                         writer: self.compaction_publication_writer.for_round(round.clone()),
@@ -121,10 +151,10 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         table: self.table.clone(),
                         deletions: self.deletions.clone(),
                         state: Mutex::new(Some(FreezeState {
-                            commit_lease: Some(built.commit_lease),
+                            commit_lease,
                             exact: None,
                             data,
-                            columns: BTreeMap::new(),
+                            columns,
                             artifacts: BTreeMap::new(),
                             objects: BTreeMap::new(),
                             packs: BTreeMap::new(),
@@ -305,6 +335,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         report,
                         directory,
                         proposal: Arc::new(Ready {
+                            ordinal: None,
                             cut,
                             exact_resources: self.exact_resources.clone(),
                             exact_work: self.exact_work.clone(),

@@ -540,9 +540,16 @@ async fn slow_streaming_query_preserves_snapshot_across_checkpoints_compaction_a
             );
             checkpoint_advances += 1;
 
-            if run_compaction_round(&table).await? {
-                compaction_rounds += 1;
+            // Each purge retires one file. Allow one job per file at this
+            // cut, stopping on empty completion. Count productive rounds once.
+            let mut compacted = false;
+            for _ in 0..table.maintenance_sample().base_files {
+                if !run_compaction_round(&table).await? {
+                    break;
+                }
+                compacted = true;
             }
+            compaction_rounds += usize::from(compacted);
 
             deleted_during_slow_query += drain_gc(&store, &table, 4).await?;
 

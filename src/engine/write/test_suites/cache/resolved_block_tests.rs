@@ -284,3 +284,6 @@ async fn m9_resolved_warm_exact() {
     f.repeat("SELECT score FROM samples WHERE id=7").await;
     f.db.close().await.unwrap();
 }
+
+#[path = "ordinal_block_tests.rs"]
+mod ordinal;

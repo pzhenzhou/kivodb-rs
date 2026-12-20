@@ -51,6 +51,40 @@ pub(super) fn victim(
         .map(|(i, _)| i)
 }
 
+/// Restore two free slots. An existing output absorbs another source
+/// from its domain without opening another object.
+pub(super) fn preventive_victim(
+    groups: &[(Domain, Vec<PatchPack>)],
+    outputs: &Outputs,
+    legacy: usize,
+) -> Option<usize> {
+    if let Some(i) = groups.iter().position(|(_, g)| {
+        PatchPack::needs_repack(g) || crate::checkpoint::compaction::ordinal::at_risk(g)
+    }) {
+        return Some(i);
+    }
+    if groups.len() + legacy + outputs.len() + 2 <= MAX_PATCH_OBJECTS {
+        return None;
+    }
+    groups
+        .iter()
+        .enumerate()
+        .filter(|(_, (domain, _))| {
+            outputs.contains_key(domain)
+                || groups.iter().filter(|(other, _)| other == domain).count() > 1
+        })
+        .min_by_key(|(_, (domain, g))| {
+            let fragmented =
+                g.iter().map(|p| p.spans().count()).sum::<usize>() < g[0].object_blocks() as usize;
+            (
+                !fragmented,
+                !outputs.contains_key(domain),
+                g[0].source().0.length(),
+            )
+        })
+        .map(|(i, _)| i)
+}
+
 fn rows(blocks: &super::Blocks) -> usize {
     blocks.values().map(RecordBatch::num_rows).sum()
 }

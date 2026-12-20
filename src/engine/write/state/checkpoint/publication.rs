@@ -38,13 +38,14 @@ pub(in crate::write) struct FenceAttempt {
 
 pub(in crate::write) enum InstallMode {
     Paused(String),
+    OrdinalMaintenance,
     Advancing(Box<Mutex<Option<CatchUp>>>),
 }
 impl InstallMode {
     pub(in crate::write) fn pause(&self) -> Option<&str> {
         match self {
             Self::Paused(token) => Some(token),
-            Self::Advancing(_) => None,
+            Self::Advancing(_) | Self::OrdinalMaintenance => None,
         }
     }
 }
@@ -304,7 +305,7 @@ pub(in crate::write) enum Cleanup {
 
 impl Cleanup {
     pub(in crate::write) fn compacting(&self) -> bool {
-        matches!(self,Self::Bundle{proposal,..} if proposal.physical_rewrite())
+        matches!(self,Self::Bundle{proposal,..} if proposal.compacting())
     }
 }
 
@@ -351,7 +352,7 @@ impl Round {
             Round::Cleaning { compacting } => *compacting,
             round => round
                 .bundle()
-                .is_some_and(|bundle| bundle.proposal.physical_rewrite()),
+                .is_some_and(|bundle| bundle.proposal.compacting()),
         }
     }
 

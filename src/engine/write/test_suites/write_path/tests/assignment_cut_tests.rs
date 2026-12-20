@@ -94,6 +94,7 @@ async fn assignment_cut_spills_bounded_groups_within_one_revision() {
 async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
+    c.compaction.deleted_percent = 1;
     c.write.maintenance_bytes += c.compaction.memory_bytes;
     let objects = Arc::new(Memory::default());
     let db = Database::initialize(objects.clone(), c.clone(), "db".into())
@@ -101,11 +102,19 @@ async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
         .unwrap();
     let id = events(&db).await;
     let w = db.writer(&id).unwrap();
-    let keys = (0..64).collect::<Vec<_>>();
-    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 64]))))
+    let keys = (0..65).collect::<Vec<_>>();
+    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 65]))))
         .await
         .unwrap();
     checkpoint(&w).await;
+    // Retire a sentinel so the remapping test has genuine purge debt.
+    w.delete(Delete {
+        keys: cols(&[64], None, None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    let keys = keys[..64].to_vec();
     let base = || {
         w.read_view()
             .unwrap()
@@ -566,6 +575,7 @@ async fn multi_split_reversed_assignment_reads_only_the_missing_sibling() {
 async fn compaction_streams_and_remaps_multi_column_assignments() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
+    c.compaction.deleted_percent = 1;
     c.checkpoint.rows_per_file = 16384;
     c.checkpoint.memory_bytes = 64 << 20;
     c.write.maintenance_bytes = 1 << 30;
@@ -606,8 +616,16 @@ async fn compaction_streams_and_remaps_multi_column_assignments() {
         }
         RecordBatch::try_from_iter(cols).unwrap()
     };
-    w.put(Put::new(batch(&keys, 0))).await.unwrap();
+    let sentinels = (8192..8320).collect::<Vec<_>>();
+    let initial = (0..8320).collect::<Vec<_>>();
+    w.put(Put::new(batch(&initial, 0))).await.unwrap();
     checkpoint(&w).await;
+    w.delete(Delete {
+        keys: batch(&sentinels, 0).project(&[0]).unwrap(),
+        timeout: None,
+    })
+    .await
+    .unwrap();
     w.update(Update::new(batch(&keys[..1], 1))).await.unwrap();
     checkpoint(&w).await;
     let view = w.read_view().unwrap();
@@ -818,17 +836,26 @@ async fn queued_build_yields_when_a_second_batch_arrives() {
     cfg.checkpoint.batch_rows = 2;
     cfg.checkpoint.trigger_bytes = u64::MAX;
     cfg.compaction.enabled = false;
+    cfg.compaction.deleted_percent = 1;
     cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
     let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
         .await
         .unwrap();
     let id = events(&db).await;
     let w = db.writer(&id).unwrap();
-    let keys = (0..64).collect::<Vec<_>>();
-    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 64]))))
+    let keys = (0..65).collect::<Vec<_>>();
+    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 65]))))
         .await
         .unwrap();
     checkpoint(&w).await;
+    // Retire a sentinel so the remapping test has genuine purge debt.
+    w.delete(Delete {
+        keys: cols(&[64], None, None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+
     w.update(Update::new(cols(&[0], None, Some(&[Some("new")]))))
         .await
         .unwrap();

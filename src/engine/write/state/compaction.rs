@@ -14,7 +14,10 @@ use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejec
 use crate::checkpoint::compaction::{AttemptStage, Readers, select};
 #[path = "compaction_lifecycle.rs"]
 mod lifecycle;
+#[path = "compaction_ordinal.rs"]
+mod ordinal;
 pub use lifecycle::Lifecycle;
+pub(in crate::write) use ordinal::Batch;
 
 use crate::common::config::CompactionConfig;
 use crate::common::identity::CommitPoint;
@@ -147,6 +150,8 @@ pub(crate) struct State {
     catalog: Option<Arc<Catalog>>,
     catalog_failure: Option<EngineError>,
     candidate: Option<Arc<Candidate>>,
+    ordinal: Option<Arc<Batch>>,
+    ordinal_retry: Option<(Generation, usize)>,
     enabled: Option<bool>,
     records: Vec<Record>,
     bytes: u64,
@@ -183,6 +188,8 @@ impl Default for State {
             catalog: None,
             catalog_failure: None,
             candidate: None,
+            ordinal: None,
+            ordinal_retry: None,
             enabled: None,
             records: Vec::new(),
             bytes: 0,
@@ -259,6 +266,10 @@ impl State {
         error: Option<&EngineError>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        if self.ordinal.take().is_some() {
+            self.dirty = true;
+            return self.settle_io(config, None);
+        }
         if let Some(error) = error {
             self.lifecycle.reject(AttemptStage::Admission, error);
             self.failure = match error {
@@ -279,6 +290,9 @@ impl State {
     }
 
     pub(in crate::write) fn abandon_ready(&mut self) {
+        if self.ordinal.is_some() {
+            return;
+        }
         self.lifecycle
             .reject(AttemptStage::Publication, &EngineError::Cancelled);
     }
@@ -293,6 +307,9 @@ impl State {
         outcome: Result<&checkpoint::LocalReady, &EngineError>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        if self.ordinal.is_some() {
+            return self.finish_ordinal(outcome, config);
+        }
         let Some(candidate) = self.candidate.clone() else {
             return Ok(());
         };
@@ -372,7 +389,7 @@ impl State {
             .collect();
         Ok(Admission {
             threshold,
-            quiet: now.duration_since(self.last_flush) >= config.quiet_after,
+            quiet: self.quiet(config, now),
             serve_dead: self.dead_rounds >= DEAD_WAIT_ROUNDS,
             moved_rows: self.budget_limits(config).rows,
             settings,
@@ -389,15 +406,26 @@ impl State {
         retry_attempts: usize,
         account: &Accounting,
     ) -> Result<(), EngineError> {
+        if self
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.generation != catalog_generation)
+        {
+            return Err(EngineError::Conflict {
+                reason: "catalog advanced during selection".into(),
+            });
+        }
         self.dirty = false;
         self.exhausted = (selected.candidate.is_none()
             && !self.records.iter().any(|r| {
                 !r.no_benefit && r.attempts < config.max_attempts && r.retry_at > Instant::now()
             }))
         .then_some((
-            catalog_generation,
+            self.catalog
+                .as_ref()
+                .map_or(catalog_generation, |c| c.layout),
             threshold,
-            self.last_flush.elapsed() >= config.quiet_after,
+            selected.quiet,
         ));
         self.failure = LastFailure::None;
         self.checks += 1;
@@ -458,7 +486,7 @@ impl State {
         uploaded: Option<u64>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
-        if !flushed {
+        if !flushed && self.ordinal.is_none() {
             if uploaded.is_some() {
                 self.lifecycle.installed();
             }
@@ -466,17 +494,25 @@ impl State {
                 .candidate
                 .as_ref()
                 .map_or(0, |candidate| candidate.input_bytes);
-            let consumed = uploaded.map(|bytes| bytes.saturating_add(input));
-            self.settle_io(config, consumed)?;
+            self.settle_io(config, uploaded.map(|bytes| bytes.saturating_add(input)))?;
             self.candidate = None;
-        }
-        if flushed {
-            self.last_flush = Instant::now();
-            self.dirty = true;
         }
         match catalog {
             Some(Ok(catalog)) => {
-                self.invalidate(catalog, config);
+                if self
+                    .catalog
+                    .as_ref()
+                    .is_none_or(|old| old.layout != catalog.layout)
+                {
+                    self.invalidate(catalog, config);
+                    if flushed {
+                        self.last_flush = Instant::now();
+                    }
+                    self.dirty = catalog.due(config, self.threshold(config, Instant::now()));
+                    self.exhausted = None;
+                }
+                self.ordinal_retry = None;
+                self.dirty |= catalog.ordinal_due;
                 self.catalog_failure = None;
                 self.catalog = Some(catalog.clone());
             }
@@ -494,6 +530,9 @@ impl State {
         &mut self,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        if self.ordinal.take().is_some() {
+            self.dirty = true;
+        }
         if self.candidate.is_some() {
             self.abandon_ready();
         }
@@ -503,19 +542,22 @@ impl State {
     }
 
     pub(in crate::write) fn periodic_due(&self, config: &CompactionConfig) -> bool {
-        let now = Instant::now();
-        self.catalog.as_ref().is_none_or(|catalog| {
-            self.exhausted
-                != Some((
-                    catalog.generation,
-                    self.threshold(config, now),
-                    now.duration_since(self.last_flush) >= config.quiet_after,
-                ))
-        })
+        self.ordinal_retry
+            .is_some_and(|(_, attempts)| attempts < config.max_attempts)
+            || self.physical_due(config)
     }
 
-    pub(in crate::write) fn urgent(&self, config: &CompactionConfig) -> bool {
-        self.max_fanout >= config.warn_fanout || self.dead_rounds >= DEAD_WAIT_ROUNDS
+    pub(in crate::write) fn physical_due(&self, config: &CompactionConfig) -> bool {
+        let now = Instant::now();
+        let threshold = self.threshold(config, now);
+        self.catalog.as_ref().is_none_or(|catalog| {
+            catalog.due(config, threshold)
+                && self.exhausted.is_none_or(|(layout, checked, quiet)| {
+                    layout != catalog.layout
+                        || threshold != checked
+                        || quiet != self.quiet(config, now)
+                })
+        })
     }
 
     pub(in crate::write) fn is_dirty(&self) -> bool {
@@ -621,6 +663,7 @@ impl State {
             });
         }
         self.pause = None;
+        self.ordinal_retry = None;
         self.paused_at = None;
         self.catalog_failure = None;
         self.dirty = true;
@@ -724,6 +767,9 @@ impl State {
     }
 
     pub(in crate::write) fn commit_start(&mut self, now: Instant) {
+        if self.ordinal.is_some() {
+            return;
+        }
         self.commit_started = Some(now);
         self.unknown_started = None;
         self.commit_window = Duration::ZERO;
@@ -750,8 +796,12 @@ impl State {
         }
     }
 
+    fn quiet(&self, config: &CompactionConfig, now: Instant) -> bool {
+        now.duration_since(self.last_flush) >= config.quiet_after
+    }
+
     fn threshold(&self, config: &CompactionConfig, now: Instant) -> usize {
-        if now.duration_since(self.last_flush) >= config.quiet_after {
+        if self.quiet(config, now) {
             config.quiet_fan_in
         } else {
             config.fan_in
@@ -825,6 +875,9 @@ impl State {
     }
 
     fn invalidate(&mut self, catalog: &Catalog, config: &CompactionConfig) -> Vec<Record> {
+        if self.records.is_empty() && !matches!(self.failure, LastFailure::NoBenefit(_)) {
+            return Vec::new();
+        }
         let files: Vec<_> = catalog.entries.values().cloned().collect();
         let mut retired = Vec::new();
         let mut kept = Vec::new();

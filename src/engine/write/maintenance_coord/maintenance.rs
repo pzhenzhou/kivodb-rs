@@ -164,7 +164,6 @@ pub(super) fn start_timer(table: &Arc<Table>) {
                 return;
             };
             let mut changed = t.index_changed.subscribe();
-            let mut deferred = t.compaction_deferred.subscribe();
             if t.index_stopped.load(Ordering::Acquire) {
                 t.timer_done.send_replace(true);
                 return;
@@ -179,25 +178,11 @@ pub(super) fn start_timer(table: &Arc<Table>) {
                 t.service.index_lane.request(&t);
             }
             observe(&t).await;
-            let queries = t.service.queries.clone();
-            let deadline = *deferred.borrow_and_update();
-            let wait = deadline
-                .filter(|end| *end > tokio::time::Instant::now() && queries.active_queries() > 0);
             t.service.maintenance_lane.request(&t);
             drop(t);
-            // Only histories with deferred work subscribe to foreground idle.
-            // Keep the original timer and shutdown/index wakeups armed.
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {},
                 _ = changed.changed() => {},
-                _ = deferred.changed() => {},
-                _ = async {
-                    let Some(end) = wait else {return};
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(end) => {},
-                        _ = queries.foreground_idle() => {},
-                    }
-                }, if wait.is_some() => {},
             }
         }
     });
@@ -249,36 +234,19 @@ fn automatic_selection(table: &Table) -> bool {
     let Ok(state) = compaction_lock(table) else {
         return false;
     };
-    if !state.enabled(config) {
+    if table.index_stopped.load(Ordering::Acquire) || !state.enabled(config) {
         return false;
     }
     let dirty = state.is_dirty();
     let periodic = state.periodic_due(config);
-    let urgent = state.urgent(config);
     drop(state);
-    if !(dirty
+    dirty
         || periodic
             && table
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .compaction_interval_due(config.interval))
-    {
-        return false;
-    }
-    if urgent || table.service.queries.active_queries() == 0 {
-        return true;
-    }
-    let now = tokio::time::Instant::now();
-    let end = *table.compaction_deferred.borrow();
-    if let Some(end) = end {
-        return now >= end;
-    }
-    // One normal compaction period is the maximum headroom deferral.
-    table
-        .compaction_deferred
-        .send_replace(Some(now + config.interval));
-    false
+                .compaction_interval_due(config.interval)
 }
 
 pub(super) async fn turn(table: &Arc<Table>) {
@@ -611,7 +579,7 @@ fn aggregate_pressure(e: &EngineError) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn compaction_headroom_reopens_on_idle_and_has_a_fixed_deadline() {
+async fn compaction_structural_gate_is_independent_of_running_queries() {
     use crate::api::ServiceLifecycle;
     use crate::query::tests::{QueryMemory, Registering};
     let dir = tempfile::tempdir().unwrap();
@@ -639,7 +607,7 @@ async fn compaction_headroom_reopens_on_idle_and_has_a_fixed_deadline() {
         r
     };
     let hold = running();
-    assert!(!automatic_selection(table));
+    assert!(automatic_selection(table));
     let mut idle = Box::pin(queries.foreground_idle());
     assert!(futures_util::poll!(&mut idle).is_pending());
     drop(hold);
@@ -647,7 +615,7 @@ async fn compaction_headroom_reopens_on_idle_and_has_a_fixed_deadline() {
     assert!(automatic_selection(table));
     let hold = running();
     tokio::time::advance(cfg.compaction.interval / 2).await;
-    assert!(!automatic_selection(table));
+    assert!(automatic_selection(table));
     tokio::time::advance(cfg.compaction.interval / 2).await;
     assert!(automatic_selection(table));
     assert_eq!(queries.active_queries(), 1);

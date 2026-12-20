@@ -387,6 +387,7 @@ async fn analytics_compaction_small_files_resumes_capability() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = publication_tests::configured(&dir);
     c.compaction.enabled = true;
+    c.compaction.fan_in = 2;
     c.write.maintenance_bytes += c.compaction.memory_bytes;
     let (_service, table, _memory, reader) = setup(&c).await;
     let mut originals = Vec::new();

@@ -49,6 +49,10 @@ pub struct Lifecycle {
     pub builds: u64,
     pub builds_completed: u64,
     pub publications: u64,
+    /// Same-C descriptor jobs have separate totals. They move no rows.
+    pub ordinal_builds_completed: u64,
+    pub ordinal_publications: u64,
+    pub ordinal_encoded_bytes: u64,
     pub input_files: u64,
     pub output_files: u64,
     pub moved_rows: u64,
@@ -70,6 +74,15 @@ impl Lifecycle {
             builds,
             ..self.clone()
         }
+    }
+
+    pub(super) fn ordinal_installed(&mut self) {
+        self.ordinal_publications += 1;
+    }
+
+    pub(super) fn ordinal_built(&mut self, report: &LocalReady) {
+        self.ordinal_builds_completed += 1;
+        self.ordinal_encoded_bytes += report.utilization.artifact_bytes;
     }
 
     pub(super) fn installed(&mut self) {
@@ -179,6 +192,7 @@ mod tests {
             rejections.add(reason);
         }
         let pass = select::Selection {
+            quiet: false,
             candidate: None,
             max_fanout: 0,
             examined: 5,

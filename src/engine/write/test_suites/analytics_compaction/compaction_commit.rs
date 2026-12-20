@@ -46,7 +46,6 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
         &config.compaction,
         config.compaction.fan_in,
         false,
-        &[],
     )
     .unwrap()
     .candidate()
@@ -61,6 +60,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
         inputs: vec![file],
         paths: Vec::new(),
         counts: Vec::new(),
+        coverage: Vec::new(),
     });
     let mut limits = config.compaction.clone();
     limits.memory_bytes = 1;
@@ -95,6 +95,7 @@ async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new
         let directory = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&directory);
         config.compaction.enabled = true;
+        config.compaction.fan_in = 3;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (_service, table, _objects, reader) = setup(&config).await;
         compaction_flush_values(&table, vec![1, 2]).await;
@@ -102,6 +103,7 @@ async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new
         compaction_flush_values(&table, vec![20, 21]).await;
         let snapshot = table.read_view().unwrap().directories().unwrap().clone();
         let files = fixture_files(&reader, snapshot.clone()).await;
+        let plan = super::fixtures::three_file_plan(&table, &files);
         let input_keys: Vec<_> = files
             .iter()
             .map(|file| FileKey::from_file(file.data()))
@@ -121,18 +123,19 @@ async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new
             })
             .await
             .unwrap();
-        let build = table.request_compaction().unwrap();
-        // Both opens must overlap before either input can advance.
+        let build = fixed_compaction(&table, plan);
+        tokio::pin!(build);
+        // All three opens must overlap before any input can advance.
         tokio::select! {
             entered = source.entered.acquire_many(3) => entered.unwrap().forget(),
-            completed = build.clone().wait() => panic!("build completed before three concurrent inputs: {completed:?}"),
+            _ = &mut build => panic!("build completed before three concurrent inputs"),
         }
         for value in &values {
             compaction_flush_values(&table, vec![*value]).await;
         }
         let head = table.read_view().unwrap();
         source.release.add_permits(3);
-        build.wait().await.unwrap();
+        assert_eq!(build.await.compaction.unwrap().input_files, 3);
         let result = table.publish_checkpoint().unwrap().wait().await;
         if values == vec![5] || values == vec![1, 2] {
             assert!(
@@ -193,6 +196,7 @@ async fn analytics_compaction_pre_cas_drop_and_deferred_noop() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&directory);
         config.compaction.enabled = true;
+        config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (_, table, memory, reader) = setup(&config).await;
         compaction_flush_values(&table, vec![1, 2]).await;
@@ -259,6 +263,7 @@ async fn analytics_compaction_commit_limits_stop_before_cas() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&directory);
         config.compaction.enabled = true;
+        config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (_, table, memory, reader) = setup(&config).await;
         compaction_flush_values(&table, vec![1, 2]).await;
@@ -323,6 +328,7 @@ async fn analytics_compaction_definite_cas_rejection_releases_owner() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&directory);
         config.compaction.enabled = true;
+        config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (_, table, memory, reader) = setup(&config).await;
         compaction_flush_values(&table, vec![1, 2]).await;
@@ -383,6 +389,7 @@ async fn analytics_compaction_non_d_new_pk_mismatch_is_corruption() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (_, table, memory, reader) = setup(&config).await;
     compaction_flush_values(&table, vec![1, 2]).await;

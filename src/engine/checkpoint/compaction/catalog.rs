@@ -102,10 +102,22 @@ pub(crate) struct Entry {
     // Advisory observations belong to the source version, outside equality
     // and the persisted descriptor. The entry lease includes this storage.
     floor: Mutex<CanonicalFloor>,
-    patch_changed: Option<Generation>,
+    pub ordinal: std::sync::OnceLock<super::ordinal::Debt>,
     _lease: Option<Retained>,
 }
 impl Entry {
+    pub(super) fn small(&self, config: &CompactionConfig) -> bool {
+        self.live() > 0
+            && u128::from(self.live()) * config.merge_base as u128 <= config.target_rows as u128
+            && self.live_bytes() * config.merge_base as f64 <= config.target_bytes as f64
+    }
+
+    pub(super) fn purge(&self, config: &CompactionConfig) -> bool {
+        self.deleted() != 0
+            && u128::from(self.deleted()) * 100
+                >= u128::from(self.rows()) * u128::from(config.deleted_percent)
+    }
+
     pub(super) fn floor(&self) -> CanonicalFloor {
         self.floor.lock().map(|floor| *floor).unwrap_or_default()
     }
@@ -123,8 +135,8 @@ impl Entry {
         }
     }
 
-    pub(super) fn fresh_patch(&self, generation: Generation) -> bool {
-        self.patch_changed == Some(generation)
+    pub(super) fn same_layout(&self, other: &Self) -> bool {
+        self.state.data() == other.state.data() && self.live() == other.live()
     }
 
     pub fn rows(&self) -> u64 {
@@ -178,6 +190,13 @@ pub(crate) fn entry(
         + max.len()
         + data.file_id().len()) as u64;
     charge += state.patches().directory_bytes() as u64;
+    // Include the bounded classification memo, including spare Vec capacity.
+    charge += state
+        .patches()
+        .packs()
+        .filter(|p| !p.dense())
+        .map(|p| p.spans().count() * 2 * size_of::<super::ordinal::Promotion>())
+        .sum::<usize>() as u64;
     for object in [data.data(), data.metadata()]
         .into_iter()
         .chain(state.patches().objects())
@@ -196,15 +215,26 @@ pub(crate) fn entry(
         state,
         charge,
         floor: Mutex::default(),
-        patch_changed: None,
+        ordinal: Default::default(),
         _lease: lease.map(Retained::from_arc),
     }))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Debt {
+    purge: bool,
+    small: usize,
+    peak: usize,
 }
 
 #[derive(Clone)]
 pub(crate) struct Catalog {
     pub identity: TableHistory,
     pub generation: Generation,
+    /// Last change to Base geometry or live mass. Patch-only cuts keep it.
+    pub layout: Generation,
+    debt: Option<Debt>,
+    pub ordinal_due: bool,
     pub entries: OrdMap<Vec<u8>, Arc<Entry>>,
     pub bytes: u64,
     accounting: Option<Arc<Accounting>>,
@@ -218,6 +248,9 @@ impl Catalog {
         Self {
             identity,
             generation,
+            layout: generation,
+            debt: None,
+            ordinal_due: false,
             entries: OrdMap::new(),
             bytes: 0,
             accounting,
@@ -245,15 +278,6 @@ impl Catalog {
         if let Some(bound) = bound {
             replacement.floor = Mutex::new(bound);
         }
-        // A cold load has no evidence of recent activity. Preserve age on
-        // deletion-only replacements, including repeated changes in one cut.
-        if let Some(old) = prior {
-            replacement.patch_changed = if old.state.patches() != replacement.state.patches() {
-                Some(self.generation)
-            } else {
-                old.patch_changed
-            };
-        }
         let old = prior.map_or(0, |old| old.charge);
         let bytes = self
             .bytes
@@ -263,6 +287,10 @@ impl Catalog {
             .ok_or(EngineError::ResourceExhausted {
                 resource: "compaction catalog",
             })?;
+        if prior.is_none_or(|old| !old.same_layout(&entry)) {
+            self.layout = self.generation;
+            self.debt = None;
+        }
         self.entries.insert(entry.key.encoded(), entry);
         self.bytes = bytes;
         Ok(())
@@ -287,10 +315,100 @@ impl Catalog {
                         checkpoint::corrupt("compaction catalog missing retirement")
                     })?;
                     next.bytes -= old.charge;
+                    next.layout = generation;
+                    next.debt = None;
                 }
             }
         }
         Ok(next)
+    }
+
+    // FileKey order starts with the cluster minimum. Only the largest
+    // fan_in ends matter for the trigger. Selection computes the exact peak.
+    fn debt(&self, config: &CompactionConfig) -> Debt {
+        if let Some(debt) = self.debt {
+            return debt;
+        }
+        let mut debt = Debt::default();
+        let mut ends = Vec::<&[u8]>::with_capacity(config.fan_in);
+        for file in self.entries.values() {
+            if file.purge(config) {
+                debt.purge = true;
+                break;
+            }
+            debt.small += usize::from(file.small(config));
+            let (min, max) = file.bounds();
+            ends.retain(|end| *end >= min);
+            ends.push(max);
+            debt.peak = debt.peak.max(ends.len());
+            if debt.peak >= config.fan_in || debt.small >= config.fan_in.max(config.merge_base) {
+                break;
+            }
+        }
+        debt
+    }
+
+    pub(crate) fn recover_ordinals(&mut self, schema: &crate::common::schema::TableDef) {
+        for entry in self.entries.values() {
+            let debt = entry
+                .ordinal
+                .get_or_init(|| super::ordinal::Debt::classify(&entry.state, schema, |_, _| None));
+            self.ordinal_due |= debt.due();
+        }
+    }
+
+    pub(crate) fn update_ordinals(
+        &mut self,
+        previous: &Self,
+        changes: &[FileChange],
+        schema: &crate::common::schema::TableDef,
+        known: impl Fn(&FileKey, u64, u32) -> Option<bool>,
+    ) {
+        // Only new descriptors need classification. A retained immutable span
+        // inherits the previous observation, including a negative result.
+        let mut due = false;
+        for change in changes {
+            let key = change.key.encoded();
+            let Some(next) = self.entries.get(&key) else {
+                continue;
+            };
+            let old = previous.entries.get(&key);
+            let debt = next.ordinal.get_or_init(|| {
+                super::ordinal::Debt::classify(&next.state, schema, |field, block| {
+                    if let Some(value) = known(&change.key, field, block) {
+                        return Some(value);
+                    }
+                    let old = old?;
+                    let binding = |entry: &Entry| {
+                        entry
+                            .state
+                            .patches()
+                            .block(field, u64::from(block))
+                            .map(|(p, span)| (p.source().0.clone(), span))
+                    };
+                    if binding(old) != binding(next) {
+                        return None;
+                    }
+                    old.ordinal.get()?.decision(field, block)
+                })
+            });
+            due |= debt.due();
+        }
+        self.ordinal_due = due
+            || (previous.ordinal_due
+                && self
+                    .entries
+                    .values()
+                    .any(|entry| entry.ordinal.get().is_some_and(|debt| debt.due())));
+    }
+
+    pub(crate) fn prepare_debt(&mut self, config: &CompactionConfig) {
+        self.debt = Some(self.debt(config));
+    }
+
+    pub(crate) fn due(&self, config: &CompactionConfig, threshold: usize) -> bool {
+        let debt = self.debt(config);
+        debt.purge || debt.small >= threshold.max(config.merge_base) || debt.peak >= threshold
     }
 
     pub(crate) fn seed_schema(&self, schema: &crate::common::schema::TableDef, target: u64) {
@@ -363,6 +481,7 @@ impl Catalog {
         if catalog.entries.len() as u64 != expected {
             return Err(checkpoint::corrupt("compaction catalog EOF coverage"));
         }
+        catalog.prepare_debt(config);
         Ok(catalog)
     }
 }

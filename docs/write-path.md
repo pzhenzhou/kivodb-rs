@@ -99,8 +99,9 @@ space for future checkpoint keys. Before CAS, the checkpoint owner protects
 enough pool capacity to complete one private candidate for the frozen file
 directory. If another owner or reader holds that capacity, the checkpoint
 defers before CAS. It keeps the demand for installation.
-Physical compaction and same-`C` directory or coverage refreshes pause `Q`
-during publication.
+Physical compaction and same-`C` exact-directory or coverage refreshes
+pause `Q` during publication. Ordinal maintenance preserves Base row
+positions and leaves indexing active.
 
 Patch consolidation combines winning patches with each establishing Tail
 row. In `analytics-zonemap-shard/4`, `FilePatches` maps each changed field and
@@ -118,9 +119,18 @@ Consolidate the winning changes for a block with its previous replacements.
 Sparse blocks store strictly increasing local UInt16 positions and nullable
 values. An omitted position retains its Base value. Keep whole Dynamic
 values unshredded. For Fixed values, compare the estimated uncompressed
-buffers including validity and positions. Use the complete block when
-the sparse buffers would be at least as large. Estimate variable widths
-from the changed values. A dense block stays dense on later edits.
+buffers including validity and positions. For a block of `n` rows with
+`d` changes, promote when `P(d) + V(d) + 2d >= P(n) + V(n)`. Here `P`
+is the Arrow payload size and `V` is the nullable validity bitmap size.
+Use the clipped length of the final block and the individual span length.
+Estimate variable widths from changed values.
+
+On an advancing cut, write a full Fixed replacement directly if all
+positions changed. A dense block stays dense. When maintenance is enabled,
+keep a partial Fixed crossover sparse within the existing safety limits.
+The background worker reads the missing Base values. When disabled, the
+cut performs the crossover inline. Dynamic values stay sparse or use the
+existing row fallback.
 
 For each Base file, a cut packs Fixed blocks into one object when they fit.
 Keep Dynamic replacements in a separate sparse object. Order bindings in
@@ -150,19 +160,64 @@ and remove affected Bloom references. Reuse the Base ordinals and masks.
 If the patch plan exceeds its object or workspace limits, or a Dynamic
 replacement requires dense storage or exceeds the existing file-wide
 one-eighth limit, use row materialization for the entire file's changes.
-Write sorted
-replacements and update masks and exact PK locations together. Compaction
-checks input patch identities and can remove patches without increasing
-overlap or file count. During installation
-replay surviving effects in `(T,Q]` against the new directory, including
-keys with patches alone. Same-C compaction remaps later Base patches
+Write sorted replacements and update masks and exact PK locations
+together. When installing an advancing checkpoint, replay surviving
+effects in `(T,Q]` against the new directory, including keys with patches
+alone.
+
+### Background column maintenance
+
+The catalog tracks patch debt independently of physical layout. Use the
+descriptor for fixed-width crossover and retain observed variable-width
+decisions while the source span is unchanged. After recovery, classify
+unknown variable-width spans in bounded maintenance work. Reuse negative
+decisions. Cache admission remains with queries.
+
+Repack when fewer than two object slots remain or one more span removal
+could violate the half-live bound of an already fragmented object or
+binding. Dropping a final span retires its binding. Rebuilding an intact
+binding cannot improve its headroom. Prefer fragmented sources and small
+compatible sources. Preserve the domain, representation and order of
+unpromoted blocks. Fuse consolidation and promotion in a bounded batch.
+An eligible physical rewrite takes precedence. An explicit request without
+eligible work completes without a publication.
+
+### Same-`C` publication
+
+Physical compaction can change Base file identities and row positions.
+Verify the input patch identities before publication. Publish relocated
+PK entries and deletions in the same generation. Remap later Base patches
 and deletion positions through the input-to-output ordinal mapping.
 
-**Why compaction is separate**: Compaction rewrites physical files
-asynchronously at the same `C` (new generation with relocated PK entries and
-remapped deletions). Because row ordinals are file-local, publishing relocated
-keys and deletions in the same generation keeps pinned readers consistent while
-preventing large rewrites from blocking `C` advancement or WAL reclamation.
+Ordinal maintenance replaces column descriptors while keeping the same
+Base files, row positions, deletion masks and logical values. It preserves
+the physical layout epoch. The proposal must match the current history,
+parent manifest, generation and `C`. Reject a stale proposal before CAS.
+Reuse the operation and revision roots. Skip PK writes, relocation,
+index handoff and the index pause. After remote confirmation, complete
+local exact installation. Under the publication lock, attach the new Base
+and its protection to the latest indexed view. Keep its `Q`, roots, Tail
+and anchors together. Readers of the old view retain its manifest pin.
+The same unknown-outcome and crash rules apply to both modes.
+
+### Exact directory generation coverage
+
+An ordinal publication carries the parent exact state into the next
+generation. The manifest records inclusive pairs in
+`pk.carried_generations`. An absent field means no carries. Writers omit
+empty lists. Ranges must be sorted, disjoint, coalesced, strictly above
+`snapshot_generation` and within the manifest generation. At most
+`deltas.len() + 1` ranges can occur. A new snapshot clears all covered
+ranges and deltas.
+
+Recovery starts at the snapshot generation. Each subsequent generation
+must occur once, as a carry or as the next ordered delta. Reject gaps,
+overlaps and mismatched delta headers. The `analytics-pk-delta/1` header
+for generation `g` still names parent `g - 1`, even after a carry.
+Carries add no object references. The manifest retains the snapshot,
+covered delta and active deltas. The snapshot retains its shards.
+Recovery can reuse a local installation at or before the manifest
+generation when each reused shard matches its immutable object identity.
 
 ## Publish, confirm and install
 

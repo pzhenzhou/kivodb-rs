@@ -684,6 +684,21 @@ impl BbtreeDirectory {
         self.remote.shards.iter().map(|shard| &shard.object)
     }
 
+    pub(in crate::directory) fn carried(&self) -> Result<Self, EngineError> {
+        let parent = self.generation.0;
+        let generation = parent
+            .checked_add(1)
+            .ok_or_else(|| failure::corrupt("PK generation exhausted"))?;
+        let mut next = self.clone();
+        next.generation = Generation(generation);
+        let ranges = &mut next.remote.carried_generations;
+        match ranges.last_mut() {
+            Some((_, end)) if *end == parent => *end = generation,
+            _ => ranges.push((generation, generation)),
+        }
+        Ok(next)
+    }
+
     pub(in crate::directory) fn snapshot_uploaded(
         &mut self,
         index: Arc<ObjectRef>,
@@ -692,6 +707,7 @@ impl BbtreeDirectory {
         self.remote.snapshot = Some(index);
         self.remote.snapshot_generation = self.generation.0;
         self.remote.deltas.clear();
+        self.remote.carried_generations.clear();
         self.remote.covered_delta = Some(delta);
     }
 

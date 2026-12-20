@@ -9,6 +9,7 @@ use super::{PendingPublication, block, error, finish};
 use crate::api::CheckpointPhase;
 use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
+use crate::write::checkpoint_state::InstallMode;
 use crate::write::failed;
 use crate::write::table_core::{Table, compaction_update, mark_service_failed};
 
@@ -29,6 +30,14 @@ pub(super) fn owns_parent(
                     && view.indexed_csn == pending.prepared.indexed_csn
                     && view.view_generation.checked_add(1) == Some(pending.prepared.view_generation)
             }
+            None if matches!(pending.mode, InstallMode::OrdinalMaintenance) => {
+                index.pause.is_none()
+                    && pending.current.checkpoint == original.checkpoint
+                    && view
+                        .directories()
+                        .is_some_and(|v| v.generation == original.generation)
+                    && original.generation.checked_add(1) == Some(pending.current.generation)
+            }
             None => {
                 index
                     .pause
@@ -47,7 +56,7 @@ pub(super) enum Attempt {
 
 pub(super) struct Candidate {
     pub view: Arc<crate::visibility::ReadView>,
-    pub anchors: super::anchors::Prepared,
+    pub anchors: Option<super::anchors::Prepared>,
 }
 
 /// All fallible checks precede the swap. Return retired owners to the
@@ -72,7 +81,8 @@ pub(super) async fn switch(
     }
     let local = pending.confirmed.get().ok_or_else(failed)?;
     let head = local.head.clone();
-    let prepared = candidate.view;
+    let ordinal = matches!(pending.mode, InstallMode::OrdinalMaintenance);
+    let mut prepared = candidate.view;
     let mut anchors = candidate.anchors;
     let mut released = None;
     let (old, retired, uploaded, previous_head) = {
@@ -86,9 +96,22 @@ pub(super) async fn switch(
                 "confirmed publication lost parent",
             ));
         }
-        if p.index.view.indexed_csn != prepared.indexed_csn
+        if ordinal {
+            // The descriptor rewrite preserves every Base ordinal. Take the
+            // latest roots and run pin together under the publication lock.
+            let live = &p.index.view;
+            prepared = Arc::new(crate::visibility::ReadView {
+                directories: pending.prepared.directories.clone(),
+                base: pending.prepared.base.clone(),
+                protection: pending.prepared.protection.clone(),
+                view_generation: live.view_generation.checked_add(1).ok_or_else(failed)?,
+                ..live.as_ref().clone()
+            });
+        } else if p.index.view.indexed_csn != prepared.indexed_csn
             || p.index.view.view_generation.checked_add(1) != Some(prepared.view_generation)
-            || p.index.anchor_epoch != anchors.epoch
+            || anchors
+                .as_ref()
+                .is_none_or(|a| p.index.anchor_epoch != a.epoch)
         {
             return Ok(Attempt::Race);
         }
@@ -100,26 +123,32 @@ pub(super) async fn switch(
         }
         let uploaded = state.compaction_uploaded_bytes();
         let mut maintenance = table.maintenance.lock().map_err(|_| failed())?;
-        let checkpoint_bytes = p.runs.prefix_bytes(pending.current.checkpoint);
-        let remaining_rows = p.runs.prefix_mutations(prepared.indexed_csn())
-            - p.runs.prefix_mutations(pending.current.checkpoint);
         let (retired, old) = table.service.protection.transfer(
             &pending.authority,
             &pending.original.current.manifest,
             || {
-                let index = &mut p.index;
-                if pending.current.checkpoint > index.view.checkpoint_csn() {
-                    index.retry_cut = None;
+                let publication = &mut *p;
+                let index = &mut publication.index;
+                if let Some(anchors) = &mut anchors {
+                    let checkpoint_bytes =
+                        publication.runs.prefix_bytes(pending.current.checkpoint);
+                    let remaining_rows = publication.runs.prefix_mutations(prepared.indexed_csn())
+                        - publication
+                            .runs
+                            .prefix_mutations(pending.current.checkpoint);
+                    if pending.current.checkpoint > index.view.checkpoint_csn() {
+                        index.retry_cut = None;
+                    }
+                    index.checkpoint_raw_bytes = checkpoint_bytes;
+                    mem::swap(&mut index.anchors, &mut anchors.remaining);
+                    index.anchor_epoch = index.anchor_epoch.wrapping_add(1);
+                    if index.anchors.is_empty() {
+                        index.anchor_raw_bytes =
+                            index.indexed_raw_bytes.saturating_sub(checkpoint_bytes);
+                        index.anchor_rows = remaining_rows;
+                    }
+                    released = index.release_pause();
                 }
-                index.checkpoint_raw_bytes = checkpoint_bytes;
-                mem::swap(&mut index.anchors, &mut anchors.remaining);
-                index.anchor_epoch = index.anchor_epoch.wrapping_add(1);
-                if index.anchors.is_empty() {
-                    index.anchor_raw_bytes =
-                        index.indexed_raw_bytes.saturating_sub(checkpoint_bytes);
-                    index.anchor_rows = remaining_rows;
-                }
-                released = index.release_pause();
                 mem::replace(&mut index.view, prepared.clone())
             },
         )?;
@@ -132,7 +161,9 @@ pub(super) async fn switch(
             #[cfg(test)]
             &old,
         );
-        maintenance.record_installed(&old, pending.current.checkpoint);
+        if !ordinal {
+            maintenance.record_installed(&old, pending.current.checkpoint);
+        }
         (old, retired, uploaded, previous_head)
     };
     table.service.protection.notify_transfer();
@@ -143,7 +174,11 @@ pub(super) async fn switch(
     #[cfg(test)]
     crate::write::recovery_crashpoint("after_install");
     let flushed = pending.current.checkpoint > old.checkpoint_csn();
-    let exact = table.service.exact_maintenance.installed(&prepared);
+    let exact = if ordinal {
+        Ok(())
+    } else {
+        table.service.exact_maintenance.installed(&prepared)
+    };
     #[cfg(test)]
     let exact = exact.and_then(|()| {
         if table
@@ -159,10 +194,13 @@ pub(super) async fn switch(
         if let Some(elapsed) = released {
             state.release_pause(elapsed);
         }
+        if ordinal {
+            state.installed_ordinal(&table.service.config.compaction, uploaded)?;
+        }
         state.record_installed(
             &pending.catalog,
             flushed,
-            uploaded,
+            uploaded.filter(|_| !ordinal),
             &table.service.config.compaction,
         )
     });

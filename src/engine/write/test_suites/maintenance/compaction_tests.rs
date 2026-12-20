@@ -14,18 +14,16 @@ use crate::common::config::CompactionConfig;
 use crate::domain::error::EngineError;
 
 fn candidate(config: &CompactionConfig) -> Candidate {
-    let files = vec![entry("a", 1, 2, 2, 0, 200), entry("b", 5, 6, 2, 0, 200)];
-    select::evaluate(
-        files.clone(),
-        &files,
-        config,
-        config.fan_in,
-        false,
-        &select::references(&files, config.reference_ranges),
-    )
-    .unwrap()
-    .candidate()
-    .unwrap()
+    let files = vec![
+        entry("a", 1, 2, 2, 0, 200),
+        entry("b", 5, 6, 2, 0, 200),
+        entry("c", 9, 10, 2, 0, 200),
+        entry("d", 13, 14, 2, 0, 200),
+    ];
+    select::evaluate(files.clone(), &files, config, config.fan_in, false)
+        .unwrap()
+        .candidate()
+        .unwrap()
 }
 fn catalog(candidate: &Candidate, generation: u64) -> Catalog {
     let mut catalog = Catalog::empty(
@@ -130,8 +128,13 @@ async fn rolling_io_budget_waits_for_the_window_and_has_bounded_state() {
 #[test]
 fn dead_rows_are_selected_after_bounded_open_file_rounds() {
     let config = CompactionConfig::default();
-    let mut files = vec![entry("a", 1, 2, 2, 0, 200), entry("b", 5, 6, 2, 0, 200)];
-    files.push(entry("dead", 20, 22, 3, 1, 300));
+    let mut files = vec![
+        entry("a", 1, 2, 2, 0, 200),
+        entry("b", 5, 6, 2, 0, 200),
+        entry("c", 9, 10, 2, 0, 200),
+        entry("d", 13, 14, 2, 0, 200),
+    ];
+    files.push(entry("dead", 20, 22, 3, 1, 3000));
     let mut catalog = Catalog::empty(
         crate::api::TableHistory {
             table_id: "t".into(),
@@ -156,7 +159,7 @@ fn dead_rows_are_selected_after_bounded_open_file_rounds() {
         .unwrap();
         assert!(selection.dead_waiting);
         if round < DEAD_WAIT_ROUNDS {
-            assert_eq!(selection.candidate.unwrap().reason, Reason::OpenFiles);
+            assert_eq!(selection.candidate.unwrap().reason, Reason::SmallFiles);
         } else {
             assert_eq!(selection.candidate.unwrap().reason, Reason::DeadRows);
         }
@@ -243,12 +246,11 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
         entry("a", 1, 100, 100, 0, 1000),
         entry("b", 201, 300, 100, 0, 1000),
     ];
-    let references = select::references(&files, 32);
     assert!(
-        select::evaluate(files.clone(), &files, &config, 4, false, &references)
+        select::evaluate(files.clone(), &files, &config, 4, false)
             .unwrap()
             .candidate()
-            .is_some()
+            .is_none()
     );
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(
@@ -258,7 +260,7 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
         2
     );
     assert!(
-        select::evaluate(files.clone(), &files, &config, 2, false, &references)
+        select::evaluate(files.clone(), &files, &config, 2, false)
             .unwrap()
             .candidate()
             .is_some()
@@ -268,19 +270,13 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
         entry("small", 2, 3, 2, 0, 20),
     ];
     assert!(
-        select::evaluate(
-            unbalanced.clone(),
-            &unbalanced,
-            &config,
-            2,
-            false,
-            &select::references(&unbalanced, 32)
-        )
-        .unwrap()
-        .candidate()
-        .is_none()
+        select::evaluate(unbalanced.clone(), &unbalanced, &config, 2, false)
+            .unwrap()
+            .candidate()
+            .is_none()
     );
-    super::super::compaction::installed(&table.inner, None, true, None).unwrap();
+    let changed = Arc::new(catalog(&candidate(&config), 2));
+    super::super::compaction::installed(&table.inner, Some(Ok(changed)), true, None).unwrap();
     assert_eq!(
         super::super::compaction::lock(&table.inner)
             .unwrap()
@@ -312,21 +308,14 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
     };
     let config = CompactionConfig::default();
     let score = |files: Vec<Arc<checkpoint::compaction::catalog::Entry>>| {
-        select::evaluate(
-            files.clone(),
-            &files,
-            &config,
-            config.fan_in,
-            false,
-            &select::references(&files, 32),
-        )
-        .unwrap()
-        .candidate()
-        .unwrap()
-        .score
+        select::evaluate(files.clone(), &files, &config, config.fan_in, false)
+            .unwrap()
+            .candidate()
+            .unwrap()
+            .score
     };
     let rewrite = score(vec![checkpoint::compaction::tests::with_patch(
-        &entry("a", 1, 10, 10, 0, 8192),
+        &entry("a", 1, 10, 10, 3, 131072),
         64,
     )]);
     let open = score(
@@ -432,13 +421,18 @@ async fn exhausted_catalog_stays_silent_until_threshold_or_generation_changes() 
         ledger: Default::default(),
         limit: u64::MAX,
     };
-    let files = Arc::new(catalog(&plan, 1));
+    let files = Arc::new(crate::checkpoint::compaction::tests::catalog(&[
+        entry("x", 1, 4, 2, 0, 200),
+        entry("y", 2, 5, 2, 0, 200),
+        entry("z", 3, 6, 2, 0, 200),
+        entry("w", 4, 7, 2, 0, 200),
+    ]));
     state.install_catalog(files.clone()).unwrap();
     for threshold in [cfg.fan_in, cfg.quiet_fan_in] {
         assert!(state.periodic_due(&cfg));
-        let selected = select::choose(
+        let selected = select::choose_for_rewrite(
             &files,
-            &cfg,
+            select::test_limits(&cfg, threshold == cfg.quiet_fan_in),
             threshold,
             false,
             u64::MAX,
@@ -458,13 +452,118 @@ async fn exhausted_catalog_stays_silent_until_threshold_or_generation_changes() 
 }
 
 #[test]
-fn compaction_urgent_debt_bypasses_foreground_pressure() {
+fn compaction_warning_requires_a_local_contribution() {
+    let cfg = CompactionConfig::default();
+    let files: Vec<_> = (0..cfg.warn_fanout)
+        .map(|i| entry(&format!("f{i}"), 1, 100, 100, 0, 100))
+        .collect();
+    let unrelated = vec![
+        entry("x", 200, 300, 100, 0, 100),
+        entry("y", 300, 400, 100, 0, 100),
+    ];
+    let all = [files, unrelated.clone()].concat();
+    let cfg = CompactionConfig {
+        target_rows: 100,
+        ..cfg
+    };
+    assert!(
+        select::evaluate(unrelated, &all, &cfg, 2, false)
+            .unwrap()
+            .candidate()
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_structural_trigger_and_idle_exhaustion() {
     let cfg = CompactionConfig::default();
     let mut state = State::default();
-    assert!(!state.urgent(&cfg));
-    state.max_fanout = cfg.warn_fanout;
-    assert!(state.urgent(&cfg));
-    state.max_fanout = 0;
-    state.dead_rounds = DEAD_WAIT_ROUNDS;
-    assert!(state.urgent(&cfg));
+    let account = crate::checkpoint::compaction::catalog::Accounting {
+        ledger: Default::default(),
+        limit: u64::MAX,
+    };
+    let mut files =
+        crate::checkpoint::compaction::tests::catalog(&[entry("solo", 1, 10, 10, 0, 100)]);
+    state.install_catalog(Arc::new(files.clone())).unwrap();
+    let selected = select::choose(
+        &files,
+        &cfg,
+        cfg.fan_in,
+        false,
+        u64::MAX,
+        Instant::now() + Duration::from_secs(1),
+        |_| false,
+    )
+    .unwrap();
+    state
+        .commit_selection(&selected, cfg.fan_in, files.generation, &cfg, 1, &account)
+        .unwrap();
+    files.generation = Generation(2);
+    state
+        .record_installed(&Some(Ok(Arc::new(files))), true, None, &cfg)
+        .unwrap();
+    assert!(!state.is_dirty());
+    tokio::time::advance(cfg.quiet_after).await;
+    assert!(!state.periodic_due(&cfg));
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_quiet_reopens_disjoint_and_equal_threshold() {
+    for equal in [false, true] {
+        let cfg = CompactionConfig {
+            enabled: true,
+            target_rows: 100,
+            quiet_fan_in: if equal { 4 } else { 2 },
+            ..Default::default()
+        };
+        let files = if equal {
+            [40, 80, 40, 80]
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| entry(&format!("f{i}"), 1, 100, n, 0, n * 10))
+                .collect::<Vec<_>>()
+        } else {
+            vec![
+                entry("a", 1, 50, 50, 0, 500),
+                entry("b", 51, 100, 50, 0, 500),
+            ]
+        };
+        let catalog = Arc::new(crate::checkpoint::compaction::tests::catalog(&files));
+        let mut state = State::default();
+        state.install_catalog(catalog.clone()).unwrap();
+        let account = crate::checkpoint::compaction::catalog::Accounting {
+            ledger: Default::default(),
+            limit: u64::MAX,
+        };
+        let pick = |state: &mut State| {
+            let pass = state.begin_selection(&cfg, Instant::now()).unwrap();
+            select::choose_for_rewrite(
+                &catalog,
+                select::test_limits(&cfg, pass.quiet),
+                pass.threshold,
+                false,
+                u64::MAX,
+                Instant::now() + Duration::from_secs(1),
+                |_| false,
+            )
+            .unwrap()
+        };
+        let active = pick(&mut state);
+        assert!(active.candidate.is_none());
+        state
+            .commit_selection(&active, cfg.fan_in, catalog.generation, &cfg, 1, &account)
+            .unwrap();
+        assert!(!state.periodic_due(&cfg));
+        tokio::time::advance(cfg.quiet_after).await;
+        assert!(state.periodic_due(&cfg));
+        let quiet = pick(&mut state).candidate.unwrap();
+        assert_eq!(
+            quiet.reason,
+            if equal {
+                Reason::Overlap
+            } else {
+                Reason::SmallFiles
+            }
+        );
+    }
 }

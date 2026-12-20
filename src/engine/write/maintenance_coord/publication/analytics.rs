@@ -22,7 +22,7 @@ use crate::resources::{Claim, Lease, Loan, Retained};
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::visibility::ReadView;
 use crate::write::checkpoint_state::{CatchUp, InstallMode, Step, UploadEvent, remote_error};
-use crate::write::proposal::{Proposal, Relocation};
+use crate::write::proposal::{Proposal, ProposalMode, Relocation};
 use crate::write::table_core::Table;
 use crate::write::{failed, indexing};
 use crate::{checkpoint, common};
@@ -35,12 +35,25 @@ pub(super) async fn start_analytics(
     proposal: Arc<dyn Proposal>,
 ) -> Result<CommitPoint, EngineError> {
     let capture = proposal.view().clone();
-    if (!proposal.physical_rewrite()
+    let ordinal = proposal.mode() == ProposalMode::OrdinalMaintenance;
+    let physical_rewrite = proposal.mode() == ProposalMode::PhysicalRewrite;
+    if ordinal
+        && (capture.identity() != &head.current.history
+            || capture.base_manifest() != Some(&head.current.manifest)
+            || capture.checkpoint_csn() != head.current.checkpoint
+            || capture.indexed_csn() != head.current.checkpoint
+            || capture
+                .directories()
+                .is_none_or(|v| v.generation != head.current.generation))
+    {
+        return Err(EngineError::CompactionNoBenefit);
+    }
+    if (!proposal.compacting()
         && (capture.base_manifest() != Some(&head.current.manifest)
             || capture.checkpoint_csn() != head.current.checkpoint))
         || capture.indexed_csn() < capture.checkpoint_csn()
         || (capture.indexed_csn() == capture.checkpoint_csn()
-            && !proposal.physical_rewrite()
+            && !proposal.compacting()
             && !capture
                 .directories()
                 .and_then(|snapshot| snapshot.files.as_ref())
@@ -108,8 +121,8 @@ pub(super) async fn start_analytics(
         .lock()
         .map_err(|_| checkpoint::corrupt("publication state poisoned"))?
         .verify_freeze_owner(&proposal, &id)?;
-    let physical_rewrite = proposal.physical_rewrite();
-    if frozen.snapshot.generation != head.current.generation + 1
+    if head.current.generation.checked_add(1) != Some(frozen.snapshot.generation)
+        || physical_rewrite != frozen.relocation.is_some()
         || frozen.snapshot.identity != head.current.history
         || frozen.snapshot.checkpoint
             != if physical_rewrite {
@@ -151,139 +164,162 @@ pub(super) async fn start_analytics(
     frozen.snapshot.lease = Some(Retained::new((frozen.snapshot.lease.take(), pin.clone())));
     drop(frozen.construction);
     drop(proposal);
-    // Handoff work borrows only the reserved maintenance workspace.
-    let workspace = Arc::new(
-        tokio::time::timeout_at(
-            deadline,
-            table
-                .service
-                .handoff_workspace
-                .borrow(table.service.config.write.index_workspace_bytes),
-        )
-        .await
-        .map_err(|_| EngineError::MaintenanceDeadline {
-            phase: "analytics prepare",
-        })??,
-    );
-    if tokio::time::Instant::now() >= deadline {
-        return Err(EngineError::MaintenanceDeadline {
-            phase: "analytics prepare",
-        });
-    }
-    let snapshot = Arc::new(frozen.snapshot);
-    let advancing = snapshot.checkpoint > head.current.checkpoint;
-    let write = &table.service.config.write;
-    // Compaction owns its relocation estimate. For advancing checkpoints,
-    // protect the frozen shape before any irreversible remote operation.
-    let completion = if advancing {
-        IndexSnapshot::completion_bytes(
-            write,
-            snapshot.files.as_ref().map_or(0, |f| f.directory.len()),
-        )?
-    } else {
-        write.index_handoff_bytes
-    };
-    let mut handoff = table.service.resources.reserve(
-        &mut table.service.resources.lock(),
-        vec![Claim::global(
-            "index handoff",
-            completion,
-            write.index_handoff_pool_bytes,
-        )],
-        "before analytics handoff",
-    )?;
-    let (prepared, mode) = if advancing {
+    let (prepared, mode) = if ordinal {
         table
             .checkpoint
             .lock()
             .map_err(|_| failed())?
             .set_step(Step::PrepareInstall);
         hook(table, CheckpointPhase::PrepareInstall).await;
-        let seed = pre_resolve_survivors(table, &head, &snapshot, &workspace, deadline).await?;
-        let target = snapshot.checkpoint;
-        let (completed_h, mut roots, mask_bytes) = seed.map_or_else(
-            || (target, IndexSnapshot::empty(&table.definition), 0),
-            |s| (s.indexed_csn, s.resolved, s.mask_bytes),
-        );
-        let tail = capture.tail().subinterval(target, target)?;
+        // Only the new base participates in the switch. Q can move until then.
         let template = ReadView {
+            directories: Some(Arc::new(frozen.snapshot)),
+            base: Some(manifest.clone()),
             protection: Some(pin),
             reader: None,
-            schema: capture.schema.clone(),
-            history_format: capture.history_format.clone(),
-            base: Some(manifest.clone()),
-            directories: Some(snapshot),
-            view_generation: 0,
-            indexed_csn: target,
-            roots: Arc::new(IndexSnapshot::empty(&table.definition)),
-            tail,
+            ..capture.as_ref().clone()
         };
-        drop(workspace);
-        roots.fund_handoff(&mut handoff, mask_bytes)?;
-        let state = CatchUp {
-            completed_h,
-            roots: Arc::new(roots),
-            work: None,
-            handoff,
-            mask_bytes,
-        };
-        (
-            Arc::new(template),
-            InstallMode::Advancing(Box::new(Mutex::new(Some(state)))),
-        )
+        (Arc::new(template), InstallMode::OrdinalMaintenance)
     } else {
-        let pause = common::identity::fresh_id();
-        let (previous, old) = {
-            let mut publication = table.publication.lock().map_err(|_| failed())?;
-            if publication.index.pause.is_some()
-                || publication.index.view.base.as_ref() != Some(&head.current.manifest)
-            {
-                return Err(checkpoint::corrupt("stale analytics parent"));
-            }
-            let mut checkpoint = table.checkpoint.lock().map_err(|_| failed())?;
-            let mut view = (*publication.index.view).clone();
-            view.view_generation = view.view_generation.checked_add(1).ok_or_else(failed)?;
-            let previous = Arc::new(view);
-            let old = mem::replace(&mut publication.index.view, previous.clone());
-            publication.index.pause = Some(crate::write::lanes::IndexPause {
-                physical_rewrite,
-                started_at: std::time::Instant::now(),
-                id: pause.clone(),
-            });
-            checkpoint.set_step(Step::PrepareInstall);
-            (previous, old)
-        };
-        drop(old);
-        hook(table, CheckpointPhase::PrepareInstall).await;
-        let prepared = match prepare_analytics(
-            table,
-            previous,
-            snapshot,
-            manifest.clone(),
-            &pause,
-            handoff,
-            workspace,
-            deadline,
-            frozen.relocation,
-        )
-        .await
-        {
-            Ok(mut view) => {
-                view.protection = Some(pin);
-                Arc::new(view)
-            }
-            Err(error) => {
-                unpause(table, &pause);
-                return Err(error);
-            }
-        };
+        // Handoff work borrows only the reserved maintenance workspace.
+        let workspace = Arc::new(
+            tokio::time::timeout_at(
+                deadline,
+                table
+                    .service
+                    .handoff_workspace
+                    .borrow(table.service.config.write.index_workspace_bytes),
+            )
+            .await
+            .map_err(|_| EngineError::MaintenanceDeadline {
+                phase: "analytics prepare",
+            })??,
+        );
         if tokio::time::Instant::now() >= deadline {
-            unpause(table, &pause);
             return Err(EngineError::MaintenanceDeadline {
                 phase: "analytics prepare",
             });
         }
-        (prepared, InstallMode::Paused(pause))
+        let snapshot = Arc::new(frozen.snapshot);
+        let advancing = snapshot.checkpoint > head.current.checkpoint;
+        let write = &table.service.config.write;
+        // Compaction owns its relocation estimate. For advancing checkpoints,
+        // protect the frozen shape before any irreversible remote operation.
+        let completion = if advancing {
+            IndexSnapshot::completion_bytes(
+                write,
+                snapshot.files.as_ref().map_or(0, |f| f.directory.len()),
+            )?
+        } else {
+            write.index_handoff_bytes
+        };
+        let mut handoff = table.service.resources.reserve(
+            &mut table.service.resources.lock(),
+            vec![Claim::global(
+                "index handoff",
+                completion,
+                write.index_handoff_pool_bytes,
+            )],
+            "before analytics handoff",
+        )?;
+        if advancing {
+            table
+                .checkpoint
+                .lock()
+                .map_err(|_| failed())?
+                .set_step(Step::PrepareInstall);
+            hook(table, CheckpointPhase::PrepareInstall).await;
+            let seed = pre_resolve_survivors(table, &head, &snapshot, &workspace, deadline).await?;
+            let target = snapshot.checkpoint;
+            let (completed_h, mut roots, mask_bytes) = seed.map_or_else(
+                || (target, IndexSnapshot::empty(&table.definition), 0),
+                |s| (s.indexed_csn, s.resolved, s.mask_bytes),
+            );
+            let tail = capture.tail().subinterval(target, target)?;
+            let template = ReadView {
+                protection: Some(pin),
+                reader: None,
+                schema: capture.schema.clone(),
+                history_format: capture.history_format.clone(),
+                base: Some(manifest.clone()),
+                directories: Some(snapshot),
+                view_generation: 0,
+                indexed_csn: target,
+                roots: Arc::new(IndexSnapshot::empty(&table.definition)),
+                tail,
+            };
+            drop(workspace);
+            roots.fund_handoff(&mut handoff, mask_bytes)?;
+            let state = CatchUp {
+                completed_h,
+                roots: Arc::new(roots),
+                work: None,
+                handoff,
+                mask_bytes,
+            };
+            (
+                Arc::new(template),
+                InstallMode::Advancing(Box::new(Mutex::new(Some(state)))),
+            )
+        } else {
+            let pause = common::identity::fresh_id();
+            let (previous, old) = {
+                let mut publication = table.publication.lock().map_err(|_| failed())?;
+                if publication.index.pause.is_some()
+                    || publication.index.view.base.as_ref() != Some(&head.current.manifest)
+                {
+                    return Err(checkpoint::corrupt("stale analytics parent"));
+                }
+                let mut checkpoint = table.checkpoint.lock().map_err(|_| failed())?;
+                let mut view = (*publication.index.view).clone();
+                view.view_generation = view.view_generation.checked_add(1).ok_or_else(failed)?;
+                let previous = Arc::new(view);
+                let old = mem::replace(&mut publication.index.view, previous.clone());
+                #[cfg(test)]
+                table
+                    .publication_hooks
+                    .pause_acquisitions
+                    .fetch_add(1, Ordering::Relaxed);
+                publication.index.pause = Some(crate::write::lanes::IndexPause {
+                    physical_rewrite,
+                    started_at: std::time::Instant::now(),
+                    id: pause.clone(),
+                });
+                checkpoint.set_step(Step::PrepareInstall);
+                (previous, old)
+            };
+            drop(old);
+            hook(table, CheckpointPhase::PrepareInstall).await;
+            let prepared = match prepare_analytics(
+                table,
+                previous,
+                snapshot,
+                manifest.clone(),
+                &pause,
+                handoff,
+                workspace,
+                deadline,
+                frozen.relocation,
+            )
+            .await
+            {
+                Ok(mut view) => {
+                    view.protection = Some(pin);
+                    Arc::new(view)
+                }
+                Err(error) => {
+                    unpause(table, &pause);
+                    return Err(error);
+                }
+            };
+            if tokio::time::Instant::now() >= deadline {
+                unpause(table, &pause);
+                return Err(EngineError::MaintenanceDeadline {
+                    phase: "analytics prepare",
+                });
+            }
+            (prepared, InstallMode::Paused(pause))
+        }
     };
     drop(capture);
     if tokio::time::Instant::now() >= deadline {

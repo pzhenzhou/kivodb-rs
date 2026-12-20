@@ -172,7 +172,7 @@ fn observed_or_local_bounds_reject_overlapping_windows_across_cuts() {
                 .cloned()
                 .collect();
             assert!(matches!(
-                select::evaluate(window.clone(), &window, &cfg, cfg.fan_in, false, &[]).unwrap(),
+                select::evaluate(window.clone(), &window, &cfg, cfg.fan_in, false).unwrap(),
                 Evaluation::Rejected(Rejection::MoreOutputs)
             ));
             let selected = select::choose(

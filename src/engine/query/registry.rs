@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -151,9 +153,9 @@ pub(crate) struct Registry {
     entries: Mutex<Entries>,
     next: AtomicU64,
     active: watch::Sender<usize>,
-    // Only executing SQL contributes load. Queued work and retained cursors
-    // still participate in the independent Close counter above.
+    #[cfg(test)]
     executing: AtomicUsize,
+    #[cfg(test)]
     idle: tokio::sync::Notify,
     sealed: watch::Sender<bool>,
 }
@@ -166,7 +168,9 @@ impl Default for Registry {
             }),
             next: AtomicU64::new(1),
             active: watch::Sender::new(0),
+            #[cfg(test)]
             executing: AtomicUsize::new(0),
+            #[cfg(test)]
             idle: tokio::sync::Notify::new(),
             sealed: watch::Sender::new(false),
         }
@@ -182,10 +186,12 @@ pub(crate) struct Registering {
 }
 
 impl Registry {
+    #[cfg(test)]
     pub(super) fn active_queries(&self) -> usize {
         self.executing.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(super) async fn foreground_idle(&self) {
         loop {
             // Register before checking to cover the last producer racing us.
@@ -445,6 +451,7 @@ impl Registration {
             return Err(self.stop_reason());
         }
         if progress.state == QueryState::Queued {
+            #[cfg(test)]
             self.registry.executing.fetch_add(1, Ordering::AcqRel);
             progress.state = QueryState::Running;
         }
@@ -452,6 +459,7 @@ impl Registration {
     }
 
     fn finish_running(&self, progress: &mut Progress) {
+        #[cfg(test)]
         if progress.state == QueryState::Running
             && self.registry.executing.fetch_sub(1, Ordering::AcqRel) == 1
         {

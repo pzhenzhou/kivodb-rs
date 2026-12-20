@@ -107,7 +107,7 @@ pub(super) async fn drive(
                 .take()
                 .ok_or_else(failed)?,
         ),
-        InstallMode::Paused(_) => None,
+        InstallMode::Paused(_) | InstallMode::OrdinalMaintenance => None,
     };
     table
         .checkpoint
@@ -277,6 +277,11 @@ async fn attempt(
                 if p.index.pause.is_some() {
                     return Err(crate::checkpoint::corrupt("local priority conflict"));
                 }
+                #[cfg(test)]
+                table
+                    .publication_hooks
+                    .pause_acquisitions
+                    .fetch_add(1, Ordering::Relaxed);
                 p.index.pause = Some(crate::write::lanes::IndexPause {
                     physical_rewrite: false,
                     started_at: std::time::Instant::now(),
@@ -312,7 +317,11 @@ async fn attempt(
         pending.prepared.clone()
     };
     let candidate = Candidate {
-        anchors: anchors::capture(table, &prepared)?,
+        anchors: if matches!(pending.mode, InstallMode::OrdinalMaintenance) {
+            None
+        } else {
+            Some(anchors::capture(table, &prepared)?)
+        },
         view: prepared,
     };
     table

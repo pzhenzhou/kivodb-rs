@@ -71,6 +71,7 @@ pub(crate) mod commit;
 mod cursor;
 pub(crate) mod fanout;
 pub(crate) mod mapping;
+pub(crate) mod ordinal;
 pub mod plan;
 pub(crate) mod select;
 #[cfg(test)]

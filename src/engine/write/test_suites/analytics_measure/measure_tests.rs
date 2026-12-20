@@ -26,7 +26,7 @@ use crate::api::{IndexTracker, Writer};
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::compaction::plan::Rejection;
-use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers, plan, sim};
+use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers, sim};
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
@@ -617,7 +617,7 @@ impl<S: DataObjects + 'static> Harness<S> {
         jobs.published += 1;
         jobs.estimated_outputs += candidate.estimated.len() as u64;
         jobs.actual_outputs += evidence.output_files as u64;
-        jobs.predicted_gain += plan::gain(&inputs, &candidate.estimated, &candidate.reference);
+        jobs.predicted_gain += candidate.gain;
         jobs.actual_gain += evidence.read_gain;
         jobs.estimated_input_bytes += candidate.input_bytes;
         jobs.rewritten_rows += candidate

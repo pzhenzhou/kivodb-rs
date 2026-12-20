@@ -1,5 +1,7 @@
 //! Abrupt child-process exits bypass Drop at protocol boundaries. This proves
 //! process restart behavior, not power-loss durability of the test object store.
+mod ordinal;
+
 use std::sync::Mutex;
 
 use super::publication_tests::configured;
@@ -155,6 +157,10 @@ async fn recovery_crash_child() {
     let t = db.writer(&id).unwrap();
     let target = t.watermarks().unwrap().committed().clone();
     t.await_indexed(target).await.unwrap();
+    if root.join("ordinal").exists() {
+        ordinal::crash_publish(&t).await;
+        panic!("ordinal crash hook not reached");
+    }
     t.request_maintenance().unwrap();
     tokio::time::sleep(Duration::from_secs(20)).await;
     panic!("crash hook not reached");
