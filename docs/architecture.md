@@ -121,7 +121,11 @@ specified columns of a live row at its existing location. The local WAL
 records these sparse effects at I. Immutable column tiles accompany Q and
 the real-time extension through I. Checkpoints consolidate changes through
 their cut. A manifest can retain a Base file and publish immutable Fixed
-and Dynamic column patches at the original ordinals. Installation rebinds
+and Dynamic column patches at the original ordinals. The unit of replacement
+is one field in an 8,192-row Base block. A shard binds each block to the
+original data, a sparse replacement over the original data, or a complete
+Fixed block. An object can hold multiple blocks. Published views keep
+their object references until the last reader releases them. Installation rebinds
 later patches when rows move. Physical compaction at the same C
 incorporates persisted patches and remaps later patches.
 

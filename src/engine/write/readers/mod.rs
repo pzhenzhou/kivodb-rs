@@ -14,7 +14,7 @@ use crate::object_store::{MetadataObjects, ObjectError, ReadTarget, digest};
 use crate::resources::Retained;
 
 mod compaction;
-pub(super) use compaction::{SparseCursor, project_columns};
+pub(super) use compaction::{SparseCursor, project_block, project_columns};
 mod pages;
 mod results;
 mod roots;

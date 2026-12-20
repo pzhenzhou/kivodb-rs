@@ -9,7 +9,7 @@ use super::{
     Container, EncodedKey, FieldId, IndexSnapshot, KeyCodec, MemRef, Tile, UpdateSegment, Window,
 };
 use crate::common::identity::MutationStamp;
-use crate::common::schema::{LogicalType, TableDef};
+use crate::common::schema::TableDef;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::domain::failure::corrupt;
@@ -93,31 +93,26 @@ impl IndexSnapshot {
         let Some(files) = &dirs.files else {
             return Ok(());
         };
-        let Some(field) = def
-            .fields()
-            .iter()
-            .find(|f| matches!(f.logical_type, LogicalType::Dynamic))
-        else {
-            return Ok(());
-        };
         let mut masks = BTreeMap::new();
         for (id, container) in self.updates.base_files() {
             let Container::Base(key) = container else {
                 continue;
             };
-            if !self.updates.touches(container, field.id) {
-                continue;
-            }
+
             let pos = files
                 .directory
                 .position(id)
                 .ok_or_else(|| corrupt("cut file"))?;
             let slot = (pos.shard, pos.row);
             if let std::collections::btree_map::Entry::Vacant(entry) = masks.entry(slot)
-                && files
-                    .file(key)
-                    .map_err(corrupt)?
-                    .is_some_and(|f| f.patches().dynamic().is_some())
+                && files.file(key).map_err(corrupt)?.is_some_and(|f| {
+                    f.patches()
+                        .legacy(crate::format::LegacyPatch::Dynamic)
+                        .is_some()
+                        || f.patches()
+                            .packs()
+                            .any(|p| !p.dense() && self.updates.touches(container, p.field()))
+                })
             {
                 entry.insert(key);
             }

@@ -764,11 +764,7 @@ async fn fixed_projection_follows_surviving_base_ordinals() {
         assert_eq!(work.1, 0, "{sql}");
         assert_eq!(
             work.0,
-            if expected == 0 {
-                vec![]
-            } else {
-                vec![8192; expected.div_ceil(8192)]
-            },
+            if expected == 0 { vec![] } else { vec![1] },
             "{sql}"
         );
         assert_eq!(

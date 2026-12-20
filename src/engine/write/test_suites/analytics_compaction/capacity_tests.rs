@@ -150,7 +150,17 @@ async fn explicit_compaction_joins_an_empty_automatic_check() {
     let files = fixture_files(&reader, snapshot.clone()).await;
     assert_eq!(files.len(), 1);
     // The small override is below the automatic rewrite threshold.
-    assert!(files[0].patches().dynamic().unwrap().length() < files[0].data().data().length());
+    assert!(
+        files[0]
+            .patches()
+            .packs()
+            .find(|p| !p.dense())
+            .unwrap()
+            .source()
+            .0
+            .length()
+            < files[0].data().data().length()
+    );
     crate::write::tests::until(|| table.inner.try_claim_maintenance()).await;
     table.inner.begin_maintenance_turn();
     table

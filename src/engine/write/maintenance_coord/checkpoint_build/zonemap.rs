@@ -26,7 +26,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             metadata::statistics_schema(self.view.schema()),
             previous.format.layout().bloom_keys().to_vec(),
         )
-        .map_err(format_error)?;
+        .map_err(format_error)?
+        .for_table(self.view.schema().clone());
         let empty = zonemap::Directory::new(Vec::new()).map_err(format_error)?;
         let directory = previous
             .files

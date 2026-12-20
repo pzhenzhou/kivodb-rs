@@ -2,52 +2,6 @@
 use super::*;
 
 impl KeyCodec {
-    /// Project exactly one named tuple, including nested leaves and parents.
-    pub(crate) fn visit_projected_key(
-        &self,
-        def: &TableDef,
-        batch: &RecordBatch,
-        id: KeyId,
-        insert: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), KeyError> {
-        let key = def
-            .key(id)
-            .ok_or(KeyError::InvalidInput("missing named key"))?;
-        let mut values = BTreeMap::new();
-        let needed = key
-            .fields
-            .iter()
-            .flat_map(|p| p.0.iter().copied())
-            .collect();
-        bind_columns(
-            def.fields(),
-            batch.schema_ref().fields(),
-            batch.columns(),
-            &unique_columns(batch.schema_ref().fields())?,
-            &needed,
-            &mut values,
-        )?;
-        let leaves = key
-            .fields
-            .iter()
-            .map(|p| &values[p.0.last().expect("key leaf")])
-            .collect::<Vec<_>>();
-        let mut bytes = Vec::new();
-        for i in 0..batch.num_rows() {
-            bytes.clear();
-            let mut out = KeyBuf {
-                bytes: &mut bytes,
-                max: self.max_bytes,
-            };
-            out.write(&[1])?;
-            for leaf in &leaves {
-                leaf.encode(i, &mut out)?;
-            }
-            insert(&bytes);
-        }
-        Ok(())
-    }
-
     pub(crate) fn check_patch(
         &self,
         def: &TableDef,

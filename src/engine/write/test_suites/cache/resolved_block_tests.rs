@@ -1,0 +1,286 @@
+//! Compare repeated SQL on pinned persisted blocks with the streaming reference.
+use super::*;
+use crate::api::Update;
+use crate::query::path_probe::Trace;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db: Database<Memory>,
+    table: WriteTable,
+    trace: Trace,
+}
+
+impl Fixture {
+    async fn new(rows: i64, cache: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::write::publication_tests::configured(&dir);
+        cfg.compaction.enabled = false;
+        cfg.checkpoint.interval = std::time::Duration::ZERO;
+        cfg.checkpoint.trigger_bytes = u64::MAX;
+        cfg.checkpoint.rows_per_file = 16384;
+        cfg.checkpoint.max_rows = 32768;
+        cfg.checkpoint.memory_bytes = 128 << 20;
+        cfg.checkpoint.temp_bytes = 256 << 20;
+        cfg.write.maintenance_bytes = 1 << 30;
+        cfg.analytics_write.shred_max_fields = 8;
+        cfg.query.cache.disk_bytes = 0;
+        cfg.query.cache.memory_bytes = cache.max(32 << 20);
+        cfg.query.cache.plan_memory_bytes = Some(0);
+        let db = Database::initialize(Arc::new(Memory::default()), cfg, "resolved".into())
+            .await
+            .unwrap();
+        let spec: TableSpec = serde_json::from_value(json!({
+            "name":"samples","columns":{"id":{"type":"int64"},"score":{"type":"int64"}},
+            "keys":{"pk":["id"]},"primary_key":"pk","value":{"mode":"dynamic","nullable":true}
+        }))
+        .unwrap();
+        let id = db
+            .catalog()
+            .create_table(
+                spec,
+                CreateOptions {
+                    operation_id: "samples".into(),
+                    if_not_exists: false,
+                },
+            )
+            .await
+            .unwrap()
+            .identity;
+        let table = db.writer(&id).unwrap();
+        for start in (0..rows).step_by(512) {
+            let ids = start..(start + 512).min(rows);
+            let docs = ids
+                .clone()
+                .map(|i| Some(json!({"a":i,"b":"old"})))
+                .collect::<Vec<_>>();
+            table.put(Put::new(records(ids, 0, &docs))).await.unwrap();
+        }
+        table
+            .await_indexed(table.watermarks().unwrap().committed())
+            .await
+            .unwrap();
+        checkpoint(&table).await;
+        crate::query::cache_tests::ready(&table.inner.service.queries).await;
+        let trace = Trace::new(&id);
+        trace.reference(cache == 0);
+        Self {
+            _dir: dir,
+            db,
+            table,
+            trace,
+        }
+    }
+
+    async fn patch(&self, key: i64, score: i64) {
+        let batch = records(
+            key..key + 1,
+            score,
+            &[Some(json!({"a":score,"rare":"patched"}))],
+        );
+        let rev = self
+            .table
+            .update(Update::new(batch))
+            .await
+            .unwrap()
+            .commit_point();
+        self.table.await_indexed(rev).await.unwrap();
+        checkpoint(&self.table).await;
+        let view = self.table.read_view().unwrap();
+        let files = view
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].patches().packs().filter(|p| !p.dense()).count(), 2);
+    }
+
+    async fn repeat(&self, sql: &str) {
+        let expected = run(&self.table, sql).await.unwrap();
+        assert!(!expected.is_empty());
+        self.trace.column_work();
+        self.trace.physical_projections();
+        self.trace.sparse_work();
+        let before = self.table.read_sample();
+        let fills = self.db.cache_sample().work.fill_rows;
+        let actual = run(&self.table, sql).await.unwrap();
+        assert_eq!(actual, expected);
+        let after = self.table.read_sample();
+        let work = [
+            after.scan_files - before.scan_files,
+            after.scan_opens - before.scan_opens,
+            after.scan_segment_requests - before.scan_segment_requests,
+            after.scan_bytes - before.scan_bytes,
+            self.trace.column_work().0.len() as u64,
+            self.trace.physical_projections().len() as u64,
+        ];
+        eprintln!("M9 repeat files/opens/segments/bytes/patch/base={work:?} sql={sql}");
+        assert_eq!(work, [0; 6]);
+        assert!(self.trace.sparse_work().is_empty());
+        assert_eq!(self.db.cache_sample().work.fill_rows, fills);
+    }
+}
+
+fn records(ids: std::ops::Range<i64>, score: i64, docs: &[Option<Value>]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("score", DataType::Int64, false),
+            storage::variant_field("value", true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(ids)),
+            Arc::new(Int64Array::from(vec![score; docs.len()])),
+            encoded_json(docs),
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn m9_resolved_warm_predicate() {
+    let f = Fixture::new(256, 128 << 20).await;
+    f.patch(7, 42).await;
+    f.repeat("SELECT id FROM samples WHERE score=42").await;
+    released(&f.db, &f.table).await;
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_resolved_clean_reuse_and_clipped_sibling() {
+    let f = Fixture::new(8209, 128 << 20).await;
+    let sql = "SELECT score FROM samples";
+    run(&f.table, sql).await.unwrap();
+    f.patch(8200, 42).await;
+    f.trace.physical_projections();
+    f.trace.column_work();
+    let rows = || f.db.cache_sample().work.fill_rows.iter().sum::<u64>();
+    let before = rows();
+    let result = run(&f.table, sql).await.unwrap();
+    assert_eq!(
+        cells(&result, 0)
+            .iter()
+            .filter(|v| **v == ScalarValue::Int64(Some(42)))
+            .count(),
+        1
+    );
+    let projections = f.trace.physical_projections();
+    let patch = f.trace.column_work().0;
+    eprintln!(
+        "M9 clean projections={projections:?} patch={patch:?} filled={}",
+        rows() - before
+    );
+    assert!(projections.is_empty());
+    assert_eq!(patch, [1]);
+    assert_eq!(rows() - before, 17);
+    f.repeat(sql).await;
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_resolved_dynamic_paths_and_root() {
+    let f = Fixture::new(256, 128 << 20).await;
+    f.patch(7, 42).await;
+    let sql = "SELECT try_variant_get(value,'$.a','BIGINT'),try_variant_get(value,'$.a','VARCHAR'),try_variant_get(value,'$.b','VARCHAR'),try_variant_get(value,'$.rare','VARCHAR') FROM samples WHERE id=7";
+    let result = run(&f.table, sql).await.unwrap();
+    let sources = f.trace.sparse_work();
+    eprintln!("M9 resolved sources {sources:?}");
+    assert!(sources.contains(&"partial") && sources.contains(&"path"));
+    assert_eq!(cells(&result, 0), [ScalarValue::Int64(Some(42))]);
+    // The Variant kernel returns SQL NULL for an integer requested as VARCHAR.
+    f.trace.reference(true);
+    let reference = run(&f.table, sql).await.unwrap();
+    f.trace.reference(false);
+    assert_eq!(result, reference);
+    assert!(cells(&result, 1)[0].is_null());
+    assert!(cells(&result, 2)[0].is_null());
+    assert_eq!(cells(&result, 3)[0].to_string(), "patched");
+    f.repeat(sql).await;
+    crate::query::cache_tests::clear_columns(&f.table.inner.service.queries).await;
+    let before = f.table.read_sample();
+    f.trace.refuse_resolution_once();
+    let streamed = run(&f.table, sql).await.unwrap();
+    assert_eq!(streamed, result);
+    let events = f.trace.sparse_work();
+    eprintln!("M9 mixed admission {events:?}");
+    for event in ["stream", "overlay"] {
+        assert_eq!(events.iter().filter(|&&e| e == event).count(), 1);
+    }
+    assert_eq!(f.table.read_sample().scan_files, before.scan_files);
+    f.repeat(sql).await;
+    f.repeat("SELECT value FROM samples WHERE id=7").await;
+    f.db.close().await.unwrap();
+}
+
+// Concurrent registrations must join one fill and borrow its result independently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_resolved_concurrent_aliases_and_pinned_generation() {
+    let f = Fixture::new(256, 128 << 20).await;
+    f.patch(7, 42).await;
+    let sql = "SELECT score AS a, score AS b FROM samples WHERE id=7";
+    f.trace.column_work();
+    let (a, b) = tokio::join!(run(&f.table, sql), run(&f.table, sql));
+    let old = a.unwrap();
+    assert_eq!(old, b.unwrap());
+    let first = f.trace.column_work().0;
+    let gate = f.trace.hold_output();
+    let table = f.table.clone();
+    let pinned = tokio::spawn(async move { run(&table, sql).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    f.patch(7, 55).await;
+    let new = run(&f.table, sql).await.unwrap();
+    gate.release.add_permits(1);
+    assert_eq!(pinned.await.unwrap(), old);
+    assert_eq!(cells(&old, 0), [ScalarValue::Int64(Some(42))]);
+    assert_eq!(cells(&new, 1), [ScalarValue::Int64(Some(55))]);
+    assert_eq!(f.trace.column_work().0, [1]);
+    assert_eq!(first, [1]);
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_resolved_streaming_visibility() {
+    for cache in [0, 128 << 20] {
+        let f = Fixture::new(8209, cache).await;
+        f.patch(8200, 42).await;
+        let sql = "SELECT id,score FROM samples ORDER BY id";
+        f.trace.refuse_resolution_once();
+        let result = run(&f.table, sql).await.unwrap();
+        assert_eq!(
+            cells(&result, 0),
+            (0..8209)
+                .map(|i| ScalarValue::Int64(Some(i)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(cells(&result, 1)[8200], ScalarValue::Int64(Some(42)));
+        if cache != 0 {
+            assert_eq!(f.trace.sparse_work(), ["declared", "stream", "overlay"]);
+        }
+        drop(result);
+        released(&f.db, &f.table).await;
+        f.db.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn m9_resolved_warm_output() {
+    let f = Fixture::new(256, 128 << 20).await;
+    f.patch(7, 42).await;
+    f.repeat("SELECT score FROM samples WHERE id<10").await;
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_resolved_warm_exact() {
+    let f = Fixture::new(256, 128 << 20).await;
+    f.patch(7, 42).await;
+    f.repeat("SELECT score FROM samples WHERE id=7").await;
+    f.db.close().await.unwrap();
+}

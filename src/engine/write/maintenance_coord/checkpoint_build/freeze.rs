@@ -14,7 +14,7 @@ use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::format::records::{OriginalResult, RevisionRecord};
 use crate::index::KeyCodec;
-use crate::index::base::{DeletionRequest, DirectorySnapshot};
+use crate::index::base::DirectorySnapshot;
 use crate::object_store::ObjectIdentity;
 use crate::object_store::control::{self, ControlError};
 use crate::resources::Retained;
@@ -464,28 +464,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             for number in overlay.page_numbers() {
                 let (start, end) =
                     selection_span(file.data().row_count(), number).map_err(format_error)?;
-                let prior = if matches!(file.deleted().mode(), SelectionMode::None) {
-                    row_selection::RowSelection::new(
-                        overlay.domain().clone(),
-                        row_selection::Membership::None,
-                    )
-                    .map_err(format_error)?
-                } else {
-                    self.deletions
-                        .page(DeletionRequest {
-                            snapshot: previous.clone(),
-                            file: file.clone(),
-                            number,
-                            output_bytes: format.limits().selection_page.decoded,
-                            deadline: state
-                                .deadline
-                                .ok_or_else(|| corrupt("missing publication deadline"))?,
-                            lease: Retained::from_arc(self.writer.reserve_artifact_metadata(
-                                format.limits().selection_page.decoded,
-                            )?),
-                        })
-                        .await?
-                };
+                let prior = self
+                    .prior_deletions(&previous, &file, number, deadline)
+                    .await?;
                 if !prior.belongs_to(overlay.domain()) || prior.cardinality() > end - start {
                     return Err(corrupt("deletion source domain"));
                 }
@@ -542,7 +523,14 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .map_err(format_error)?,
             );
             let patches = if let Some(trimmed) = self
-                .trim_sparse(state, &file, overlay, &mut retired)
+                .trim_sparse(
+                    state,
+                    &file,
+                    overlay,
+                    &previous,
+                    self.cut.as_ref().map(|cut| &cut.columns),
+                    &mut retired,
+                )
                 .await?
             {
                 let refs = trimmed.patches.clone();

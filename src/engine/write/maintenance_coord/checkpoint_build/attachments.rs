@@ -11,13 +11,44 @@ use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::LeafValue;
 use crate::format::records::{OriginalResult, RevisionRecord};
+use crate::index::base::DeletionRequest;
 use crate::object_store::control;
+use crate::resources::Retained;
 use crate::storage::analytics;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::Mutation;
 use crate::storage::analytics::{
     FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot, references, row_selection,
 };
+
+impl<S: DataObjects> Ready<S> {
+    pub(super) async fn prior_deletions(
+        &self,
+        snapshot: &Arc<DirectorySnapshot>,
+        file: &FileState,
+        number: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<row_selection::RowSelection, EngineError> {
+        if matches!(file.deleted().mode(), SelectionMode::None) {
+            return row_selection::RowSelection::new(
+                row_selection::Domain::from_root(file.deleted()),
+                row_selection::Membership::None,
+            )
+            .map_err(format_error);
+        }
+        let output_bytes = snapshot.format.limits().selection_page.decoded;
+        self.deletions
+            .page(DeletionRequest {
+                snapshot: snapshot.clone(),
+                file: file.clone(),
+                number,
+                output_bytes,
+                deadline,
+                lease: Retained::from_arc(self.writer.reserve_artifact_metadata(output_bytes)?),
+            })
+            .await
+    }
+}
 
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) async fn retire_file(

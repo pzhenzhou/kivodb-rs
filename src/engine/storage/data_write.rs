@@ -45,6 +45,7 @@ impl DataInput {
                 | DataType::Int16
                 | DataType::Int32
                 | DataType::Int64
+                | DataType::UInt16
                 | DataType::UInt32
                 | DataType::UInt64
                 | DataType::Float32

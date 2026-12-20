@@ -111,7 +111,14 @@ pub(super) struct FileScan {
 }
 
 #[derive(Default)]
+struct PatchInput {
+    footer: OnceCell<Arc<CachedFooter>>,
+    input: OnceCell<VortexFile>,
+}
+
+#[derive(Default)]
 struct FileFooters {
+    packs: std::sync::OnceLock<Box<[PatchInput]>>,
     base: OnceCell<Arc<CachedFooter>>,
     fixed: OnceCell<Arc<CachedFooter>>,
     fixed_input: OnceCell<VortexFile>,
@@ -423,7 +430,10 @@ impl BaseScan {
                 let charge = MemoryConsumer::new("Fixed input segments").register(pool);
                 let opened = self
                     .open_object(
-                        state.patches().fixed().expect("dense projection"),
+                        state
+                            .patches()
+                            .legacy(crate::format::LegacyPatch::Fixed)
+                            .expect("dense projection"),
                         &file.footers.fixed,
                         Arc::new(charge),
                     )
@@ -638,7 +648,7 @@ fn build_virtual_vortex_plan(
             output_builds.push(OutputBuild::Dense(f.id, path.cloned()));
             continue;
         }
-        if refs.dynamic().is_some()
+        if refs.legacy(crate::format::LegacyPatch::Dynamic).is_some()
             && matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)
         {
             let pos = select_vortex_column(&mut vortex_projection, src);

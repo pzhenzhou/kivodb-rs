@@ -160,6 +160,7 @@ fn read(array: &ArrayRef) -> FieldRead {
         field: field.clone(),
         materialization: Materialization::Declared(Arc::new(field)),
         key: ColumnKey {
+            sparse: None,
             digest: [0; 32],
             length: 1,
             schema: [0; 32],
@@ -169,6 +170,51 @@ fn read(array: &ArrayRef) -> FieldRead {
             nested: vec![],
             target: array.data_type().clone(),
         },
+    }
+}
+
+#[test]
+fn m9_resolved_typed_partial_and_root_sources_keep_their_original_plans() {
+    let original: ArrayRef = Arc::new(Int32Array::from(vec![7]));
+    let value: ArrayRef = Arc::new(StringViewArray::from(vec!["7"]));
+    let spec = extract::VirtualDynamicColumn {
+        name: "leaf".into(),
+        source_column: "value".into(),
+        source_index: 0,
+        field_names: vec!["n".into()],
+        target_type: DataType::Utf8,
+        path_text: "$.n".into(),
+        declared_path: false,
+        stats_key: None,
+        stats_tag: None,
+    };
+    let mut narrow = read(&original);
+    narrow.materialization = Materialization::Typed(DataType::Int64);
+    narrow.resolve_path(&extract::VirtualDynamicColumn {
+        target_type: DataType::Int64,
+        ..spec.clone()
+    });
+    assert_eq!(narrow.key.target, DataType::Int64);
+    assert!(!super::unchanged(&original, &narrow));
+    let widened: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![7]));
+    assert!(super::unchanged(&widened, &narrow));
+    for plan in [
+        Materialization::Partial(spec.clone()),
+        Materialization::Path(
+            Arc::new(storage::variant_field("value", true)),
+            spec.clone(),
+        ),
+    ] {
+        let mut source = read(&original);
+        source.materialization = plan;
+        let mut resolved = source.clone();
+        resolved.resolve_path(&spec);
+        assert!(super::unchanged(&value, &resolved));
+        assert!(!super::unchanged(&value, &source));
+        assert_eq!(resolved.key.target, DataType::Utf8View);
+        assert_eq!(resolved.key.path, ["n"]);
+        assert_eq!(source.key.target, DataType::Int32);
+        assert!(source.key.path.is_empty());
     }
 }
 

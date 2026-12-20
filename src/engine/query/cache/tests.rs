@@ -146,6 +146,7 @@ pub(crate) fn hold_capacity(service: &QueryService, headroom: usize) -> Vec<arro
     for block in 0..store.capacity.saturating_sub(headroom).div_ceil(payload) {
         let array: ArrayRef = Arc::new(StringArray::from(vec!["p".repeat(payload)]));
         let key = ColumnKey {
+            sparse: None,
             digest: [91; 32],
             length: 1,
             schema: [92; 32],

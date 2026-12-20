@@ -9,7 +9,7 @@ use arrow_schema::DataType;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use tokio::sync::watch;
 
-pub(in crate::query) use super::block::{BorrowedColumn, ColumnKey, PhysicalColumn};
+pub(in crate::query) use super::block::{BorrowedColumn, ColumnKey, PhysicalColumn, SparseKey};
 use super::store::{CacheKey, Store};
 use crate::domain::error::EngineError;
 use crate::query::registry::Registration;
@@ -199,6 +199,7 @@ mod tests {
     use super::*;
     fn key(field: &str) -> ColumnKey {
         ColumnKey {
+            sparse: None,
             digest: [2; 32],
             length: 1,
             schema: [1; 32],
@@ -217,6 +218,61 @@ mod tests {
         let mut column = PhysicalColumn::new(registration.memory(), &charge);
         assert!(column.append(&values, cache.store.entry_limit()).unwrap());
         column
+    }
+
+    #[tokio::test]
+    async fn m9_resolved_identity_multipart_and_refusal() {
+        let cache = ColumnCache::new(8 << 20).await;
+        let registration = crate::query::tests::registration();
+        let pool = registration.memory();
+        let mut request = key("fixed");
+        let original = request.resident_bytes();
+        assert_eq!(original, size_of::<ColumnKey>());
+        request.sparse = Some(Box::new(SparseKey {
+            digest: [7; 32],
+            length: 4096,
+            span: 2..3,
+        }));
+        assert_eq!(request.resident_bytes(), original + size_of::<SparseKey>());
+        let acquire = |k: &ColumnKey| cache.acquire(k, pool).unwrap().unwrap();
+        let ColumnRead::Fill(owner) = acquire(&request) else {
+            panic!("owner")
+        };
+        let ColumnRead::Wait(wait) = acquire(&request) else {
+            panic!("wait")
+        };
+        let staging = MemoryConsumer::new("multipart").register(pool);
+        let mut parts = PhysicalColumn::new(pool, &staging);
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        for _ in 0..2 {
+            assert!(parts.append(&values, owner.payload_limit()).unwrap());
+        }
+        let pinned = owner.publish(parts).unwrap();
+        let shared = join(wait, &registration).await.unwrap().unwrap();
+        assert_eq!(shared.locate(4), (1, 1, 6));
+        for (digest, span) in [([8; 32], 2..3), ([7; 32], 3..4)] {
+            let mut other = request.clone();
+            let patch = other.sparse.as_mut().unwrap();
+            patch.digest = digest;
+            patch.span = span;
+            let ColumnRead::Fill(owner) = acquire(&other) else {
+                panic!("different generation")
+            };
+            let ColumnRead::Wait(wait) = acquire(&other) else {
+                panic!("refused wait")
+            };
+            let oversized: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![
+                "x".repeat(cache.entry_limit),
+            ]));
+            let mut rejected = PhysicalColumn::new(pool, &staging);
+            assert!(!rejected.append(&oversized, owner.payload_limit()).unwrap());
+            drop(owner);
+            assert!(join(wait, &registration).await.unwrap().is_none());
+            assert_eq!(pinned.rows(), 6);
+        }
+        drop((pinned, shared, staging));
+        assert!(cache.state.lock().unwrap().pending.is_empty());
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]
@@ -397,6 +453,7 @@ async fn over_limit_column_never_allocates_or_blacklists() {
     let charge = datafusion::execution::memory_pool::MemoryConsumer::new("oversized")
         .register(registration.memory());
     let key = ColumnKey {
+        sparse: None,
         digest: [0; 32],
         length: 1,
         schema: [1; 32],

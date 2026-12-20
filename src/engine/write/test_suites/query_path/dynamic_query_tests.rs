@@ -1123,3 +1123,6 @@ mod exact_demand;
 
 #[path = "dynamic_extract_tests.rs"]
 mod extract_tests;
+
+#[path = "../cache/resolved_block_tests.rs"]
+mod resolved_block_tests;

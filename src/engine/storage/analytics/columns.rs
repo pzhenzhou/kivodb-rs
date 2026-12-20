@@ -120,12 +120,80 @@ pub(crate) async fn project(
     Ok(batch)
 }
 
-pub(crate) struct SparseDynamicPatch {
+/// The extension-free Variant struct is the same unshredded wire shape as /3.
+pub(crate) fn block_schema(def: &TableDef, id: u64, dense: bool) -> Result<Schema, EngineError> {
+    let field = def
+        .fields()
+        .iter()
+        .find(|f| f.id == id)
+        .ok_or_else(|| corrupt("patch field"))?;
+    let value = if matches!(field.logical_type, LogicalType::Dynamic) {
+        if dense {
+            return Err(corrupt("dense Dynamic patch"));
+        }
+        Field::new(
+            format!("f_{id}"),
+            arrow_field(field).data_type().clone(),
+            field.nullable,
+        )
+    } else {
+        arrow_field(field).with_name(format!("f_{id}"))
+    };
+    Ok(if dense {
+        Schema::new(vec![value])
+    } else {
+        Schema::new(vec![
+            Field::new(format!("pos_{id}"), DataType::UInt16, false),
+            value.with_name(format!("sparse_{id}")),
+        ])
+    })
+}
+
+/// Validate the local positions even when deletion trimming omits the values.
+pub(crate) fn sparse_positions(batch: &RecordBatch, size: u64) -> Result<&[u16], EngineError> {
+    let pos = batch
+        .column(0)
+        .as_primitive_opt::<arrow_array::types::UInt16Type>()
+        .ok_or_else(|| corrupt("patch position type"))?;
+    if pos.null_count() != 0
+        || pos.is_empty()
+        || pos.values().windows(2).any(|w| w[0] >= w[1])
+        || pos.values().last().is_none_or(|p| u64::from(*p) >= size)
+    {
+        return Err(corrupt("patch positions"));
+    }
+    Ok(pos.values().as_ref())
+}
+
+/// Adapt a window to the original ordinal domain for ordered replacement.
+pub(crate) fn block_values(
+    batch: &RecordBatch,
+    block: u64,
+    rows: u64,
+    dense: bool,
+) -> Result<SparseValues, EngineError> {
+    let start = block * crate::format::PATCH_ROWS;
+    let size = rows.saturating_sub(start).min(crate::format::PATCH_ROWS);
+    let ordinals = if dense {
+        if batch.num_rows() as u64 != size {
+            return Err(corrupt("dense patch length"));
+        }
+        UInt64Array::from_iter_values(start..start + size)
+    } else {
+        let pos = sparse_positions(batch, size)?;
+        UInt64Array::from_iter_values(pos.iter().map(|p| start + u64::from(*p)))
+    };
+    Ok(SparseValues {
+        ordinals,
+        values: batch.column(usize::from(!dense)).clone(),
+    })
+}
+pub(crate) struct SparseValues {
     ordinals: UInt64Array,
     values: ArrayRef,
 }
 
-impl SparseDynamicPatch {
+impl SparseValues {
     pub(crate) fn decode(batch: &RecordBatch, rows: u64) -> Result<Self, EngineError> {
         let ordinals = batch
             .column(0)
@@ -141,6 +209,14 @@ impl SparseDynamicPatch {
             ordinals: ordinals.clone(),
             values: batch.column(1).clone(),
         })
+    }
+
+    pub(crate) fn assignments(&self) -> impl Iterator<Item = (u64, &ArrayRef, usize)> {
+        self.ordinals
+            .values()
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (n, &self.values, i))
     }
 
     pub(crate) fn intersects(&self, range: Range<u64>) -> bool {
@@ -160,7 +236,10 @@ impl SparseDynamicPatch {
         ids: &[u64],
         transform: impl FnOnce(ArrayRef) -> Result<ArrayRef, EngineError>,
     ) -> Result<ArrayRef, EngineError> {
-        if ids.is_empty() || !self.intersects(ids[0]..ids[ids.len() - 1].saturating_add(1)) {
+        let sorted = ids.is_sorted();
+        if ids.is_empty()
+            || sorted && !self.intersects(ids[0]..ids[ids.len() - 1].saturating_add(1))
+        {
             return Ok(base);
         }
         let ords = self.ordinals.values();
@@ -168,6 +247,9 @@ impl SparseDynamicPatch {
         let mut hits = Vec::new();
         let mut rows = Vec::with_capacity(ids.len());
         for (i, &id) in ids.iter().enumerate() {
+            if !sorted {
+                offset = ords.partition_point(|o| *o < id);
+            }
             while offset < ords.len() && ords[offset] < id {
                 offset += 1;
             }
@@ -225,9 +307,9 @@ fn m9_sparse_ranges_and_ordinals() {
         .unwrap()
     };
     for ids in [vec![], vec![2, 1], vec![1, 1], vec![16384]] {
-        assert!(SparseDynamicPatch::decode(&batch(ids), 16384).is_err());
+        assert!(SparseValues::decode(&batch(ids), 16384).is_err());
     }
-    let sparse = SparseDynamicPatch::decode(&batch(vec![8192, 16383]), 16384).unwrap();
+    let sparse = SparseValues::decode(&batch(vec![8192, 16383]), 16384).unwrap();
     assert!(!sparse.intersects(0..8192));
     assert!(sparse.intersects(8192..8193));
     let base: ArrayRef = Arc::new(UInt64Array::from(vec![1, 2]));
@@ -247,5 +329,30 @@ fn m9_sparse_ranges_and_ordinals() {
             .values()
             .as_ref(),
         &[8192, 2]
+    );
+}
+
+#[test]
+fn m9_local_positions_preserve_absence_null_and_values_across_eof() {
+    let positions = |ids: Vec<u16>| {
+        let values = UInt64Array::from_iter((0..ids.len()).map(|i| (i != 0).then_some(99)));
+        RecordBatch::try_from_iter([
+            (
+                "position",
+                Arc::new(arrow_array::UInt16Array::from(ids)) as ArrayRef,
+            ),
+            ("value", Arc::new(values)),
+        ])
+        .unwrap()
+    };
+    for ids in [vec![], vec![1, 0], vec![0, 0], vec![3], vec![8192]] {
+        assert!(block_values(&positions(ids), 1, 8195, false).is_err());
+    }
+    let patch = block_values(&positions(vec![0, 2]), 1, 8195, false).unwrap();
+    let base = Arc::new(UInt64Array::from(vec![1, 2, 3]));
+    let actual = patch.apply(base, &[8192, 8193, 8194]).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &UInt64Array::from(vec![None, Some(2), Some(99)]) as &dyn Array
     );
 }

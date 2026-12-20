@@ -16,7 +16,15 @@ use crate::query::{error, memory};
 use crate::storage;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(in crate::query) struct SparseKey {
+    pub digest: [u8; 32],
+    pub length: u64,
+    pub span: std::ops::Range<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(in crate::query) struct ColumnKey {
+    pub sparse: Option<Box<SparseKey>>,
     pub digest: [u8; 32],
     pub length: u64,
     pub schema: [u8; 32],
@@ -33,7 +41,10 @@ impl ColumnKey {
         let names = self.nested.capacity() * size_of::<FieldId>()
             + self.path.capacity() * size_of::<String>()
             + self.path.iter().map(String::capacity).sum::<usize>();
-        size_of::<ColumnKey>() + names + self.target.size()
+        let patch = self.sparse.as_deref().map_or(0, size_of_val);
+        // Arrow's size includes the DataType already stored inline in the key.
+        let target = self.target.size() - size_of::<DataType>();
+        size_of::<ColumnKey>() + patch + names + target
     }
 }
 struct Part {
@@ -286,7 +297,6 @@ impl PhysicalColumn {
         self.bytes
     }
 
-    #[cfg(test)]
     pub(in crate::query) fn rows(&self) -> usize {
         self.rows
     }

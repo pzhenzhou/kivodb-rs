@@ -479,11 +479,168 @@ impl SelectionRoot {
     }
 }
 
+pub(crate) const PATCH_ROWS: u64 = 8192;
+pub(crate) const MAX_PATCH_OBJECTS: usize = 8;
+
+/// One immutable field projection. Only live slices are listed, in Base block order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PatchPack {
+    object: Arc<ObjectRef>,
+    field: u64,
+    dense: bool,
+    rows: u32,
+    blocks: u32,
+    // Physical row extent (including padding) and original block count over all fields.
+    extent: (u32, u32),
+    spans: Arc<[(u32, u32, u16)]>,
+}
+impl PatchPack {
+    pub(crate) fn new(
+        object: Arc<ObjectRef>,
+        field: u64,
+        dense: bool,
+        rows: u32,
+        blocks: u32,
+        extent: (u32, u32),
+        spans: Vec<(u32, u32, u16)>,
+    ) -> Self {
+        Self {
+            object,
+            field,
+            dense,
+            rows,
+            blocks,
+            extent,
+            spans: spans.into(),
+        }
+    }
+
+    /// A reader must check the packed row extent before using its slices.
+    pub(crate) fn source(&self) -> (&Arc<ObjectRef>, u64) {
+        (&self.object, u64::from(self.extent.0))
+    }
+
+    pub(crate) fn field(&self) -> u64 {
+        self.field
+    }
+
+    pub(crate) fn dense(&self) -> bool {
+        self.dense
+    }
+
+    pub(crate) fn rows(&self) -> u64 {
+        u64::from(self.rows)
+    }
+
+    pub(crate) fn spans(&self) -> impl Iterator<Item = (u32, u32, u16)> + '_ {
+        self.spans.iter().copied()
+    }
+
+    pub(crate) fn span(&self, block: u64) -> Option<std::ops::Range<u64>> {
+        let i = self
+            .spans
+            .binary_search_by_key(&block, |s| u64::from(s.0))
+            .ok()?;
+        let (_, start, len) = self.spans[i];
+        Some(u64::from(start)..u64::from(start) + u64::from(len))
+    }
+
+    pub(crate) fn retain(&self, keep: impl Fn(u32) -> bool) -> Option<Self> {
+        let spans: Vec<_> = self.spans().filter(|s| keep(s.0)).collect();
+        (!spans.is_empty()).then(|| {
+            Self::new(
+                self.object.clone(),
+                self.field,
+                self.dense,
+                self.rows,
+                self.blocks,
+                self.extent,
+                spans,
+            )
+        })
+    }
+
+    fn index_bytes(&self) -> usize {
+        std::mem::size_of_val(self.spans.as_ref())
+    }
+
+    pub(crate) fn original_blocks(&self) -> u32 {
+        self.blocks
+    }
+
+    pub(crate) fn object_blocks(&self) -> u32 {
+        self.extent.1
+    }
+
+    pub(crate) fn groups(packs: &[Self]) -> impl Iterator<Item = &[Self]> {
+        packs.chunk_by(|a, b| a.object == b.object)
+    }
+
+    pub(crate) fn needs_repack(group: &[Self]) -> bool {
+        let live = group.iter().map(|p| p.spans.len()).sum::<usize>();
+        live * 2 < group[0].extent.1 as usize || group.iter().any(Self::fragmented)
+    }
+
+    fn fragmented(&self) -> bool {
+        self.spans.len() * 2 < self.blocks as usize
+            || self.spans().map(|s| u64::from(s.2)).sum::<u64>() * 2 < self.rows()
+    }
+
+    pub(crate) fn validate(&self, n: u64) -> Result<(), FormatError> {
+        let bad = FormatError::Corruption("patch block binding");
+        if self.object.kind() != ObjectKind::Data
+            || self.spans.is_empty()
+            || (self.blocks as usize) < self.spans.len()
+            || u64::from(self.blocks) > n.div_ceil(PATCH_ROWS)
+            || self.rows > self.extent.0
+            || u64::from(self.extent.0) > n
+            || self.fragmented()
+        {
+            return Err(bad);
+        }
+        let mut next = 0;
+        let mut last = None;
+        let mut gaps = 0;
+        let mut skipped = 0;
+        for (b, start, len) in self.spans() {
+            let size = n.saturating_sub(u64::from(b) * PATCH_ROWS).min(PATCH_ROWS);
+            if last.is_some_and(|v| v >= b)
+                || u64::from(start) < next
+                || len == 0
+                || u64::from(len) > size
+                || (self.dense && (u64::from(len) != size || u64::from(start) % PATCH_ROWS != 0))
+            {
+                return Err(bad);
+            }
+            let gap = u64::from(start) - next;
+            gaps += gap.div_ceil(PATCH_ROWS);
+            skipped += gap;
+            next = u64::from(start) + u64::from(len);
+            if next > self.rows() {
+                return Err(bad);
+            }
+            last = Some(b);
+        }
+        let tail = self.rows() - next;
+        let retired = u64::from(self.blocks) - self.spans.len() as u64;
+        if retired < gaps + tail.div_ceil(PATCH_ROWS) || retired > skipped + tail {
+            return Err(bad);
+        }
+        Ok(())
+    }
+}
+
+/// Shards through version 3 bind at file granularity.
+pub(crate) enum LegacyPatch {
+    Fixed,
+    Dynamic,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilePatches {
-    fixed: Option<Arc<ObjectRef>>,
-    fields: Arc<[u64]>,
+    dense: Option<(Arc<ObjectRef>, Arc<[u64]>)>,
     dynamic: Option<Arc<ObjectRef>>,
+    packs: Arc<[PatchPack]>,
 }
 
 impl FilePatches {
@@ -502,26 +659,106 @@ impl FilePatches {
             return Err(FormatError::Corruption("column override binding"));
         }
         Ok(Self {
-            fixed,
-            fields,
+            dense: fixed.map(|object| (object, fields)),
             dynamic,
+            packs: Arc::default(),
         })
     }
 
-    pub(crate) fn fixed(&self) -> Option<&Arc<ObjectRef>> {
-        self.fixed.as_ref()
+    pub(crate) fn legacy(&self, column: LegacyPatch) -> Option<&Arc<ObjectRef>> {
+        match column {
+            LegacyPatch::Fixed => self.dense.as_ref().map(|(o, _)| o),
+            LegacyPatch::Dynamic => self.dynamic.as_ref(),
+        }
     }
 
     pub(crate) fn fields(&self) -> &[u64] {
-        &self.fields
+        self.dense
+            .as_ref()
+            .map_or(&[], |(_, fields)| fields.as_ref())
     }
 
-    pub(crate) fn dynamic(&self) -> Option<&Arc<ObjectRef>> {
-        self.dynamic.as_ref()
+    pub(crate) fn bind(mut self, packs: Vec<PatchPack>, rows: u64) -> Result<Self, FormatError> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut objects = self
+            .legacy(LegacyPatch::Fixed)
+            .into_iter()
+            .chain(&self.dynamic)
+            .collect::<Vec<_>>();
+        for group in PatchPack::groups(&packs) {
+            let first = &group[0];
+            if objects.len() >= MAX_PATCH_OBJECTS {
+                return Err(FormatError::Corruption("patch object count"));
+            }
+            if objects.contains(&&first.object) {
+                return Err(FormatError::Corruption("duplicate patch object"));
+            }
+            objects.push(&first.object);
+            let blocks = group.iter().map(|p| u64::from(p.blocks)).sum::<u64>();
+            if group
+                .windows(2)
+                .any(|p| (p[0].field, p[0].dense) >= (p[1].field, p[1].dense))
+                || group.iter().any(|p| p.extent != first.extent)
+                || blocks > u64::from(first.extent.1)
+                || PatchPack::needs_repack(group)
+            {
+                return Err(FormatError::Corruption("patch object directory"));
+            }
+            for pack in group {
+                pack.validate(rows)?;
+                for (block, _, _) in pack.spans() {
+                    if !seen.insert((pack.field, block))
+                        || (!pack.dense && self.fields().contains(&pack.field))
+                    {
+                        return Err(FormatError::Corruption("duplicate patch block"));
+                    }
+                }
+            }
+            // Only a retired binding can hide the column that set the row extent.
+            if blocks == u64::from(first.extent.1)
+                && !group.iter().any(|p| p.rows == first.extent.0)
+            {
+                return Err(FormatError::Corruption("patch object directory"));
+            }
+        }
+        self.packs = packs.into();
+        Ok(self)
+    }
+
+    pub(crate) fn packs(&self) -> impl Iterator<Item = &PatchPack> {
+        self.packs.iter()
+    }
+
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &[PatchPack]> {
+        PatchPack::groups(&self.packs)
+    }
+
+    pub(crate) fn has_blocks(&self, field: u64) -> bool {
+        self.packs.iter().any(|p| p.field == field)
+    }
+
+    pub(crate) fn block(
+        &self,
+        field: u64,
+        block: u64,
+    ) -> Option<(&PatchPack, std::ops::Range<u64>)> {
+        self.packs
+            .iter()
+            .filter(|p| p.field == field)
+            .find_map(|p| p.span(block).map(|r| (p, r)))
+    }
+
+    pub(crate) fn directory_bytes(&self) -> usize {
+        std::mem::size_of_val(self.fields())
+            + std::mem::size_of_val(self.packs.as_ref())
+            + self.packs.iter().map(|p| p.index_bytes()).sum::<usize>()
     }
 
     pub(crate) fn objects(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
-        self.fixed.iter().chain(&self.dynamic)
+        self.legacy(LegacyPatch::Fixed)
+            .into_iter()
+            .chain(&self.dynamic)
+            .chain(self.groups().map(|group| group[0].source().0))
     }
 }
 

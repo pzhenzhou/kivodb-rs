@@ -62,6 +62,13 @@ pub(crate) fn children(
             arrow_ipc::Type::FixedSizeBinary => field
                 .type_as_fixed_size_binary()
                 .is_some_and(|value| value.byteWidth() == 32),
+            arrow_ipc::Type::List if depth == 0 && field.name() == Some("patch_objects") => {
+                field.type_as_list().is_some()
+                    && field.children().is_some_and(|children| {
+                        children.len() == 1
+                            && children.get(0).type_type() == arrow_ipc::Type::Struct_
+                    })
+            }
             arrow_ipc::Type::Bool
             | arrow_ipc::Type::Binary
             | arrow_ipc::Type::Utf8
@@ -94,12 +101,19 @@ pub(crate) fn children(
     let mut blooms = Vec::new();
     if matches!(
         kind,
-        "analytics-zonemap-shard/1" | "analytics-zonemap-shard/2" | "analytics-zonemap-shard/3"
+        "analytics-zonemap-shard/1"
+            | "analytics-zonemap-shard/2"
+            | "analytics-zonemap-shard/3"
+            | "analytics-zonemap-shard/4"
     ) {
         for field in actual.fields().iter().skip(super::BLOOMS) {
             if matches!(
                 field.name().as_str(),
-                "fixed_override" | "dynamic_override" | "fixed_ids"
+                "fixed_override"
+                    | "dynamic_override"
+                    | "fixed_ids"
+                    | "patch_objects"
+                    | "patch_index"
             ) {
                 continue;
             }
@@ -122,9 +136,10 @@ pub(crate) fn children(
     .map_err(failure::corrupt)?;
     let expected = match kind {
         "analytics-zonemap-index/1" => layout.index,
-        "analytics-zonemap-shard/1" | "analytics-zonemap-shard/2" | "analytics-zonemap-shard/3" => {
-            layout.shard
-        }
+        "analytics-zonemap-shard/1"
+        | "analytics-zonemap-shard/2"
+        | "analytics-zonemap-shard/3"
+        | "analytics-zonemap-shard/4" => layout.shard,
         "analytics-deletions/1" => layout.deletions,
         "analytics-pk-index/1" => crate::format::exact::snapshot_schema(metadata.clone()),
         _ => return Err(failure::corrupt("zonemap graph format")),
@@ -141,8 +156,29 @@ pub(crate) fn children(
     )
     .map_err(failure::corrupt)?;
     let mut children = Vec::new();
+    if batch.column_by_name("patch_objects").is_some() {
+        use arrow_array::Array;
+        let counts = batch
+            .column_by_name("row_count")
+            .and_then(|a| a.as_any().downcast_ref::<arrow_array::UInt64Array>())
+            .ok_or_else(|| failure::corrupt("patch domain"))?;
+        let shard = super::Shard::checked(batch.clone()).map_err(failure::corrupt)?;
+        for row in 0..batch.num_rows() {
+            if counts.is_null(row) {
+                return Err(failure::corrupt("null patch domain"));
+            }
+            let refs = shard
+                .patch_bindings(row, counts.value(row))
+                .map_err(failure::corrupt)?;
+            for object in refs.objects() {
+                children.push(references::identity(object)?);
+            }
+        }
+    }
     for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
-        if !matches!(field.data_type(), DataType::Struct(_)) {
+        if !matches!(field.data_type(), DataType::Struct(_))
+            || matches!(field.name().as_str(), "fixed_override" | "dynamic_override")
+        {
             continue;
         }
         let array = column

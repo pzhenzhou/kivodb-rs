@@ -177,7 +177,7 @@ pub(crate) fn entry(
         + min.len()
         + max.len()
         + data.file_id().len()) as u64;
-    charge += std::mem::size_of_val(state.patches().fields()) as u64;
+    charge += state.patches().directory_bytes() as u64;
     for object in [data.data(), data.metadata()]
         .into_iter()
         .chain(state.patches().objects())

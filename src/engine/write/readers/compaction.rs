@@ -81,6 +81,12 @@ impl DescriptorStream for Files {
                 let data = entry.file;
                 let (lo, hi) = data.cluster_bounds();
                 let charge = (512
+                    + entry.patches.directory_bytes()
+                    + entry
+                        .patches
+                        .objects()
+                        .map(|o| std::mem::size_of::<ObjectRef>() + 2 * o.object_bytes())
+                        .sum::<usize>()
                     + data.file_id().len()
                     + lo.len()
                     + hi.len()
@@ -232,6 +238,7 @@ pub(in crate::write) async fn project_columns<S: MetadataObjects>(
     object: &Arc<ObjectRef>,
     schema: arrow_schema::Schema,
     rows: Option<u64>,
+    range: Option<std::ops::Range<u64>>,
     budget: u64,
     deadline: Instant,
 ) -> Result<RecordBatch, EngineError> {
@@ -250,9 +257,33 @@ pub(in crate::write) async fn project_columns<S: MetadataObjects>(
         &file,
         &session,
         schema,
-        0..file.row_count(),
+        range.unwrap_or(0..file.row_count()),
         None,
         budget,
+    )
+    .await
+}
+
+pub(in crate::write) async fn project_block<S: MetadataObjects>(
+    reader: &Arc<ObjectReader<S>>,
+    pack: &crate::format::PatchPack,
+    block: u64,
+    budget: u64,
+    deadline: Instant,
+) -> Result<RecordBatch, EngineError> {
+    let (source, packed_rows) = pack.source();
+    let range = pack
+        .span(block)
+        .ok_or_else(|| corrupt("missing block span"))?;
+    let schema = columns::block_schema(&reader.schema, pack.field(), pack.dense())?;
+    project_columns(
+        reader,
+        source,
+        schema,
+        Some(packed_rows),
+        Some(range),
+        budget,
+        deadline,
     )
     .await
 }
@@ -317,7 +348,7 @@ pub(in crate::write) struct SparseCursor {
     rows: u64,
     remaining: u64,
     last: Option<u64>,
-    current: Option<columns::SparseDynamicPatch>,
+    current: Option<columns::SparseValues>,
 }
 
 impl SparseCursor {
@@ -384,7 +415,7 @@ impl SparseCursor {
             .remaining
             .checked_sub(batch.num_rows() as u64)
             .ok_or_else(|| corrupt("sparse coverage"))?;
-        let sparse = columns::SparseDynamicPatch::decode(&batch, self.rows)?;
+        let sparse = columns::SparseValues::decode(&batch, self.rows)?;
         if self.last.is_some_and(|n| n >= ords.value(0)) {
             return Err(corrupt("sparse stream order"));
         }
@@ -490,7 +521,58 @@ impl Projection {
     }
 }
 
+// Multiple physical pages can intersect one logical block. Keep at most the
+// current block of each patched field under the input workspace lease.
+#[derive(Default)]
+struct PatchWindow {
+    block: Option<u64>,
+    bytes: u64,
+    columns: Vec<(u64, columns::SparseValues)>,
+}
+impl PatchWindow {
+    fn apply(
+        &self,
+        field: u64,
+        base: arrow_array::ArrayRef,
+        ordinals: &[u64],
+    ) -> Result<arrow_array::ArrayRef, EngineError> {
+        match self.columns.iter().find(|(id, _)| *id == field) {
+            Some((_, patch)) => patch.apply(base, ordinals),
+            None => Ok(base),
+        }
+    }
+
+    async fn advance<S: MetadataObjects>(
+        &mut self,
+        reader: &Arc<ObjectReader<S>>,
+        r: &CompactionRequest,
+        block: u64,
+        budget: u64,
+    ) -> Result<(), EngineError> {
+        if self.block == Some(block) {
+            return bound("override projection", self.bytes, budget);
+        }
+        self.columns.clear();
+        self.bytes = 0;
+        self.block = Some(block);
+        for pack in r.file.patches().packs().filter(|p| p.span(block).is_some()) {
+            let saved = project_block(reader, pack, block, budget - self.bytes, r.deadline).await?;
+            self.bytes = self
+                .bytes
+                .saturating_add(saved.get_array_memory_size() as u64)
+                .saturating_add(saved.num_rows() as u64 * 8 + 512);
+            bound("override projection", self.bytes, budget)?;
+            self.columns.push((
+                pack.field(),
+                columns::block_values(&saved, block, r.file.data().row_count(), pack.dense())?,
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Rows<S> {
+    patches: PatchWindow,
     base: Projection,
     dense: Option<Projection>,
     sparse: Option<SparseCursor>,
@@ -535,7 +617,7 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
             let refs = r.file.patches();
             let width = (r.output_bytes / crate::checkpoint::compaction::HEAD_ROW_BYTES)
                 .clamp(1, SELECTION_PAGE_ROWS as u64);
-            let dense = if let Some(o) = refs.fixed() {
+            let dense = if let Some(o) = refs.legacy(crate::format::LegacyPatch::Fixed) {
                 let (fixed, session) = open_projection(
                     &reader,
                     o,
@@ -556,7 +638,7 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
             } else {
                 None
             };
-            let sparse = if let Some(o) = refs.dynamic() {
+            let sparse = if let Some(o) = refs.legacy(crate::format::LegacyPatch::Dynamic) {
                 Some(
                     SparseCursor::open(
                         &reader,
@@ -584,6 +666,7 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
                 .map(|(_, field)| field.clone())
                 .collect();
             Ok(Box::new(Rows {
+                patches: PatchWindow::default(),
                 dense,
                 sparse,
                 reader,
@@ -612,7 +695,13 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                 // The physical page may own shared segment buffers. Only
                 // compact logical heads compete for the output allowance.
                 bound("override projection", bytes, r.workspace_bytes)?;
-                let count = n.min(m);
+                let mut count = n.min(m);
+                if r.file.patches().packs().next().is_some() {
+                    count = count.min(
+                        (crate::format::PATCH_ROWS - self.physical % crate::format::PATCH_ROWS)
+                            as usize,
+                    );
+                }
                 let root = self.base.take(count);
                 let dense = self.dense.as_mut().map(|d| d.take(count));
                 let end = self.physical + count as u64;
@@ -651,6 +740,14 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                 if ordinals.is_empty() {
                     continue;
                 }
+                self.patches
+                    .advance(
+                        &self.reader,
+                        r,
+                        ordinals[0] / crate::format::PATCH_ROWS,
+                        r.workspace_bytes - bytes,
+                    )
+                    .await?;
                 let schema = relation::table_schema(&r.schema);
                 let stamp = |index| {
                     root.columns()
@@ -694,7 +791,7 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                     {
                         decoded = sparse.apply(decoded, &ordinals, end).await?;
                     }
-                    columns.push(decoded);
+                    columns.push(self.patches.apply(declared.id, decoded, &ordinals)?);
                 }
                 self.live += ordinals.len() as u64;
                 return Ok(CompactionItem::Batch(CompactionBatch {

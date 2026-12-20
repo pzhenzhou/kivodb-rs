@@ -160,6 +160,73 @@ pub(crate) fn encode(
     Ok((batch, outcome))
 }
 
+fn logical_scalar(physical: &DataType) -> DataType {
+    match physical {
+        DataType::Decimal128(9, s) => DataType::Decimal32(9, *s),
+        DataType::Decimal128(18, s) => DataType::Decimal64(18, *s),
+        other => other.clone(),
+    }
+}
+
+/// Recover the schema selected for the Base file without surveying replacement rows.
+fn replacement_type(physical: &DataType) -> Result<DataType, Error> {
+    let DataType::Struct(parts) = physical else {
+        return Err(invalid("shredded node"));
+    };
+    let (_, typed) = parts
+        .find("typed_value")
+        .ok_or_else(|| invalid("missing typed value"))?;
+    let DataType::Struct(children) = typed.data_type() else {
+        return Ok(logical_scalar(typed.data_type()));
+    };
+    let fields = children
+        .iter()
+        .map(|child| {
+            Ok(Field::new(
+                child.name(),
+                replacement_type(child.data_type())?,
+                true,
+            ))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(DataType::Struct(fields.into()))
+}
+
+pub(crate) fn replacement_workspace(values: &ArrayRef, physical: &DataType) -> usize {
+    fn paths(data_type: &DataType) -> usize {
+        match data_type {
+            DataType::Struct(fields) => {
+                1 + fields.iter().map(|f| paths(f.data_type())).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    values
+        .get_array_memory_size()
+        .saturating_mul(4)
+        .saturating_add(
+            values
+                .len()
+                .saturating_mul(paths(physical))
+                .saturating_mul(PATH_ROW_BYTES as usize),
+        )
+        .saturating_add(physical.size().saturating_mul(4))
+}
+
+/// Only the gathered replacements enter the Variant kernel. The Base stays packed.
+pub(crate) fn shred_replacements(
+    values: &ArrayRef,
+    physical: &DataType,
+) -> Result<ArrayRef, Error> {
+    let input = VariantArray::try_new(values.as_ref()).map_err(invalid)?;
+    let shredded = shred_variant(&input, &replacement_type(physical)?).map_err(invalid)?;
+    let result = pack::pack(shredded.inner(), &input)?;
+    if result.data_type() != physical {
+        return Err(invalid("replacement layout differs from Base"));
+    }
+    Ok(result)
+}
+
 fn unpack(array: &StructArray, root: bool) -> Result<ArrayRef, Error> {
     let mut columns = Vec::new();
     let validity = if root {
@@ -198,14 +265,11 @@ fn unpack(array: &StructArray, root: bool) -> Result<ArrayRef, Error> {
             object.len(),
         )?
     } else {
-        match typed.data_type() {
-            DataType::Decimal128(9, s) => {
-                arrow_cast::cast(typed, &DataType::Decimal32(9, *s)).map_err(invalid)?
-            }
-            DataType::Decimal128(18, s) => {
-                arrow_cast::cast(typed, &DataType::Decimal64(18, *s)).map_err(invalid)?
-            }
-            _ => typed.clone(),
+        let logical = logical_scalar(typed.data_type());
+        if &logical == typed.data_type() {
+            typed.clone()
+        } else {
+            arrow_cast::cast(typed, &logical).map_err(invalid)?
         }
     };
     columns.push(field("typed_value", typed, true));

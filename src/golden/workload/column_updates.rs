@@ -61,6 +61,14 @@ async fn verify(t: &WriteTable, model: &Model) -> Result<()> {
 
 fn layout(t: &WriteTable) -> (usize, usize, usize) {
     let view = t.read_view().unwrap();
+    let field = |name: &str| {
+        view.schema()
+            .fields()
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .id
+    };
     let files = view
         .directories()
         .unwrap()
@@ -73,11 +81,11 @@ fn layout(t: &WriteTable) -> (usize, usize, usize) {
         files.iter().filter(|f| f.data().row_count() > 8192).count(),
         files
             .iter()
-            .filter(|f| f.patches().fixed().is_some())
+            .filter(|f| f.patches().has_blocks(field("site")))
             .count(),
         files
             .iter()
-            .filter(|f| f.patches().dynamic().is_some())
+            .filter(|f| f.patches().has_blocks(field("value")))
             .count(),
     )
 }

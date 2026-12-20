@@ -14,14 +14,6 @@ use crate::query::source::{
 };
 
 impl FileVisibility {
-    fn slot_field(&self, slot: &ProjectionSlot) -> crate::common::schema::FieldId {
-        let i = match slot {
-            ProjectionSlot::Real(i) => *i,
-            ProjectionSlot::Virtual(v) => v.source_index,
-        };
-        self.schema.fields()[i].id
-    }
-
     pub(in crate::query::source) fn patched(&self, slot: &ProjectionSlot) -> bool {
         self.field_patched(self.slot_field(slot))
     }
@@ -237,6 +229,7 @@ impl BaseScan {
         let persisted = self.persisted(
             file,
             &plan.output_builds,
+            &slots,
             rows.clone(),
             ordered.then_some(&selection),
             charge,
@@ -355,6 +348,9 @@ impl BaseScan {
                         .as_any()
                         .downcast_ref::<arrow_array::UInt64Array>()
                         .ok_or_else(|| to_datafusion(failure::corrupt("Vortex ordinal type")))?;
+                    let batch = persisted
+                        .apply_blocks(&visibility, &slots, batch, ids.values())
+                        .map_err(to_datafusion)?;
                     visibility
                         .apply_patches(batch, &slots, ids.values())
                         .map_err(to_datafusion)?

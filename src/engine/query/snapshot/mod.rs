@@ -628,8 +628,13 @@ impl AsRef<Visible> for VisibleSelection {
 impl FileVisibility {
     pub(in crate::query) fn field_patched(&self, field: crate::common::schema::FieldId) -> bool {
         self.updates.touches(&self.container, field)
+            || self.file.patches().has_blocks(field)
             || self.file.patches().fields().contains(&field)
-            || self.file.patches().dynamic().is_some()
+            || self
+                .file
+                .patches()
+                .legacy(crate::format::LegacyPatch::Dynamic)
+                .is_some()
                 && self.schema.fields().iter().any(|f| {
                     f.id == field
                         && matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)

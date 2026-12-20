@@ -67,15 +67,31 @@ impl BaseScan {
         phase: ColumnPhase,
     ) -> Result<Vec<Filled>, EngineError> {
         let mut result = Vec::new();
-        let (fixed, base): (Vec<_>, Vec<_>) =
-            elected.into_iter().partition(|(_, _, r)| r.fixed(file));
-        for (dense, group) in [(false, base), (true, fixed)] {
-            let Some((_, _, first)) = group.first() else {
-                continue;
+        let mut groups = std::collections::BTreeMap::new();
+        for item in elected {
+            groups
+                .entry((item.2.key.digest, item.2.key.block))
+                .or_insert_with(Vec::new)
+                .push(item);
+        }
+        for ((digest, block), group) in groups {
+            let first = &group[0].2;
+            let start = block * WINDOW as u64;
+            let pack = file.visibility.file().patches().packs().find(|p| {
+                p.dense() && p.field() == first.key.field && *p.source().0.digest() == digest
+            });
+            let dense = pack.is_some() || first.fixed(file);
+            let (opened, end) = if let Some(p) = pack {
+                (
+                    self.pack_input(file, p).await?,
+                    (start + WINDOW as u64).min(p.rows()),
+                )
+            } else {
+                (
+                    self.block_input(file, &input, dense).await?,
+                    (start + WINDOW as u64).min(file.visibility.file().data().row_count()),
+                )
             };
-            let start = first.key.block * WINDOW as u64;
-            let end = (start + WINDOW as u64).min(file.visibility.file().data().row_count());
-            let opened = self.block_input(file, &input, dense).await?;
 
             #[cfg(test)]
             if dense {

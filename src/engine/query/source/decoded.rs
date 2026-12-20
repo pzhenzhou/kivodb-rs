@@ -35,6 +35,7 @@ mod exact_tests;
 mod fill;
 mod load;
 mod materialize;
+mod resolved;
 mod selection;
 #[derive(Clone)]
 struct FieldRead {
@@ -131,7 +132,7 @@ impl FieldRead {
         file.visibility
             .file()
             .patches()
-            .fixed()
+            .legacy(crate::format::LegacyPatch::Fixed)
             .is_some_and(|o| *o.digest() == self.key.digest)
     }
 
@@ -324,10 +325,11 @@ impl BaseScan {
                 };
                 let id = file.visibility.schema.fields()[src].id;
                 let object = refs
-                    .fixed()
+                    .legacy(crate::format::LegacyPatch::Fixed)
                     .filter(|_| refs.fields().contains(&id))
                     .unwrap_or(object);
                 Ok(ColumnKey {
+                    sparse: None,
                     nested,
                     digest: *object.digest(),
                     length: object.length(),
@@ -392,6 +394,8 @@ impl BaseScan {
         }
 
         let cursor = Cursor {
+            sparse_blocks: Default::default(),
+            resolved: vec![None; reads.len()],
             file: file.clone(),
             input,
             cache: cache.clone(),
@@ -461,6 +465,8 @@ impl BaseScan {
 
 /// A cursor owns only the current block's leases and the file-scoped input state.
 struct Cursor {
+    resolved: Vec<Option<FieldRead>>,
+    sparse_blocks: std::collections::BTreeMap<u64, Arc<super::columns::SparseInput>>,
     file: FileScan,
     input: Arc<OnceCell<vortex::file::VortexFile>>,
     cache: Arc<ColumnCache>,
@@ -493,7 +499,12 @@ impl Cursor {
             ProjectionSlot::Real(i) => *i,
             ProjectionSlot::Virtual(v) => v.source_index,
         };
-        self.file.visibility.file().patches().dynamic().is_some()
+        self.file
+            .visibility
+            .file()
+            .patches()
+            .legacy(crate::format::LegacyPatch::Dynamic)
+            .is_some()
             && matches!(
                 self.file.visibility.schema.fields()[src].logical_type,
                 crate::common::schema::LogicalType::Dynamic
@@ -510,13 +521,25 @@ impl Cursor {
     ) -> Result<ArrayRef, EngineError> {
         let slot = &self.slots[i];
         let ordinals = range.start as u64..range.end as u64;
-        let persisted = if self.needs_sparse(i) {
-            let sparse = self
-                .file
-                .footers
-                .sparse
-                .get()
-                .ok_or_else(|| failure::corrupt("unloaded sparse projection"))?;
+        let sparse = if self.needs_sparse(i) {
+            Some(
+                self.file
+                    .footers
+                    .sparse
+                    .get()
+                    .ok_or_else(|| failure::corrupt("unloaded sparse projection"))?,
+            )
+        } else if self.resolved[i].is_some() {
+            None
+        } else {
+            self.sparse_blocks.get(&self.reads[i].key.field)
+        };
+        let persisted = if let Some(sparse) = sparse {
+            #[cfg(test)]
+            crate::query::dynamic::probe::sparse_work(
+                self.file.visibility.schema.identity(),
+                "overlay",
+            );
             let charge = work.new_empty();
             let merged = match selection {
                 Some(sel) => sparse.overlay(
@@ -555,48 +578,6 @@ impl Cursor {
     }
 }
 impl BaseScan {
-    async fn phase(
-        &self,
-        cursor: &Cursor,
-        ready: &mut [Option<BorrowedColumn>],
-        phase: ColumnPhase,
-    ) -> Result<(), EngineError> {
-        let predicate = matches!(phase, ColumnPhase::Predicate);
-        let mut physical = Vec::new();
-        let mut sparse = false;
-        for (i, read) in cursor.reads.iter().enumerate() {
-            if cursor.predicate[i] != predicate {
-                continue;
-            }
-            sparse |= cursor.needs_sparse(i);
-            if !predicate
-                && let Some(j) = cursor
-                    .reads
-                    .iter()
-                    .zip(&cursor.predicate)
-                    .position(|(r, p)| *p && r.key == read.key)
-            {
-                ready[i] = ready[j].clone();
-            } else {
-                physical.push((i, read.clone()));
-            }
-        }
-        if sparse {
-            self.sparse_input(&cursor.file).await?;
-        }
-        self.load_columns(
-            &load::Phase {
-                file: &cursor.file,
-                cache: &cursor.cache,
-                input: cursor.input.clone(),
-            },
-            physical,
-            ready,
-            phase,
-        )
-        .await
-    }
-
     async fn unresolved(
         &self,
         cursor: &Cursor,
@@ -605,10 +586,28 @@ impl BaseScan {
         selected: Option<&selection::Selection>,
         work: &MemoryReservation,
     ) -> Result<ArrayRef, EngineError> {
+        #[cfg(test)]
+        crate::query::dynamic::probe::sparse_work(
+            cursor.file.visibility.schema.identity(),
+            "stream",
+        );
         let read = &cursor.reads[i];
-        let opened = self
-            .block_input(&cursor.file, &cursor.input, read.fixed(&cursor.file))
-            .await?;
+        let (opened, origin) = if let Some((p, span)) = cursor
+            .file
+            .visibility
+            .file()
+            .patches()
+            .block(read.key.field, read.key.block)
+            && p.dense()
+        {
+            (self.pack_input(&cursor.file, p).await?, span.start)
+        } else {
+            (
+                self.block_input(&cursor.file, &cursor.input, read.fixed(&cursor.file))
+                    .await?,
+                read.key.block * WINDOW as u64,
+            )
+        };
         let scratch = work.new_empty();
         scratch.try_grow(range.len() * 8).map_err(from_datafusion)?;
         let (ids, target) = match selected {
@@ -621,6 +620,11 @@ impl BaseScan {
                 read.predicate_type(),
             ),
         };
+        let ids: Vec<u64> = ids;
+        let ids = ids
+            .into_iter()
+            .map(|id| origin + id % WINDOW as u64)
+            .collect();
         self.stream_field(opened, read, ids, target, &scratch).await
     }
 
@@ -651,6 +655,8 @@ impl BaseScan {
         if visible.count_set_bits() == 0 {
             return Ok(None);
         }
+        cursor.sparse_blocks.clear();
+        cursor.resolved.fill(None);
         for read in &mut cursor.reads {
             read.key.block = block as u64;
         }
@@ -733,7 +739,7 @@ impl BaseScan {
                 column.output(
                     r.start,
                     &selected,
-                    &cursor.reads[i],
+                    cursor.cached_read(i),
                     field.data_type(),
                     work,
                     &self.cache,
@@ -764,11 +770,12 @@ impl BaseScan {
                 continue;
             }
             let value = if let Some(column) = &columns.columns[i] {
-                materialize::predicate(
+                materialize::all(
                     column.slice(rows.clone()),
-                    &cursor.reads[i],
+                    cursor.cached_read(i),
                     charge,
                     &self.cache,
+                    ColumnPhase::Predicate,
                 )?
             } else {
                 self.unresolved(cursor, i, rows, None, charge).await?

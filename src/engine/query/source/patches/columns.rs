@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
-use arrow_schema::{Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use futures_util::{StreamExt, stream};
 use vortex::array::VortexSessionExecute;
@@ -21,10 +21,11 @@ use crate::query::source::{
     BaseScan, FileScan, OutputBuild, SendableRecordBatchStream, VirtualDynamicColumn,
     dynamic_extract, from_datafusion, to_datafusion,
 };
-use crate::storage::analytics::columns::{SparseDynamicPatch, fixed_schema, sparse_schema};
+use crate::storage::analytics::columns::{SparseValues, fixed_schema, sparse_schema};
+use crate::storage::shredding;
 
 pub(in crate::query::source) struct SparseInput {
-    data: SparseDynamicPatch,
+    data: SparseValues,
     charge: MemoryReservation,
 }
 
@@ -36,6 +37,18 @@ impl SparseInput {
         ids: impl Iterator<Item = u64>,
         slot: &crate::query::access::ProjectionSlot,
         work: &MemoryReservation,
+    ) -> Result<ArrayRef, EngineError> {
+        self.merge(base, range, ids, slot, work, None)
+    }
+
+    pub(in crate::query::source) fn merge(
+        &self,
+        base: ArrayRef,
+        range: Range<u64>,
+        ids: impl Iterator<Item = u64>,
+        slot: &crate::query::access::ProjectionSlot,
+        work: &MemoryReservation,
+        shredded: Option<&DataType>,
     ) -> Result<ArrayRef, EngineError> {
         if !self.data.intersects(range) {
             return Ok(base);
@@ -54,7 +67,15 @@ impl SparseInput {
         .map_err(from_datafusion)?;
         let ids = ids.collect::<Vec<_>>();
         self.data.apply_with(base, &ids, |values| match slot {
-            crate::query::access::ProjectionSlot::Real(_) => Ok(values),
+            crate::query::access::ProjectionSlot::Real(_) => {
+                if let Some(layout) = shredded {
+                    work.try_grow(shredding::replacement_workspace(&values, layout))
+                        .map_err(from_datafusion)?;
+                    shredding::shred_replacements(&values, layout).map_err(failure::corrupt)
+                } else {
+                    Ok(values)
+                }
+            }
             crate::query::access::ProjectionSlot::Virtual(path) => {
                 dynamic_extract::extract_from_unshredded(&values, path)
             }
@@ -77,90 +98,183 @@ impl BaseScan {
                     .open_object(
                         state
                             .patches()
-                            .dynamic()
+                            .legacy(crate::format::LegacyPatch::Dynamic)
                             .ok_or_else(|| failure::corrupt("missing sparse object"))?,
                         &file.footers.dynamic,
                         Arc::new(charge.new_empty()),
                     )
                     .await?;
                 let schema = sparse_schema(&file.visibility.schema)?;
-                let target = Field::new(
-                    "",
-                    arrow_schema::DataType::Struct(schema.fields().clone()),
-                    false,
-                );
-                let session = self.executor.session();
-                let mut stream = crate::storage::analytics::columns::scan(&opened, &schema)?
-                    .with_ordered(true)
-                    .with_concurrency(1)
-                    .into_array_stream()
-                    .map_err(crate::storage::analytics::columns::scan_error)?;
-                let mut chunks = Vec::new();
-                let mut retained = 0usize;
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(crate::storage::analytics::columns::scan_error)?;
-                    let mut ctx = session.create_execution_ctx();
-                    let scratch = charge.new_empty();
-                    scratch
-                        .try_grow(chunk.len().saturating_mul(96).saturating_add(1024))
-                        .map_err(from_datafusion)?;
-                    let bytes = crate::query::source::sizing::payload(
-                        &chunk,
-                        target.data_type(),
-                        session,
-                        &mut ctx,
-                    )?
-                    .ok_or(EngineError::ResourceExhausted {
-                        resource: "sparse projection",
-                    })?;
-                    let bound = bytes
-                        .saturating_mul(4)
-                        .saturating_add(chunk.len().saturating_mul(128))
-                        .saturating_add(4096);
-                    charge.try_grow(bound).map_err(from_datafusion)?;
-                    let a = session
-                        .arrow()
-                        .execute_arrow(chunk, Some(&target), &mut ctx)
-                        .map_err(crate::storage::analytics::columns::scan_error)?;
-                    let size = a.get_array_memory_size();
-                    crate::domain::failure::bound("sparse export", size as u64, bound as u64)?;
-                    charge.shrink(bound - size);
-                    retained = retained.saturating_add(size);
-                    crate::domain::failure::bound(
-                        "sparse projection",
-                        retained as u64,
-                        crate::common::config::ANALYTICS_DATA_MAX_BYTES,
-                    )?;
-                    chunks.push(RecordBatch::from(a.as_struct()));
-                }
-                let batch = if chunks.len() == 1 {
-                    chunks.pop().unwrap()
-                } else {
-                    charge
-                        .try_grow(retained.saturating_mul(2).saturating_add(4096))
-                        .map_err(from_datafusion)?;
-                    let batch = arrow_select::concat::concat_batches(&Arc::new(schema), &chunks)
-                        .map_err(failure::corrupt)?;
-                    drop(chunks);
-                    charge
-                        .try_resize(batch.get_array_memory_size())
-                        .map_err(from_datafusion)?;
-                    batch
-                };
-                if batch.num_rows() as u64 != opened.row_count() {
-                    return Err(failure::corrupt("short sparse projection"));
-                }
+                let batch = self
+                    .read_patch_span(&opened, schema, 0..opened.row_count(), &charge)
+                    .await?;
                 Ok(Arc::new(SparseInput {
-                    data: SparseDynamicPatch::decode(&batch, state.data().row_count())?,
+                    data: SparseValues::decode(&batch, state.data().row_count())?,
                     charge,
                 }))
             })
             .await
     }
+
+    async fn read_patch_span(
+        &self,
+        opened: &vortex::file::VortexFile,
+        schema: Schema,
+        range: Range<u64>,
+        charge: &MemoryReservation,
+    ) -> Result<RecordBatch, EngineError> {
+        let target = Field::new(
+            "",
+            arrow_schema::DataType::Struct(schema.fields().clone()),
+            false,
+        );
+        let session = self.executor.session();
+        let mut stream = crate::storage::analytics::columns::scan(opened, &schema)?
+            .with_row_range(range.clone())
+            .with_ordered(true)
+            .with_concurrency(1)
+            .into_array_stream()
+            .map_err(crate::storage::analytics::columns::scan_error)?;
+        let mut chunks = Vec::new();
+        let mut retained = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(crate::storage::analytics::columns::scan_error)?;
+            let mut ctx = session.create_execution_ctx();
+            let scratch = charge.new_empty();
+            scratch
+                .try_grow(chunk.len().saturating_mul(96).saturating_add(1024))
+                .map_err(from_datafusion)?;
+            let bytes = crate::query::source::sizing::payload(
+                &chunk,
+                target.data_type(),
+                session,
+                &mut ctx,
+            )?
+            .ok_or(EngineError::ResourceExhausted {
+                resource: "sparse projection",
+            })?;
+            let bound = bytes
+                .saturating_mul(4)
+                .saturating_add(chunk.len().saturating_mul(128))
+                .saturating_add(4096);
+            charge.try_grow(bound).map_err(from_datafusion)?;
+            let a = session
+                .arrow()
+                .execute_arrow(chunk, Some(&target), &mut ctx)
+                .map_err(crate::storage::analytics::columns::scan_error)?;
+            let size = a.get_array_memory_size();
+            crate::domain::failure::bound("sparse export", size as u64, bound as u64)?;
+            charge.shrink(bound - size);
+            retained = retained.saturating_add(size);
+            crate::domain::failure::bound(
+                "sparse projection",
+                retained as u64,
+                crate::common::config::ANALYTICS_DATA_MAX_BYTES,
+            )?;
+            chunks.push(RecordBatch::from(a.as_struct()));
+        }
+        let batch = if chunks.len() == 1 {
+            chunks.pop().unwrap()
+        } else {
+            charge
+                .try_grow(retained.saturating_mul(2).saturating_add(4096))
+                .map_err(from_datafusion)?;
+            let batch = arrow_select::concat::concat_batches(&Arc::new(schema), &chunks)
+                .map_err(failure::corrupt)?;
+            drop(chunks);
+            charge
+                .try_resize(batch.get_array_memory_size())
+                .map_err(from_datafusion)?;
+            batch
+        };
+        if batch.num_rows() as u64 != range.end - range.start {
+            return Err(failure::corrupt("short sparse projection"));
+        }
+
+        Ok(batch)
+    }
+
+    pub(in crate::query::source) async fn pack_input<'a>(
+        &self,
+        file: &'a FileScan,
+        pack: &crate::format::PatchPack,
+    ) -> Result<&'a vortex::file::VortexFile, EngineError> {
+        let index = file
+            .visibility
+            .file()
+            .patches()
+            .groups()
+            .position(|g| g[0].source().0 == pack.source().0)
+            .ok_or_else(|| failure::corrupt("unbound patch object"))?;
+        let (source, packed_rows) = pack.source();
+        let state = &file.footers.packs.get_or_init(|| {
+            file.visibility
+                .file()
+                .patches()
+                .groups()
+                .map(|_| Default::default())
+                .collect()
+        })[index];
+        state
+            .input
+            .get_or_try_init(|| async {
+                let pool = self.reads.registration.memory();
+                if state.footer.get().is_none()
+                    && let Some(footer) = self.cache.footer(source, pool)?
+                {
+                    let _ = state.footer.set(Arc::new(footer));
+                }
+                let charge = MemoryConsumer::new("patch segments").register(pool);
+                let opened = self
+                    .open_object(source, &state.footer, Arc::new(charge))
+                    .await?;
+                if opened.row_count() != packed_rows {
+                    return Err(failure::corrupt("patch object extent"));
+                }
+                Ok(opened)
+            })
+            .await
+    }
+
+    pub(in crate::query::source) async fn block_patch(
+        &self,
+        file: &FileScan,
+        pack: &crate::format::PatchPack,
+        block: u64,
+    ) -> Result<Arc<SparseInput>, EngineError> {
+        let opened = self.pack_input(file, pack).await?;
+        let charge =
+            MemoryConsumer::new("patch projection").register(self.reads.registration.memory());
+        let range = pack
+            .span(block)
+            .ok_or_else(|| failure::corrupt("patch span"))?;
+        let schema = crate::storage::analytics::columns::block_schema(
+            &file.visibility.schema,
+            pack.field(),
+            pack.dense(),
+        )?;
+        let batch = self.read_patch_span(opened, schema, range, &charge).await?;
+        charge
+            .try_grow(batch.num_rows() * 8 + 512)
+            .map_err(from_datafusion)?;
+        #[cfg(test)]
+        crate::query::dynamic::probe::fixed_projection(
+            file.visibility.schema.identity(),
+            batch.num_rows(),
+        );
+        let data = crate::storage::analytics::columns::block_values(
+            &batch,
+            block,
+            file.visibility.file().data().row_count(),
+            pack.dense(),
+        )?;
+        Ok(Arc::new(SparseInput { data, charge }))
+    }
 }
 
 #[derive(Default)]
 pub(in crate::query::source) struct Persisted {
+    blocks: Vec<(u64, Arc<SparseInput>)>,
     start: u64,
     selected: Option<StrictSortedBuffer<u64>>,
     fixed: Option<RecordBatch>,
@@ -170,6 +284,7 @@ pub(in crate::query::source) struct Persisted {
 // Range tasks can return chunks out of order. Cache a dense projection in the
 // original domain, or gather only the current sparse chunk in physical order.
 pub(super) struct Projection {
+    fields: BTreeSet<u64>,
     file: FileScan,
     range: Range<u64>,
     fixed: Option<Schema>,
@@ -183,6 +298,7 @@ impl BaseScan {
         &self,
         file: &FileScan,
         builds: &[OutputBuild],
+        slots: &[crate::query::access::ProjectionSlot],
         range: Range<u64>,
         exact: Option<&Selection>,
         charge: Arc<MemoryReservation>,
@@ -206,6 +322,10 @@ impl BaseScan {
             )?)
         };
         Ok(Projection {
+            fields: slots
+                .iter()
+                .map(|s| file.visibility.slot_field(s))
+                .collect(),
             file: file.clone(),
             fixed,
             dynamic: builds.iter().any(|b| matches!(b, OutputBuild::Sparse(..))),
@@ -278,6 +398,47 @@ impl BaseScan {
             return Err(registration.stop_reason());
         }
         let session = self.executor.session();
+        projection.data.blocks.clear();
+        if let Some(i) = ordinal
+            && projection
+                .file
+                .visibility
+                .file()
+                .patches()
+                .packs()
+                .next()
+                .is_some()
+        {
+            let ids = batch
+                .column(i)
+                .as_primitive_opt::<UInt64Type>()
+                .ok_or_else(|| failure::corrupt("patch ordinal"))?;
+            if ids.null_count() != 0 || ids.values().iter().any(|n| !projection.range.contains(n)) {
+                return Err(failure::corrupt("patch ordinal range"));
+            }
+            scratch
+                .try_grow(ids.len().saturating_mul(32))
+                .map_err(from_datafusion)?;
+            let blocks = ids
+                .values()
+                .iter()
+                .map(|n| n / crate::format::PATCH_ROWS)
+                .collect::<BTreeSet<_>>();
+            for id in &projection.fields {
+                for &block in &blocks {
+                    if let Some((pack, _)) = projection
+                        .file
+                        .visibility
+                        .file()
+                        .patches()
+                        .block(*id, block)
+                    {
+                        let input = self.block_patch(&projection.file, pack, block).await?;
+                        projection.data.blocks.push((*id, input));
+                    }
+                }
+            }
+        }
         if projection.dynamic && projection.data.dynamic.is_none() {
             projection.data.dynamic = Some(self.sparse_input(&projection.file).await?.clone());
         }
@@ -345,6 +506,34 @@ fn output(
 }
 
 impl Persisted {
+    pub(super) fn apply_blocks(
+        &self,
+        visibility: &crate::query::source::FileVisibility,
+        slots: &[crate::query::access::ProjectionSlot],
+        batch: RecordBatch,
+        ids: &[u64],
+    ) -> Result<RecordBatch, EngineError> {
+        if self.blocks.is_empty() || ids.is_empty() {
+            return Ok(batch);
+        }
+        let mut arrays = batch.columns().to_vec();
+        for (slot, a) in slots.iter().zip(&mut arrays) {
+            for (id, values) in &self.blocks {
+                if *id == visibility.slot_field(slot) {
+                    let work = values.charge.new_empty();
+                    *a = values.overlay(
+                        a.clone(),
+                        0..visibility.file().data().row_count(),
+                        ids.iter().copied(),
+                        slot,
+                        &work,
+                    )?;
+                }
+            }
+        }
+        RecordBatch::try_new(batch.schema(), arrays).map_err(failure::corrupt)
+    }
+
     pub(in crate::query::source) fn dense(
         &self,
         id: u64,

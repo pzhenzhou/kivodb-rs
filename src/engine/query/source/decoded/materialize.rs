@@ -36,11 +36,12 @@ fn unchanged(input: &ArrayRef, read: &FieldRead) -> bool {
     }
 }
 
-pub(super) fn predicate(
+pub(super) fn all(
     array: ArrayRef,
     read: &FieldRead,
     charge: &MemoryReservation,
     work: &ReadCache,
+    phase: ColumnPhase,
 ) -> Result<ArrayRef, EngineError> {
     if unchanged(&array, read) {
         return Ok(array);
@@ -56,16 +57,7 @@ pub(super) fn predicate(
     } else {
         target
     };
-    selected(
-        array,
-        &selection,
-        read,
-        target,
-        charge,
-        work,
-        ColumnPhase::Predicate,
-        None,
-    )
+    selected(array, &selection, read, target, charge, work, phase, None)
 }
 
 #[allow(clippy::too_many_arguments)]

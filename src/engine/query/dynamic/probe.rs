@@ -9,6 +9,8 @@ use crate::common::identity::TableHistory;
 #[derive(Default)]
 struct State {
     reference: bool,
+    refuse_resolution: bool,
+    sparse_work: Vec<&'static str>,
     column_work: (Vec<usize>, usize),
     unknown_exact_size: bool,
     physical_projections: Vec<String>,
@@ -58,6 +60,19 @@ impl Trace {
 
     pub(crate) fn scans(&self) -> Vec<(String, Option<String>, bool)> {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().scans)
+    }
+
+    pub(crate) fn refuse_resolution_once(&self) {
+        TRACES
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .unwrap()
+            .refuse_resolution = true;
+    }
+
+    pub(crate) fn sparse_work(&self) -> Vec<&'static str> {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().sparse_work)
     }
 
     pub(crate) fn unknown_exact_size_once(&self) {
@@ -167,4 +182,18 @@ pub(in crate::query) fn runtime_overlay(history: &TableHistory) {
     if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         trace.column_work.1 += 1;
     }
+}
+
+pub(in crate::query) fn sparse_work(history: &TableHistory, event: &'static str) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.sparse_work.push(event);
+    }
+}
+
+pub(in crate::query) fn refuse_resolution(history: &TableHistory) -> bool {
+    TRACES
+        .lock()
+        .unwrap()
+        .get_mut(&history.history_id)
+        .is_some_and(|s| std::mem::take(&mut s.refuse_resolution))
 }

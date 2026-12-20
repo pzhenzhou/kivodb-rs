@@ -135,7 +135,11 @@ async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
             .unwrap()
             .files()
             .unwrap();
-        assert!(files.iter().any(|f| f.patches().dynamic().is_some()));
+        assert!(
+            files
+                .iter()
+                .any(|f| f.patches().packs().any(|p| !p.dense()))
+        );
         assert_eq!(
             rows(&w, &format!("WHERE tenant=1 AND id={key}")).await,
             [(key, key, value.map(str::to_owned))]
@@ -152,16 +156,23 @@ async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
             (2, 2, Some("old".into()))
         ]
     );
-    w.set_compaction_enabled(true).unwrap();
-    let built = w.request_compaction().unwrap().wait().await.unwrap();
-    assert!(built.compaction.is_some());
-    let next = w
-        .update(Update::new(cols(&[3], None, Some(&[Some("suffix")]))))
-        .await
-        .unwrap();
-    w.await_indexed(next.commit_point()).await.unwrap();
-    w.publish_checkpoint().unwrap().wait().await.unwrap();
-    w.discard_local_checkpoint().await.unwrap();
+    use crate::write::lanes::MaintenanceHost;
+    // Indexing the suffix can otherwise trigger automatic publication and cleanup.
+    crate::write::tests::until(|| w.inner.try_claim_maintenance()).await;
+    w.inner.begin_maintenance_turn();
+    let result = async {
+        w.set_compaction_enabled(true)?;
+        let built = w.request_compaction()?.wait().await?;
+        let next = w
+            .update(Update::new(cols(&[3], None, Some(&[Some("suffix")]))))
+            .await?;
+        w.await_indexed(next.commit_point()).await?;
+        w.publish_checkpoint()?.wait().await?;
+        w.discard_local_checkpoint().await.map(|()| built)
+    }
+    .await;
+    w.inner.release_maintenance();
+    assert!(result.unwrap().compaction.is_some());
     assert!(
         w.read_view()
             .unwrap()
@@ -302,7 +313,27 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
     let db = Database::initialize(objects.clone(), c, "db".into())
         .await
         .unwrap();
-    let id = events(&db).await;
+    // Rank and value use separate positional objects.
+    // The usual events fixture clusters by rank and relocates rank changes.
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name": "events",
+        "columns": {"tenant": {"type":"int64"}, "id": {"type":"int64"}, "rank": {"type":"int64"}},
+        "keys": {"pk":["tenant","id"]}, "primary_key":"pk",
+        "value":{"mode":"dynamic","nullable":true}
+    }))
+    .unwrap();
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "co-packed-gc".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
     let w = db.writer(&id).unwrap();
     let ids = (0..32).collect::<Vec<_>>();
     w.put(Put::new(cols(&ids, Some(&ids), Some(&[Some("old"); 32]))))
@@ -312,15 +343,27 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
     w.update(Update::new(cols(&[1], None, Some(&[Some("new")]))))
         .await
         .unwrap();
+    w.update(Update::new(cols(&[2, 3], Some(&[77, 78]), None)))
+        .await
+        .unwrap();
     checkpoint(&w).await;
     let old = w.read_view().unwrap();
     let dirs = old.directories().unwrap();
     let snapshot = dirs.files.as_ref().unwrap();
-    let object = snapshot.files().unwrap()[0]
-        .patches()
-        .dynamic()
-        .unwrap()
-        .clone();
+    let files = snapshot.files().unwrap();
+    let patches = files[0].patches();
+    assert_eq!(patches.objects().count(), 2);
+    let by_rows = |n| {
+        patches
+            .packs()
+            .find(|p| p.rows() == n)
+            .unwrap()
+            .source()
+            .0
+            .clone()
+    };
+    let object = by_rows(2);
+    let document = by_rows(1);
     let key = ObjectKey::new(object.key()).unwrap();
     let shard = ObjectKey::new(snapshot.directory.shards[0].object.key()).unwrap();
     let bytes = objects.objects.lock().unwrap()[&shard].bytes.clone();
@@ -329,9 +372,44 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
         dirs.format.limits().zonemap,
     )
     .unwrap();
-    assert!(children.iter().any(|i| i.key == key));
+    assert_eq!(children.iter().filter(|i| i.key == key).count(), 1);
+    assert_eq!(snapshot.files().unwrap()[0].patches().packs().count(), 2);
     w.delete(Delete {
         keys: cols(&[1], None, None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    checkpoint(&w).await;
+    // The last Dynamic position is gone. The independent Fixed object is live.
+    let after = w
+        .read_view()
+        .unwrap()
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .files()
+        .unwrap();
+    assert!(!after[0].patches().objects().any(|o| o == &document));
+    assert!(
+        w.read_view()
+            .unwrap()
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap()[0]
+            .patches()
+            .objects()
+            .any(|o| o == &object)
+    );
+    assert_eq!(rows(&w, "WHERE id=2").await, [(2, 77, Some("old".into()))]);
+    w.delete(Delete {
+        keys: cols(&[2, 3], None, None),
         timeout: None,
     })
     .await
@@ -348,7 +426,8 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
             .files()
             .unwrap()[0]
             .patches()
-            .dynamic()
+            .objects()
+            .next()
             .is_none()
     );
     w.collect_garbage(objects.clone(), Arc::new(Graph))
@@ -469,7 +548,7 @@ async fn multi_split_reversed_assignment_reads_only_the_missing_sibling() {
         .files()
         .unwrap();
     assert_eq!(files.len(), 1);
-    assert!(files[0].patches().fixed().is_some());
+    assert!(files[0].patches().packs().next().is_some());
     let hooks = &w.inner.service.queries.hooks.mutation;
     hooks.lock().unwrap().projections = Some(Vec::new());
     // The two long components fit only on different keys. Swapping the
@@ -541,7 +620,8 @@ async fn compaction_streams_and_remaps_multi_column_assignments() {
         .files()
         .unwrap();
     assert_eq!(files.len(), 1);
-    assert!(files[0].patches().fixed().is_some());
+    assert_eq!(files[0].patches().packs().filter(|p| !p.dense()).count(), 3);
+    assert_eq!(files[0].patches().objects().count(), 1);
     use crate::write::lanes::MaintenanceHost;
     crate::write::tests::until(|| w.inner.try_claim_maintenance()).await;
     w.inner.begin_maintenance_turn();
@@ -656,7 +736,8 @@ async fn historical_sparse_override_discards_hidden_predecessor() {
             .files()
             .unwrap()[0]
             .patches()
-            .dynamic()
+            .objects()
+            .next()
             .is_none()
     );
     db.close().await.unwrap();
@@ -783,3 +864,444 @@ async fn queued_build_yields_when_a_second_batch_arrives() {
     assert!(result.compaction.is_none());
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_block_persistence_crossover_and_independent_payloads() {
+    use arrow_array::BooleanArray;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    cfg.compaction.enabled = false;
+    cfg.checkpoint.memory_bytes = 256 << 20;
+    cfg.checkpoint.temp_bytes = 256 << 20;
+    cfg.checkpoint.rows_per_file = 65536;
+    cfg.checkpoint.max_rows = 131072;
+    cfg.write.maintenance_bytes = 1 << 30;
+    cfg.dynamic.max_input_bytes = 8 << 20;
+    cfg.dynamic.max_output_bytes = 8 << 20;
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), cfg.clone(), "db".into())
+        .await
+        .unwrap();
+    let spec:TableSpec=serde_json::from_value(serde_json::json!({
+        "name":"blocks","columns":{"id":{"type":"int64"},"flag":{"type":"bool"},"label":{"type":"utf8"}},
+        "keys":{"pk":["id"]},"primary_key":"pk","value":{"mode":"dynamic","nullable":true}
+    })).unwrap();
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "blocks".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
+    let w = db.writer(&id).unwrap();
+    let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    for i in (0..65536).step_by(1024) {
+        let input = RecordBatch::try_from_iter([
+            ("id", ints((i..i + 1024).collect())),
+            ("flag", Arc::new(BooleanArray::from(vec![false; 1024]))),
+            ("label", Arc::new(StringArray::from(vec!["base"; 1024]))),
+            ("value", Arc::new(StringArray::from(vec!["old"; 1024]))),
+        ])
+        .unwrap();
+        w.put(Put::new(input)).await.unwrap();
+    }
+    checkpoint(&w).await;
+    let file = || {
+        let mut files = w
+            .read_view()
+            .unwrap()
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        files.pop().unwrap()
+    };
+    let original = file();
+    let flags = |ids: Vec<i64>, value: bool| {
+        let values = Arc::new(BooleanArray::from(vec![value; ids.len()])) as ArrayRef;
+        Update::new(RecordBatch::try_from_iter([("id", ints(ids)), ("flag", values)]).unwrap())
+    };
+    for (a, b) in [(0, 1), (1, 2), (2, 481), (481, 482), (482, 483)] {
+        w.update(flags((a..b).collect(), true)).await.unwrap();
+        checkpoint(&w).await;
+        let f = file();
+        assert_eq!(f.data(), original.data());
+        let pack = f.patches().packs().next().unwrap();
+        assert_eq!(pack.spans().count(), 1);
+        assert_eq!(
+            pack.span(0).unwrap().end,
+            if b >= 482 { 8192 } else { b as u64 }
+        );
+        assert_eq!(pack.dense(), b >= 482);
+        assert!((1..8).all(|n| pack.span(n).is_none()));
+        eprintln!(
+            "M9 Boolean changed={b} dense={} encoded={} untouched=7",
+            pack.dense(),
+            pack.source().0.length()
+        );
+    }
+    let query = "SELECT id FROM blocks WHERE flag ORDER BY id";
+    async fn ids(w: &WriteTable, sql: &str) -> Vec<i64> {
+        let mut cur = w.query(QueryRequest::new(sql)).await.unwrap();
+        let mut out = Vec::new();
+        while let Some(batch) = cur.next().await.unwrap() {
+            out.extend_from_slice(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        out
+    }
+    let mut expected: Vec<_> = (0..483).collect();
+    assert_eq!(ids(&w, query).await, expected);
+    crate::query::cache_tests::ready(&w.inner.service.queries).await;
+    let scattered = vec![8193, 24577, 57345];
+    w.update(flags(scattered.clone(), true)).await.unwrap();
+    checkpoint(&w).await;
+    expected.extend(scattered);
+    let f = file();
+    let sparse = f.patches().packs().find(|p| !p.dense()).unwrap();
+    assert_eq!(sparse.spans().count(), 3);
+    assert!(sparse.span(2).is_none());
+    objects.ranges.lock().unwrap().requests.clear();
+    assert_eq!(ids(&w, query).await, expected);
+    let reads = objects
+        .ranges
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r.key.as_str() == original.data().data().key())
+        .count();
+    eprintln!(
+        "M9 scattered blocks=3 object_bytes={} base_range_reads={reads}",
+        sparse.source().0.length()
+    );
+    assert_eq!(reads, 0);
+    let text = |key, name: &'static str, value: &str| {
+        Update::new(
+            RecordBatch::try_from_iter([
+                ("id", ints(vec![key])),
+                (name, Arc::new(StringArray::from(vec![value]))),
+            ])
+            .unwrap(),
+        )
+    };
+    let wide = "w".repeat(65536);
+    for k in [3, 4] {
+        w.update(text(k, "label", &wide)).await.unwrap();
+        checkpoint(&w).await;
+    }
+    assert_eq!(
+        ids(
+            &w,
+            "SELECT id FROM blocks WHERE length(label)=65536 ORDER BY id"
+        )
+        .await,
+        [3, 4]
+    );
+    // One update per checkpoint and different payloads keep the patch multi-MiB.
+    for i in 0..5 {
+        let mut seed = 83u64 + i;
+        let value: String = (0..900000)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                char::from(b'A' + ((seed >> 32) % 26) as u8)
+            })
+            .collect();
+        w.update(text(8 + i as i64, "value", &value)).await.unwrap();
+        checkpoint(&w).await;
+    }
+    let before = file();
+    let dynamic = before
+        .patches()
+        .packs()
+        .max_by_key(|p| p.source().0.length())
+        .unwrap();
+    let reference = dynamic.source().0;
+    eprintln!(
+        "M9 Variant encoded={} packed_rows={}",
+        reference.length(),
+        dynamic.rows()
+    );
+    assert_eq!(dynamic.rows(), 5);
+    assert!(reference.length() > 2 << 20);
+    assert!(!dynamic.dense());
+    objects.ranges.lock().unwrap().requests.clear();
+    w.update(flags(vec![1], false)).await.unwrap();
+    checkpoint(&w).await;
+    assert!(file().patches().objects().any(|o| o == reference));
+    let requests = objects
+        .ranges
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r.key.as_str() == reference.key())
+        .count();
+    assert_eq!(requests, 0);
+    eprintln!(
+        "M9 wide label=65536 dynamic_bytes={} dynamic_range_reads={requests} dynamic_rewrites=0",
+        reference.length()
+    );
+    let mut peak = 0;
+    let mut consolidated = 0;
+    for block in 1..8 {
+        let prior = file();
+        // Both representations can now join this pending Fixed output.
+        let smallest = prior
+            .patches()
+            .objects()
+            .filter(|o| *o != reference)
+            .map(|o| o.length())
+            .min()
+            .unwrap();
+        w.update(text(block * 8192, "label", "packed"))
+            .await
+            .unwrap();
+        checkpoint(&w).await;
+        let f = file();
+        assert_eq!(f.data(), original.data());
+        assert!(f.patches().objects().any(|o| o == reference));
+        let count = f.patches().objects().count();
+        assert!(count <= crate::format::MAX_PATCH_OBJECTS);
+        if prior.patches().objects().count() == crate::format::MAX_PATCH_OBJECTS {
+            let retired = prior
+                .patches()
+                .objects()
+                .filter(|o| !f.patches().objects().any(|v| v == *o))
+                .map(|o| o.length())
+                .collect::<Vec<_>>();
+            assert_eq!(retired, [smallest]);
+            consolidated += 1;
+        }
+        peak = peak.max(count);
+    }
+    assert_eq!(peak, crate::format::MAX_PATCH_OBJECTS);
+    assert!(consolidated > 0);
+    eprintln!(
+        "M9 packing peak={peak} final={} smallest_repacked={consolidated} retained Dynamic",
+        file().patches().objects().count()
+    );
+    assert_eq!(
+        ids(&w, "SELECT id FROM blocks WHERE label='packed' ORDER BY id").await,
+        (1..8).map(|b| b * 8192).collect::<Vec<_>>()
+    );
+    expected.remove(1);
+    assert_eq!(ids(&w, query).await, expected);
+    db.close().await.unwrap();
+    let db = Database::open(objects, cfg, "db".into()).await.unwrap();
+    assert_eq!(ids(&db.writer(&id).unwrap(), query).await, expected);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_shared_patch_objects_preserve_field_slots_across_checkpoints() {
+    use arrow_array::BooleanArray;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.rows_per_file = 32768;
+    cfg.checkpoint.memory_bytes = 128 << 20;
+    cfg.checkpoint.temp_bytes = 256 << 20;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    cfg.write.maintenance_bytes = 1 << 30;
+    cfg.compaction.enabled = false;
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), cfg.clone(), "db".into())
+        .await
+        .unwrap();
+    let mut columns = serde_json::json!({"id":{"type":"int64"}});
+    for i in 0..12 {
+        columns[format!("c{i}")] = serde_json::json!({"type":"bool"});
+    }
+    let spec = serde_json::from_value(serde_json::json!({
+        "name":"co_packed","columns":columns,"keys":{"pk":["id"]},"primary_key":"pk"
+    }))
+    .unwrap();
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "co_packed".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
+    let w = db.writer(&id).unwrap();
+    let batch =
+        |range: std::ops::Range<i64>, fields: std::ops::Range<usize>, value: bool, put: bool| {
+            let n = range.clone().count();
+            let mut arrays = vec![(
+                "id".to_string(),
+                Arc::new(Int64Array::from_iter_values(range)) as ArrayRef,
+            )];
+            for i in fields {
+                arrays.push((
+                    format!("c{i}"),
+                    Arc::new(BooleanArray::from(vec![value; n])),
+                ));
+            }
+            if put {
+                arrays.push(("value".into(), Arc::new(StringArray::from(vec!["old"; n]))));
+            }
+            RecordBatch::try_from_iter(arrays).unwrap()
+        };
+    for i in (0..16400).step_by(1024) {
+        w.put(Put::new(batch(
+            i..(i + 1024).min(16400),
+            0..12,
+            false,
+            true,
+        )))
+        .await
+        .unwrap();
+    }
+    checkpoint(&w).await;
+    let files = || {
+        w.read_view()
+            .unwrap()
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap()
+    };
+    let puts = || store.patch_uploads.lock().unwrap().len();
+    let base = files().pop().unwrap();
+    assert_eq!(base.data().row_count(), 16400);
+    w.update(Update::new(batch(0..1, 0..12, true, false)))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    let snapshot = files();
+    eprintln!(
+        "M9 co-packed columns=12 patch_puts={} files={}",
+        puts(),
+        snapshot.len()
+    );
+    assert_eq!(puts(), 1);
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].data(), base.data());
+    assert_eq!(snapshot[0].patches().packs().count(), 12);
+    assert_eq!(snapshot[0].patches().objects().count(), 1);
+    // c0 spans two full blocks. c1 starts at Base block one and c2 covers only EOF.
+    w.update(Update::new(batch(0..600, 0..1, true, false)))
+        .await
+        .unwrap();
+    w.update(Update::new(batch(8192..8792, 0..1, false, false)))
+        .await
+        .unwrap();
+    w.update(Update::new(batch(8192..8792, 1..2, true, false)))
+        .await
+        .unwrap();
+    w.update(Update::new(batch(16384..16400, 2..3, true, false)))
+        .await
+        .unwrap();
+    w.update(Update::new(batch(8140..8143, 3..4, true, false)))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    let now = files();
+    eprintln!("M9 mixed 12-column cut uploads={}", puts() - 1);
+    assert_eq!(puts(), 2);
+    assert!(
+        now[0]
+            .patches()
+            .groups()
+            .any(|g| g.iter().any(|p| p.dense()) && g.iter().any(|p| !p.dense()))
+    );
+    let mut offsets = now[0]
+        .patches()
+        .packs()
+        .filter(|p| p.dense())
+        .filter_map(|p| p.span(1))
+        .map(|s| s.start)
+        .collect::<Vec<_>>();
+    offsets.sort();
+    assert_eq!(offsets, [0, 8192]);
+    async fn check(w: &WriteTable) {
+        let mut cur=w.query(QueryRequest::new("SELECT id, c0, c1, c2, c3 FROM co_packed WHERE id IN (8192,16399,8141) ORDER BY id")).await.unwrap();
+        let mut rows = Vec::new();
+        while let Some(b) = cur.next().await.unwrap() {
+            for i in 0..b.num_rows() {
+                rows.push(std::array::from_fn::<_, 4, _>(|j| {
+                    b.column(j + 1)
+                        .as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .unwrap()
+                        .value(i)
+                }));
+            }
+        }
+        assert_eq!(
+            rows,
+            [
+                [false, false, false, true],
+                [false, true, false, false],
+                [false, false, true, false]
+            ]
+        );
+    }
+    check(&w).await;
+    let mut peak = 0;
+    for i in 4..12 {
+        w.update(Update::new(batch(8200..8201, i..i + 1, true, false)))
+            .await
+            .unwrap();
+        checkpoint(&w).await;
+        let current = files();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].data(), base.data());
+        let count = current[0].patches().objects().count();
+        assert!(count <= crate::format::MAX_PATCH_OBJECTS);
+        peak = peak.max(count);
+    }
+    assert_eq!(peak, 8);
+    assert_eq!(puts(), 10);
+    let mut cur = w.query(QueryRequest::new("SELECT id FROM co_packed WHERE c4 AND c5 AND c6 AND c7 AND c8 AND c9 AND c10 AND c11 ORDER BY id")).await.unwrap();
+    let mut ids = Vec::new();
+    while let Some(b) = cur.next().await.unwrap() {
+        ids.extend_from_slice(
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+        );
+    }
+    assert_eq!(ids, [0, 8200]);
+    drop(cur);
+    eprintln!(
+        "M9 co-packed mixed sparse+dense=1 dense_offsets={offsets:?} subsequent_cuts=8 peak={peak} patch_puts={}",
+        puts()
+    );
+    check(&w).await;
+    db.close().await.unwrap();
+    let db = Database::open(store, cfg, "db".into()).await.unwrap();
+    check(&db.writer(&id).unwrap()).await;
+    db.close().await.unwrap();
+}
+
+#[path = "mixed_pack_tests.rs"]
+mod mixed;

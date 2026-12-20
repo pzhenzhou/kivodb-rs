@@ -97,6 +97,7 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
             field: field.as_ref().clone(),
             materialization: Materialization::Declared(field.clone()),
             key: ColumnKey {
+                sparse: None,
                 digest: [0; 32],
                 schema: [0; 32],
                 length: 1,

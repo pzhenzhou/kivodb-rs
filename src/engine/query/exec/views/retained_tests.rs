@@ -107,6 +107,7 @@ async fn output_retention_releases_a_real_multipart_column_pin() {
     assert!(column.append(&part, usize::MAX).unwrap());
     assert!(column.append(&part, usize::MAX).unwrap());
     let key = ColumnKey {
+        sparse: None,
         digest: [0; 32],
         length: 1,
         schema: [0; 32],

@@ -28,16 +28,35 @@ deduplication; `RealTime` mode performs bounded read-time resolution only over
 the `(Q, I]` delta.
 
 A scan opens only the column patches that supply requested fields or predicates.
-Use original ordinals for dense Fixed values and merge sparse Dynamic
-replacements before path extraction. Key cached columns by their source
-object. Suppress stale Base filters for replaced fields. Apply newer tiles
-after the persisted replacements.
+Resolve the field and original 8,192-row block in the pinned shard.
+An unmodified block keeps its Base key across checkpoints. For a sparse
+block, the cache key also identifies the patch object and its row span.
+A hit skips both source reads and the persisted merge. On a miss, one
+reader borrows or fills the clean Base block, applies persisted positions
+in original row order and publishes the complete block. Other readers
+can join that fill. Clean fills never depend on resolved fills.
+
+For a Dynamic path, cache the extracted target type under its path and
+type. For a shredded Dynamic root, shred only the replacement rows into
+the physical layout of this Base file. If the cache declines a block,
+stream the original projection and apply persisted replacements once
+to the remaining ordinals. Each file scan shares one open handle per
+patch object and checks the footer cache before opening it.
+
+For a complete Fixed replacement, cache the packed block by object digest,
+field and physical block slot. Group dense fills by digest and physical
+block slot. Two fields in the same object can map one Base block to
+different row ranges. Exclude padding from the last span of each field. Use the legacy file-wide source for older
+bindings. For a replaced Dynamic value, extract the requested path from
+the complete replacement. Apply newer tiles last. Disable native Base
+pushdown for predicates that can see a replacement.
 
 Both visibility modes use immutable `UpdateSegment` tiles. In one stream,
 overlay predicate columns before filtering and projected columns for the
-survivors. Physical caches contain only original arrays. Sparse records
-supply no Tail rows. Widen pruning bounds with patch extrema and combine
-single-field Bloom tests with patch hashes. Ignore stale null counts.
+survivors. Physical caches exclude runtime tiles and visibility masks.
+Sparse records supply no Tail rows. Checkpoint bounds include patch extrema. Ignore uncertain
+null counts and nested bounds. Checkpoints remove affected Bloom filters.
+For in-memory changes combine single-field Bloom tests with patch hashes.
 Keep independent pushed filters. Use original file ordinals to align
 survivors and evaluate deferred filters before any limit. Exact fetches
 use the same values. A Dynamic replacement masks every old path, including

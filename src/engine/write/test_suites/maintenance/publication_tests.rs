@@ -66,6 +66,7 @@ impl Hooks {
 }
 #[derive(Default)]
 pub(crate) struct Memory {
+    pub(crate) patch_uploads: Mutex<Vec<(ObjectKey, usize)>>,
     response: Hooks,
     pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
@@ -221,6 +222,12 @@ impl MetadataObjects for Memory {
         bytes: ObjectBytes,
         condition: WriteCondition,
     ) -> Result<ObjectIdentity, ObjectError> {
+        if key.as_str().contains("/data-block-") {
+            self.patch_uploads
+                .lock()
+                .unwrap()
+                .push((key.clone(), bytes.len()));
+        }
         if !key.as_str().ends_with("CURRENT.json")
             && let Some(e) = self.upload_failure.lock().unwrap().clone()
         {

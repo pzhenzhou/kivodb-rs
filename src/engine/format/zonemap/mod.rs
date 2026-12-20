@@ -18,6 +18,7 @@ use crate::resources::Retained;
 pub(crate) mod bloom;
 pub(crate) mod codec;
 pub(crate) mod graph;
+mod patches;
 
 pub mod selection;
 mod snapshot;
@@ -70,6 +71,7 @@ pub struct Layout {
     pub(crate) deletions: SchemaRef,
     bloom_keys: Vec<u64>,
     statistics: SchemaRef,
+    definition: Option<Arc<crate::common::schema::TableDef>>,
 }
 impl Layout {
     pub fn new(
@@ -105,8 +107,14 @@ impl Layout {
         fields.push(Field::new("fixed_override", schema::object(), true));
         fields.push(Field::new("dynamic_override", schema::object(), true));
         fields.push(Field::new("fixed_ids", DataType::Binary, true));
+        fields.push(Field::new(
+            "patch_objects",
+            DataType::List(Arc::new(Field::new("item", schema::object(), false))),
+            true,
+        ));
+        fields.push(Field::new("patch_index", DataType::Binary, true));
         let make = |kind: &str, fields: Vec<Field>| {
-            let version = if kind == "zonemap-shard" { 3 } else { 1 };
+            let version = if kind == "zonemap-shard" { 4 } else { 1 };
             Arc::new(Schema::new_with_metadata(
                 fields,
                 HashMap::from([
@@ -142,7 +150,49 @@ impl Layout {
             ),
             bloom_keys,
             statistics,
+            definition: None,
         })
+    }
+
+    pub(crate) fn for_table(mut self, definition: Arc<crate::common::schema::TableDef>) -> Self {
+        self.definition = Some(definition);
+        self
+    }
+
+    fn check_patches(&self, patches: &super::FilePatches) -> Result<(), FormatError> {
+        let Some(def) = &self.definition else {
+            return Ok(());
+        };
+        let primary = def.key(def.primary_key()).ok_or_else(bad)?;
+        let field = |id| {
+            def.fields()
+                .iter()
+                .find(|f| f.id == id && !primary.fields.iter().any(|p| p.0[0] == id))
+                .ok_or_else(bad)
+        };
+        let dynamic = |f: &crate::common::schema::Field| {
+            matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)
+        };
+        let old_dynamic = patches.legacy(super::LegacyPatch::Dynamic).is_some();
+        if old_dynamic && !def.fields().iter().any(dynamic) {
+            return Err(bad());
+        }
+        for &id in patches.fields() {
+            if dynamic(field(id)?) {
+                return Err(bad());
+            }
+        }
+        for group in patches.groups() {
+            let is_dynamic = dynamic(field(group[0].field())?);
+            for pack in group {
+                if dynamic(field(pack.field())?) != is_dynamic
+                    || (is_dynamic && (pack.dense() || old_dynamic))
+                {
+                    return Err(bad());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -223,6 +273,7 @@ impl Shard {
             )?);
         }
         for entry in entries {
+            layout.check_patches(&entry.patches)?;
             if entry.statistics.num_rows() != 1 || entry.statistics.schema() != layout.statistics {
                 return Err(bad());
             }
@@ -238,9 +289,9 @@ impl Shard {
                 .iter()
                 .map(|entry| {
                     let object = if fixed {
-                        entry.patches.fixed()
+                        entry.patches.legacy(crate::format::LegacyPatch::Fixed)
                     } else {
-                        entry.patches.dynamic()
+                        entry.patches.legacy(crate::format::LegacyPatch::Dynamic)
                     };
                     object.map_or(arrays::Cell::Null, |o| values::object(o))
                 })
@@ -249,16 +300,20 @@ impl Shard {
         }
         columns.push(Arc::new(BinaryArray::from_iter(entries.iter().map(
             |entry| {
-                entry.patches.fixed().map(|_| {
-                    entry
-                        .patches
-                        .fields()
-                        .iter()
-                        .flat_map(|id| id.to_le_bytes())
-                        .collect::<Vec<_>>()
-                })
+                entry
+                    .patches
+                    .legacy(crate::format::LegacyPatch::Fixed)
+                    .map(|_| {
+                        entry
+                            .patches
+                            .fields()
+                            .iter()
+                            .flat_map(|id| id.to_le_bytes())
+                            .collect::<Vec<_>>()
+                    })
             },
         ))));
+        patches::append(&mut columns, layout, entries)?;
         Self::checked(RecordBatch::try_new(layout.shard.clone(), columns).map_err(|_| bad())?)
     }
 
@@ -409,6 +464,10 @@ impl Shard {
         Ok(flags.value(row))
     }
 
+    pub(crate) fn block_field(&self, row: usize, field: u64) -> bool {
+        patches::touches(&self.batch, row, field)
+    }
+
     pub fn entry(&self, layout: &Layout, row: usize, key_cap: usize) -> Result<Entry, FormatError> {
         if row >= self.len() || self.batch.schema() != layout.shard {
             return Err(bad());
@@ -439,7 +498,7 @@ impl Shard {
         let covered = self.pk_covered(row)?;
         let statistics = RecordBatch::try_new(
             layout.statistics.clone(),
-            self.batch.columns()[BLOOMS + layout.bloom_keys.len()..self.batch.num_columns() - 3]
+            self.batch.columns()[BLOOMS + layout.bloom_keys.len()..self.batch.num_columns() - 5]
                 .iter()
                 .map(|array| array.slice(row, 1))
                 .collect(),
@@ -463,23 +522,8 @@ impl Shard {
                 return Err(bad());
             }
         }
-        let start = self.batch.num_columns() - 3;
-        let ids = self
-            .batch
-            .column(start + 2)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(bad)?;
-        let fixed = self.object(row, start)?;
-        if ids.is_valid(row) != fixed.is_some() {
-            return Err(bad());
-        }
-        let fields = ids
-            .value(row)
-            .chunks(8)
-            .map(|bytes| Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| bad())?)))
-            .collect::<Result<Vec<_>, FormatError>>()?;
-        let patches = super::FilePatches::new(fixed, fields.into(), self.object(row, start + 1)?)?;
+        let patches = self.patch_bindings(row, file.row_count())?;
+        layout.check_patches(&patches)?;
         Ok(Entry {
             patches,
             file,

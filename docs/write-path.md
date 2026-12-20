@@ -103,16 +103,54 @@ Physical compaction and same-`C` directory or coverage refreshes pause `Q`
 during publication.
 
 Patch consolidation combines winning patches with each establishing Tail
-row. For a Base file, `FilePatches` in shard version 3 can reference two Vortex objects.
-The dense object stores complete replacement Fixed columns in original
-ordinal order. Rebuild their statistics and affected Bloom filters over all
-physical ordinals. The sparse object stores ordered unique ordinals and
-nullable whole Dynamic values. Ignore old path statistics. Publish both
-references with the shard and protect them through its object graph.
+row. In `analytics-zonemap-shard/4`, `FilePatches` maps each changed field and
+8,192-row block to a row range in an immutable Vortex data object. The final
+block can be shorter. The directory stores the object list and a 36-byte
+little-endian record for each live span. It identifies the field, object
+slot, representation, packed row count, Base block, packed start, length
+and original field block count. The last two UInt32 values give the physical
+object row count and its original block count across fields. The GC graph
+includes each active object once.
+Readers accept shard versions 1 through 3 and retain their file-wide
+bindings on metadata-only updates.
 
-Reuse Base addresses and masks for these changes. If either object exceeds
-the file or workspace limit, or Dynamic replacements exceed one eighth
-of the rows, materialize changed rows in bounded groups. Write sorted
+Consolidate the winning changes for a block with its previous replacements.
+Sparse blocks store strictly increasing local UInt16 positions and nullable
+values. An omitted position retains its Base value. Keep whole Dynamic
+values unshredded. For Fixed values, compare the estimated uncompressed
+buffers including validity and positions. Use the complete block when
+the sparse buffers would be at least as large. Estimate variable widths
+from the changed values. A dense block stays dense on later edits.
+
+For each Base file, a cut packs Fixed blocks into one object when they fit.
+Keep Dynamic replacements in a separate sparse object. Order bindings in
+each object by field ID, then sparse before dense. The same Fixed field
+can have both representations on disjoint blocks. Dense values use
+`f_{id}`. Sparse positions and values use `pos_{id}` and `sparse_{id}`.
+Each binding owns independent ordered spans. Only the span addresses
+rows. Pad shorter columns with zero or empty values.
+
+Charge padding and concatenation before allocation. If a mixed Fixed
+object exceeds this budget, split by representation only when both
+objects fit the workspace and slot limits. The file writer reserves its
+input, scratch, footer and temporary space before encoding.
+
+Keep up to eight distinct objects, including legacy objects. Reserve
+room for one Fixed object even in a Dynamic-only history. Under pressure,
+absorb the smallest compatible sources into the pending output. A Fixed-only
+cut does not consolidate Dynamic objects. Repack a fragmented object
+when fewer than half its original blocks remain live, or when a retained
+binding falls below half its original blocks or rows. For deletions,
+check the prior and current masks against dense intervals and sparse
+positions. Keep the object while any binding has a visible row.
+Retire it once after the final reference disappears. Widen scalar
+bounds, retain cell width ceilings, invalidate uncertain path statistics
+and remove affected Bloom references. Reuse the Base ordinals and masks.
+
+If the patch plan exceeds its object or workspace limits, or a Dynamic
+replacement requires dense storage or exceeds the existing file-wide
+one-eighth limit, use row materialization for the entire file's changes.
+Write sorted
 replacements and update masks and exact PK locations together. Compaction
 checks input patch identities and can remove patches without increasing
 overlap or file count. During installation

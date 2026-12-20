@@ -813,7 +813,7 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
                     .files()
                     .unwrap()
                     .iter()
-                    .any(|f| f.patches().fixed().is_some())
+                    .any(|f| f.patches().packs().any(|p| !p.dense()))
             );
         }
         if persisted {
@@ -834,10 +834,23 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
                     .unwrap()
                     .requests
                     .iter()
-                    .any(|r| r.key.as_str().contains("/data-fixed-"))
+                    .any(|r| r.key.as_str().contains("/data-block-"))
             );
         }
-        for score in [88, 88, 88, 88, 53, 35] {
+        if persisted {
+            let view = w.read_view().unwrap();
+            let files = view.directories().unwrap().files.as_ref().unwrap();
+            for stored in &files.directory.shards {
+                for row in 0..stored.shard.len() {
+                    let entry = stored.shard.entry(&files.layout, row, usize::MAX).unwrap();
+                    assert_eq!(
+                        entry.blooms.contains_key(&key),
+                        entry.patches.packs().next().is_none()
+                    );
+                }
+            }
+        }
+        for score in [88, 88, 88, 88, 53, 35, 89] {
             let before = w.read_sample();
             let mut cursor = w
                 .query(QueryRequest::new(format!(
@@ -862,7 +875,13 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
             } else {
                 assert!(batch.is_none());
                 drop(cursor);
-                assert_eq!(w.read_sample().scan_files, before.scan_files);
+                // A patched file loses the stale Bloom. Its widened interval
+                // includes both interior misses. The other file still prunes.
+                if persisted && score < 88 {
+                    assert!(w.read_sample().scan_files - before.scan_files <= 1);
+                } else {
+                    assert_eq!(w.read_sample().scan_files, before.scan_files);
+                }
             }
         }
     }
