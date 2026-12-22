@@ -18,7 +18,7 @@ use crate::wal::WalStorage;
 #[tokio::test]
 async fn owned_runtimes_isolate_compaction_from_put_and_index() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.threads.total = 5;
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;

@@ -775,7 +775,14 @@ impl CheckpointState {
         self.round
             .bundle()
             .filter(|bundle| bundle.proposal.compacting())
-            .map(|bundle| bundle.proposal.stats().attempt_bytes)
+            .map(|bundle| {
+                let stats = bundle.proposal.stats();
+                stats
+                    .attempt_bytes
+                    .saturating_add(stats.read_bytes)
+                    .saturating_add(stats.attempts_by_class[0])
+                    .saturating_add(stats.attempts_by_class[1])
+            })
     }
 
     pub(in crate::write) fn set_pending_and_publish(&mut self, pending: Arc<PendingPublication>) {

@@ -276,7 +276,7 @@ async fn failed_second_lookup_resumes_inside_the_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn same_checkpoint_rewrite_keeps_pause_until_current_is_known() {
+async fn same_checkpoint_rewrite_keeps_proposal_without_pause_until_current_is_known() {
     use crate::write::analytics_checkpoint_tests::compaction_flush_values;
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
@@ -297,7 +297,15 @@ async fn same_checkpoint_rewrite_keeps_pause_until_current_is_known() {
         waiter.wait().await,
         Err(EngineError::PublicationUnknown { .. })
     ));
-    assert!(t.inner.publication.lock().unwrap().index.pause.is_some());
+    assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
+    assert!(t.inner.checkpoint.lock().unwrap().test_has_pending());
+    assert_eq!(
+        t.inner
+            .publication_hooks
+            .pause_acquisitions
+            .load(Ordering::Relaxed),
+        0
+    );
     memory.mode.store(0, Ordering::Release);
     t.resume_publication(&ready.publication.unwrap())
         .unwrap()

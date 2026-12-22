@@ -16,6 +16,7 @@ pub(in crate::write) struct Stats {
     local_read_bytes: u64,
     cleaned_bytes: u64,
     upload_attempt_bytes: u64,
+    attempts_by_class: [u64; 6],
     data_files: u64,
     shredded_data_files: u64,
     shred_workspace_skips: u64,
@@ -37,6 +38,13 @@ impl Stats {
     ) {
         self.local_read_bytes += stats.read_bytes;
         self.upload_attempt_bytes += stats.attempt_bytes;
+        for (total, bytes) in self
+            .attempts_by_class
+            .iter_mut()
+            .zip(stats.attempts_by_class)
+        {
+            *total += bytes;
+        }
         self.upload_admission_wait += Duration::from_micros(stats.admission_wait_us);
         self.data_files += stats.data_files;
         self.shredded_data_files += stats.shredded_data_files;
@@ -62,6 +70,7 @@ impl Stats {
 
     pub(in crate::write) fn record_upload_attempt_bytes(&mut self, bytes: u64) {
         self.upload_attempt_bytes += bytes;
+        self.attempts_by_class[5] += bytes;
     }
 
     pub(super) fn finish_upload(
@@ -128,6 +137,7 @@ impl Stats {
             local_read_bytes: self.local_read_bytes,
             cleaned_bytes: self.cleaned_bytes,
             upload_attempt_bytes: self.upload_attempt_bytes,
+            attempts_by_class: self.attempts_by_class,
             data_files: self.data_files,
             shredded_data_files: self.shredded_data_files,
             shred_workspace_skips: self.shred_workspace_skips,
@@ -142,6 +152,10 @@ impl Stats {
             data_encode: Duration::ZERO,
             upload_files: Duration::ZERO,
             freeze: Duration::ZERO,
+            compaction_queue: Duration::ZERO,
+            physical_remap: Duration::ZERO,
+            current_cas: Duration::ZERO,
+            local_switch: Duration::ZERO,
             overlay_rebase: Duration::ZERO,
             exact_prepare: Duration::ZERO,
             exact_shard_upload: Duration::ZERO,

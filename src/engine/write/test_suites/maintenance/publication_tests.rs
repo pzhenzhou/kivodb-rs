@@ -69,7 +69,7 @@ impl Hooks {
 pub(crate) struct Memory {
     pub(in crate::write) pk_puts: AtomicUsize,
     pub(crate) patch_uploads: Mutex<Vec<(ObjectKey, usize)>>,
-    response: Hooks,
+    pub(super) response: Hooks,
     pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
     pub(crate) objects: Mutex<HashMap<ObjectKey, Object>>,
@@ -77,6 +77,8 @@ pub(crate) struct Memory {
     pub(crate) ranges: Mutex<RangeReads>,
     pub(super) mode: std::sync::atomic::AtomicU8,
     pub(super) upload_failure: Mutex<Option<ObjectError>>,
+    // Transient failures remaining and bytes observed at the object store.
+    pub(super) manifest_fault: Mutex<Option<(usize, u64)>>,
     pub(super) attempts: Mutex<Vec<(ObjectBytes, WriteCondition)>>,
     previous: Mutex<Option<Object>>,
 }
@@ -224,6 +226,15 @@ impl MetadataObjects for Memory {
         bytes: ObjectBytes,
         condition: WriteCondition,
     ) -> Result<ObjectIdentity, ObjectError> {
+        if key.as_str().ends_with("/manifest.json")
+            && let Some((remaining, attempted)) = self.manifest_fault.lock().unwrap().as_mut()
+        {
+            *attempted += bytes.len() as u64;
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(ObjectError::Transient("manifest retry".into()));
+            }
+        }
         if key.as_str().contains("/pk-") {
             self.pk_puts.fetch_add(1, Ordering::Relaxed);
         }
@@ -347,6 +358,14 @@ pub(super) async fn create_table(db: &crate::database::Database<Memory>, name: &
         .await
         .unwrap();
     db.writer(&receipt.identity).unwrap()
+}
+
+/// Repeated range reads pay for packing the small, disjoint checkpoint
+/// files used to exercise the build and publication protocols.
+pub(super) fn packing_config(dir: &tempfile::TempDir) -> KivoConfig {
+    let mut c = configured(dir);
+    c.compaction.reference_ranges = 256;
+    c
 }
 
 pub(crate) fn configured(dir: &tempfile::TempDir) -> KivoConfig {

@@ -444,6 +444,8 @@ async fn compaction_splits_heads_and_preserves_all_live_keys() {
     for total in [1800, 2048] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configured(&dir);
+        // Exercise streaming a large live set for a small dead fraction.
+        config.compaction.reference_ranges = 4096;
         config.compaction.deleted_percent = 1;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let store = Arc::new(Memory::default());

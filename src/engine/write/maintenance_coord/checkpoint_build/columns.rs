@@ -362,6 +362,37 @@ impl<S: DataObjects> Builder<'_, S> {
                 file: Some(file),
             });
         }
+        if preventive {
+            let before = entry.patches.groups().count();
+            let after = PatchPack::groups(&plan.kept).count() + plan.pending.len();
+            let promoted = plan
+                .pending
+                .iter()
+                .flat_map(|pack| &pack.bindings)
+                .any(|binding| {
+                    binding.dense
+                        && entry.patches.packs().any(|old| {
+                            !old.dense()
+                                && old.field() == binding.field
+                                && old.spans().any(|(block, _, _)| {
+                                    binding.spans.iter().any(|span| span.0 == block)
+                                })
+                        })
+                });
+            let fragmented = |group: &[PatchPack]| {
+                PatchPack::needs_repack(group)
+                    || crate::checkpoint::compaction::ordinal::at_risk(group)
+            };
+            // New bindings cover exactly the blocks in each new object.
+            let repaired = after <= before
+                && entry.patches.groups().filter(|g| fragmented(g)).count()
+                    > PatchPack::groups(&plan.kept)
+                        .filter(|g| fragmented(g))
+                        .count();
+            if !promoted && !repaired && after >= before {
+                return Ok(None);
+            }
+        }
         let bytes = plan.widths.len() * size_of::<((u64, u32), bool)>()
             + plan.statistics.get_array_memory_size()
             + entry.patches.directory_bytes()
@@ -858,6 +889,7 @@ impl<S: DataObjects> Ready<S> {
         let object = self
             .writer
             .upload_before(
+                crate::storage::analytics::file_write::DataRole::Patch,
                 file.clone(),
                 self.key(&name)?,
                 state.deadline.ok_or_else(|| corrupt("override deadline"))?,
@@ -958,6 +990,7 @@ impl<S: DataObjects> Ready<S> {
                     .map_err(format_error)?
                     .ok_or_else(|| corrupt("override file domain"))?;
                 changes.push(FileChange {
+                    closing: None,
                     key: key.clone(),
                     value: Some(file.with_patches(entry.patches.clone())),
                     floor: None,

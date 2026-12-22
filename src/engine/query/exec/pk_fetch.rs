@@ -231,6 +231,7 @@ impl RowFetch<'_> {
         let stored = conform::file_schema(view.schema(), &self.context.schema);
         let projection = self.projection.clone();
         let output = self.output.clone();
+        base.reads.registration.record_selected(files.len());
         let reads = stream::iter(files)
             .map(move |(file, ordinals, slots)| {
                 let base = base.clone();
@@ -240,6 +241,7 @@ impl RowFetch<'_> {
                 let task = task.clone();
                 let pool = pool.clone();
                 async move {
+                    file.start(&base.reads);
                     let buffers = MemoryConsumer::new("PK file buffers").register(&pool);
                     let mut stream = base
                         .rows(

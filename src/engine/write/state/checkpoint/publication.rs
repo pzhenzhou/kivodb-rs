@@ -36,8 +36,17 @@ pub(in crate::write) struct FenceAttempt {
     pub(in crate::write) version: ObjectVersion,
 }
 
+#[must_use]
+pub(in crate::write) struct PhysicalCompletionBudget {
+    pub(in crate::write) relocation: super::proposal::Relocation,
+    pub(in crate::write) lease: Arc<crate::resources::Lease>,
+    pub(in crate::write) suffix: Arc<crate::write::lanes::PhysicalSuffix>,
+    pub(in crate::write) limit: u64,
+}
+
 pub(in crate::write) enum InstallMode {
     Paused(String),
+    Physical(Box<PhysicalCompletionBudget>),
     OrdinalMaintenance,
     Advancing(Box<Mutex<Option<CatchUp>>>),
 }
@@ -45,7 +54,7 @@ impl InstallMode {
     pub(in crate::write) fn pause(&self) -> Option<&str> {
         match self {
             Self::Paused(token) => Some(token),
-            Self::Advancing(_) | Self::OrdinalMaintenance => None,
+            Self::Advancing(_) | Self::Physical(_) | Self::OrdinalMaintenance => None,
         }
     }
 }
@@ -54,6 +63,7 @@ impl InstallMode {
 /// exact CAS proposal. An empty confirmation cell means AwaitingRemote.
 /// Only CheckpointState::confirm can advance it to ConfirmedLocal.
 pub(in crate::write) struct PendingPublication {
+    pub(in crate::write) manifest_attempt_bytes: u64,
     pub(in crate::write) original: Head,
     pub(in crate::write) current: Current,
     pub(in crate::write) bytes: ObjectBytes,
@@ -105,6 +115,9 @@ pub struct CheckpointSample {
     pub local_read_bytes: u64,
     pub cleaned_bytes: u64,
     pub upload_attempt_bytes: u64,
+    /// Attempt bytes by class in order of Base, patch, PK delta, PK shard,
+    /// other metadata and manifest. Includes repeated immutable PUTs.
+    pub attempts_by_class: [u64; 6],
     pub data_files: u64,
     pub shredded_data_files: u64,
     pub shred_workspace_skips: u64,
@@ -119,6 +132,10 @@ pub struct CheckpointSample {
     pub data_encode: Duration,
     pub upload_files: Duration,
     pub freeze: Duration,
+    pub compaction_queue: Duration,
+    pub physical_remap: Duration,
+    pub current_cas: Duration,
+    pub local_switch: Duration,
     pub overlay_rebase: Duration,
     pub exact_prepare: Duration,
     pub exact_shard_upload: Duration,

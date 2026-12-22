@@ -37,6 +37,7 @@ struct Tile {
     values: ArrayRef,
     extrema: Option<(usize, usize)>,
     row_hashes: Option<Arc<[u64]>>,
+    remap: Option<Arc<crate::resources::Lease>>,
 }
 impl Tile {
     fn revision_bytes(&self, cells: usize) -> u64 {
@@ -158,6 +159,7 @@ impl Tile {
             values,
             extrema,
             row_hashes,
+            remap: old.and_then(|tile| tile.remap.clone()),
         })
     }
 }
@@ -172,11 +174,24 @@ pub(crate) struct UpdateSegment {
 }
 
 impl UpdateSegment {
-    // Before I, every cell can land in a distinct window. Once Q
-    // publishes, only windows actually touched consume the revision lease.
-    pub(crate) fn reservation(batch: &RecordBatch) -> u64 {
-        let entries = (batch.num_columns() as u64).saturating_mul(batch.num_rows() as u64);
-        (batch.get_array_memory_size() as u64).saturating_add(entries.saturating_mul(1024))
+    pub(super) fn remap_bytes(&self, input: &FileKey) -> u64 {
+        let source = Container::Base(input.clone());
+        let mut bytes = self
+            .base_locations
+            .iter()
+            .filter(|(_, l)| l.file == *input)
+            .map(|(k, _)| k.as_bytes().len() as u64 + 4096)
+            .sum::<u64>();
+        for id in self.columns.keys() {
+            for tile in self.tiles(*id, &source) {
+                bytes = bytes.saturating_add(super::FileOverlay::suffix_reservation(
+                    tile.ordinals.len() as u64,
+                    1,
+                    tile.values.get_array_memory_size() as u64,
+                ));
+            }
+        }
+        bytes
     }
 
     pub(crate) fn touches(&self, container: &Container, field: FieldId) -> bool {
@@ -282,7 +297,7 @@ impl UpdateSegment {
         }
     }
 
-    pub(super) fn establish(&mut self, def: &TableDef, csn: CommitSeq, batch: &RecordBatch) {
+    fn establish(&mut self, def: &TableDef, csn: CommitSeq, batch: &RecordBatch) {
         for (field, array) in def.fields().iter().zip(batch.columns()) {
             if crate::storage::analytics::ceiling::variable(&field.logical_type) {
                 self.observe(
@@ -633,6 +648,7 @@ impl UpdateSegment {
         outputs: &[crate::storage::analytics::FileState],
         lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
         limit: u64,
+        lease: &Arc<crate::resources::Lease>,
     ) -> Result<u64, EngineError> {
         let input = FileKey::from_file(state.data());
         let positions =
@@ -683,13 +699,14 @@ impl UpdateSegment {
                     changes.entry(window).or_default().insert(offset, row);
                 }
                 for (dest, rows) in changes {
-                    let next = Tile::replace(
+                    let mut next = Tile::replace(
                         def,
                         id,
                         windows.get(&dest).map(AsRef::as_ref),
                         &tile.values,
                         &rows,
                     )?;
+                    next.remap = Some(lease.clone());
                     if let Some(max) = max {
                         let bound = self.maxima.entry((id, dest.0.clone())).or_default();
                         *bound = (*bound).max(max);

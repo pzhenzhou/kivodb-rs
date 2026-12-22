@@ -273,7 +273,11 @@ impl<T> Queue<T> {
             .ready
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| a.score.total_cmp(&b.score))
+            .min_by(|(_, a), (_, b)| {
+                a.eligible_since
+                    .cmp(&b.eligible_since)
+                    .then_with(|| b.score.total_cmp(&a.score))
+            })
             .map(|(index, _)| index)?;
         Some(self.ready.remove(index))
     }
@@ -288,4 +292,6 @@ pub(in crate::write) struct Queued<T> {
     pub(in crate::write) table: Arc<T>,
     pub(in crate::write) input: checkpoint::build::Input,
     pub(in crate::write) score: f64,
+    pub(in crate::write) automatic: bool,
+    pub(in crate::write) eligible_since: std::time::Instant,
 }

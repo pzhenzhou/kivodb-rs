@@ -134,7 +134,7 @@ async fn analytics_checkpoint_retired_objects_follow_flush_and_compaction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&dir);
+    let mut config = publication_tests::packing_config(&dir);
     config.checkpoint.max_manifest_bytes = 8_000;
     config.compaction.enabled = true;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -193,7 +193,7 @@ async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
 async fn analytics_checkpoint_retirement_metadata_failure_prevents_cas() {
     for corrupt_bytes in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = publication_tests::configured(&dir);
+        let mut config = publication_tests::packing_config(&dir);
         config.compaction.enabled = true;
         config.compaction.fan_in = 3;
         config.write.maintenance_bytes += config.compaction.memory_bytes;

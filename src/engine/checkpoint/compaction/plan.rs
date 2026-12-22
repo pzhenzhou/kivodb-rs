@@ -147,6 +147,8 @@ pub(crate) struct Candidate {
     pub estimated: Vec<Bounds>,
     pub score: f64,
     pub input_bytes: u64,
+    pub relocation_bytes: u64,
+    pub metadata_bytes: u64,
     pub allocation: Option<Arc<crate::resources::Lease>>,
 }
 /// An ordinal in the captured immutable input file.
@@ -292,7 +294,7 @@ pub(super) fn packing_gain(
     (inputs.len() >= threshold
         && outputs > 0
         && outputs <= inputs.len() / config.merge_base
-        && inputs.iter().all(|file| file.small(config)))
+        && inputs.iter().all(|file| file.packable(config)))
     .then(|| 1.0 - outputs as f64 / inputs.len() as f64)
 }
 

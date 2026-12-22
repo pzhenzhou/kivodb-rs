@@ -18,6 +18,7 @@ use crate::storage::analytics::{FileState, SelectionMode};
 pub(crate) struct Commit {
     pub live_inputs: Vec<Bounds>,
     pub origins: BTreeMap<(usize, u64), Origin>,
+    pub positions: Vec<Vec<super::mapping::Record>>,
     pub deleted: Vec<Vec<u64>>,
 }
 #[derive(Clone, Copy)]
@@ -105,6 +106,7 @@ pub(crate) async fn prepare(
     let mut commit = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let mut origins = BTreeMap::new();
+        let mut positions = Vec::with_capacity(added.len());
         let mut output_deleted = vec![Vec::new(); output_rows.len()];
         for (index, new_deleted) in added.iter().enumerate() {
             let mut reader = old_mapping.open(index)?;
@@ -113,6 +115,7 @@ pub(crate) async fn prepare(
             if reader.count != input.data().row_count() - input.deleted().cardinality() {
                 return Err(checkpoint::corrupt("compaction mapping coverage"));
             }
+            let mut resident = Vec::with_capacity(reader.count as usize);
             let mut previous = None;
             let mut mapped_deletes = Vec::new();
             for offset in 0..reader.count {
@@ -133,6 +136,8 @@ pub(crate) async fn prepare(
                 if is_deleted {
                     mapped_deletes.push(record.old_ordinal);
                     output_deleted[record.position.output].push(record.position.ordinal);
+                } else {
+                    resident.push(record);
                 }
                 if origins
                     .insert(
@@ -148,6 +153,7 @@ pub(crate) async fn prepare(
                     return Err(checkpoint::corrupt("duplicate compaction output mapping"));
                 }
             }
+            positions.push(resident);
             if mapped_deletes != *new_deleted {
                 return Err(checkpoint::corrupt("compaction D_new mapping coverage"));
             }
@@ -163,6 +169,7 @@ pub(crate) async fn prepare(
         Ok::<_, EngineError>(Commit {
             live_inputs: Vec::new(),
             origins,
+            positions,
             deleted: output_deleted,
         })
     })

@@ -273,7 +273,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .checkpoint_retry_ready(Instant::now())
+                .authority_ready(Instant::now())
         {
             let _ = publication::resume(table, &id, true);
         }
@@ -410,8 +410,16 @@ pub(super) async fn turn(table: &Arc<Table>) {
             return;
         }
     };
+    // A ready bundle belongs to Work until handoff. Advancing can use the
+    // independent checkpoint slot while construction yields at batch boundaries.
+    let advance = driving && c < q && !allow_selection;
+    // When Drain targets I > Q, wait for indexing before handing off a
+    // ready rewrite. An already dispatched publication always finishes.
+    if driving && !ordinary && c == q && round.phase == CheckpointPhase::Idle {
+        return;
+    }
     let compacting = round.compacting
-        || ready
+        || (ready && !advance)
         || (!busy && allow_selection && c > 0 && has_readers && automatic_selection(table));
     let exact_rewrite = match table
         .publication
@@ -520,10 +528,11 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    let result = if round.publishable || (round.phase == CheckpointPhase::Idle && ready) {
+    let result = if round.publishable || (round.phase == CheckpointPhase::Idle && ready && !advance)
+    {
         publication::publish(table).map(|_| ())
     } else if round.phase == CheckpointPhase::Idle {
-        if busy {
+        if busy && !advance {
             return;
         }
         if compacting {

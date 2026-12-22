@@ -87,7 +87,7 @@ async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_disable_during_build_abandons_owned_work() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -196,7 +196,7 @@ async fn analytics_compaction_timer_skips_disjoint_full_files() {
 async fn analytics_compaction_close_and_drop_join_actual_build() {
     for dropping in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = publication_tests::configured(&directory);
+        let mut config = publication_tests::packing_config(&directory);
         config.compaction.enabled = true;
         config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -247,7 +247,7 @@ async fn analytics_compaction_close_and_drop_join_actual_build() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_ticket() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -326,7 +326,7 @@ async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_tick
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_close_retains_failed_cleanup_debt() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -383,7 +383,7 @@ async fn analytics_compaction_close_retains_failed_cleanup_debt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_uploads_overlap_and_disable_drains_tickets() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;

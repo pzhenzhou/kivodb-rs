@@ -405,6 +405,7 @@ impl KivoTable {
                 })
             })
             .collect();
+        context.base.reads.registration.record_selected(tasks.len());
         let tail_pages = tail::prune_pages(&context.snapshot, rows.tail(), &tail_filter);
         let tail = tail::groups(tail_pages);
         if let Some(limit) = limit {

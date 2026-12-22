@@ -39,12 +39,36 @@ const REASONS: [(Reason, &str); 7] = [
     (Reason::Failure, "failure"),
 ];
 
+/// Completed local builds. Publication augments the same record.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Job {
+    pub publication: String,
+    pub reason: &'static str,
+    pub input_rows: u64,
+    pub output_rows: u64,
+    pub live_overlap: bool,
+    pub read_gain: f64,
+    pub queue_us: u64,
+    pub remap_us: u64,
+    pub cas_us: u64,
+    pub switch_us: u64,
+    /// Base, patch, PK delta, PK shard, metadata, manifest.
+    pub upload_attempt_bytes: [u64; 6],
+    pub installed: bool,
+    #[serde(skip)]
+    pub(super) start: [u64; 3],
+}
+
 /// Monotonic counters since the table opened. Physical work counts completed
 /// local bundles even if the parent later changes before installation.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Lifecycle {
+    jobs: imbl::Vector<std::sync::Arc<Job>>,
+    jobs_evicted: u64,
     pub selected: u64,
+    /// Selected plans by trigger, in overlap, dead rows and small files order.
+    pub selected_by_reason: [u64; 3],
     pub no_candidate: u64,
     pub builds: u64,
     pub builds_completed: u64,
@@ -68,6 +92,29 @@ pub struct Lifecycle {
 }
 
 impl Lifecycle {
+    pub fn jobs(&self) -> impl DoubleEndedIterator<Item = &Job> + ExactSizeIterator {
+        self.jobs.iter().map(|job| job.as_ref())
+    }
+
+    pub fn jobs_evicted(&self) -> u64 {
+        self.jobs_evicted
+    }
+
+    pub(super) fn push(&mut self, job: Job) {
+        if self.jobs.len() >= 64 {
+            self.jobs.pop_front();
+            self.jobs_evicted += 1;
+        }
+        self.jobs.push_back(std::sync::Arc::new(job));
+    }
+
+    pub(super) fn current(&mut self, id: &str) -> Option<&mut Job> {
+        self.jobs
+            .back_mut()
+            .filter(|j| j.publication == id)
+            .map(std::sync::Arc::make_mut)
+    }
+
     /// The work owner tracks starts separately from the policy snapshot.
     pub(super) fn snapshot(&self, builds: u64) -> Self {
         Self {
@@ -90,7 +137,13 @@ impl Lifecycle {
     }
 
     pub(super) fn check(&mut self, pass: &select::Selection) {
-        if pass.candidate.is_some() {
+        if let Some(candidate) = &pass.candidate {
+            use crate::checkpoint::compaction::plan::Reason as Trigger;
+            self.selected_by_reason[match candidate.reason {
+                Trigger::Overlap => 0,
+                Trigger::DeadRows => 1,
+                Trigger::SmallFiles => 2,
+            }] += 1;
             self.selected += 1;
         } else {
             self.no_candidate += 1;

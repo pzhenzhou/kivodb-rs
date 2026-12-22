@@ -369,7 +369,11 @@ pub(super) fn patch_cost(
         config.index_retained_bytes,
         config.retained_bytes,
     );
-    let tiles = crate::index::UpdateSegment::reservation(batch);
+    let tiles = crate::index::snapshot::FileOverlay::tile_reservation(
+        batch.num_rows() as u64,
+        batch.num_columns() as u64,
+        batch.get_array_memory_size() as u64,
+    );
     (state.saturating_add(tiles), scratch.saturating_add(tiles))
 }
 

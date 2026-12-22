@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use tokio::time;
 
 use super::analytics_checkpoint_tests::compaction_flush_values;
-use super::publication_tests::{Memory, configured, create_table};
+use super::publication_tests::{Memory, create_table, packing_config};
 use super::tests::batch;
 use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::common::identity::TableHistory;
@@ -39,7 +39,7 @@ enum Schedule {
 
 async fn compete(schedule: Schedule) {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = configured(&dir);
+    let mut config = packing_config(&dir);
     config.compaction.fan_in = 2;
     config.checkpoint.interval = Duration::ZERO;
     config.write.maintenance_bytes += config.compaction.memory_bytes;

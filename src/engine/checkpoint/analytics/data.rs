@@ -16,7 +16,7 @@ use crate::domain::key::PreparedKeys;
 use crate::format::zonemap::bloom;
 use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
-use crate::storage::analytics::file_write::{self, ArtifactBytes};
+use crate::storage::analytics::file_write::{self, ArtifactBytes, ClosingReason};
 use crate::storage::data_write::DataInput;
 use crate::storage::shredding::statistics;
 
@@ -173,6 +173,7 @@ fn storage(error: crate::storage::StorageError) -> EngineError {
 
 #[derive(Clone)]
 pub(crate) struct LocalFile {
+    pub closing: ClosingReason,
     pub floor: CanonicalFloor,
     pub id: String,
     pub rows: u64,
@@ -300,10 +301,11 @@ impl Materializer {
         &mut self,
         max_bytes: u64,
         max_rows: usize,
-    ) -> Result<Option<(Vec<super::sort::Row>, RecordBatch)>, EngineError> {
+    ) -> Result<Option<(Vec<super::sort::Row>, RecordBatch, ClosingReason)>, EngineError> {
         let mut rows = Vec::new();
         let mut batches = Vec::new();
         let mut used = 0_u64;
+        let mut closing = ClosingReason::EarlyFlush;
         let mut target_chunk = MATERIALIZE_MICROBATCH_ROWS;
         if self.assignments.next_offset() > 0 {
             target_chunk = target_chunk.min(self.assignments.chunk_rows());
@@ -321,6 +323,7 @@ impl Materializer {
             if used.saturating_add(charge) > max_bytes {
                 if !rows.is_empty() {
                     self.push_pending_front(stage);
+                    closing = ClosingReason::MaterializeLimit;
                     break;
                 }
                 if stage.len() == 1 {
@@ -344,7 +347,12 @@ impl Materializer {
             let schema = batches[0].schema();
             concat_batches(&schema, batches.iter()).map_err(super::super::corrupt)?
         };
-        Ok(Some((rows, joined)))
+        if rows.len() == max_rows {
+            closing = ClosingReason::RowLimit;
+        } else if used == max_bytes {
+            closing = ClosingReason::MaterializeLimit;
+        }
+        Ok(Some((rows, joined, closing)))
     }
 }
 
@@ -366,7 +374,7 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
         pending: VecDeque::new(),
     };
     let mut files = Vec::new();
-    while let Some((rows, batch)) = materializer
+    while let Some((rows, batch, closing)) = materializer
         .next(materialize_limit, config.rows_per_file)
         .await?
     {
@@ -376,7 +384,16 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
             UInt64Array::from_iter_values(rows.iter().map(|row| row.csn)),
             UInt64Array::from_iter_values(rows.iter().map(|row| row.mutation)),
         )?;
-        encode_block(&view, &writer, &mut files, rows, batch, physical, None).await?;
+        encode_block(
+            &view,
+            &writer,
+            &mut files,
+            rows,
+            batch,
+            physical,
+            (closing, None),
+        )
+        .await?;
     }
     Ok(LocalData { files, sorted })
 }
@@ -391,7 +408,10 @@ pub(crate) async fn encode_block<
     rows: Vec<super::sort::Row>,
     batch: RecordBatch,
     physical: RecordBatch,
-    rewrite: Option<crate::storage::analytics::file_write::RewritePolicy>,
+    (closing, rewrite): (
+        ClosingReason,
+        Option<crate::storage::analytics::file_write::RewritePolicy>,
+    ),
 ) -> Result<(), EngineError> {
     let format = view
         .history_format()
@@ -488,6 +508,7 @@ pub(crate) async fn encode_block<
         let rows_count = data.rows();
         let data_length = data.length();
         files.push(LocalFile {
+            closing: data.closing.unwrap_or(closing),
             floor,
             id: crate::common::identity::fresh_id(),
             rows: rows_count,
@@ -640,7 +661,7 @@ mod tests {
         // the ~256 KiB parent batch. A zero-copy slice(start, 1) overcharges parent_bytes.
         let max_bytes = 32_768_u64;
         let mut total = 0usize;
-        while let Some((got_rows, batch)) = materializer.next(max_bytes, 64).await.unwrap() {
+        while let Some((got_rows, batch, _)) = materializer.next(max_bytes, 64).await.unwrap() {
             assert_eq!(got_rows.len(), batch.num_rows());
             assert!((batch.get_array_memory_size() as u64) <= max_bytes);
             total += batch.num_rows();

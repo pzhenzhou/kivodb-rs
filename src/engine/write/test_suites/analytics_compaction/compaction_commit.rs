@@ -93,7 +93,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
 async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new_deletes() {
     for values in [vec![100], vec![1, 10, 20], vec![5], vec![1, 2]] {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = publication_tests::configured(&directory);
+        let mut config = publication_tests::packing_config(&directory);
         config.compaction.enabled = true;
         config.compaction.fan_in = 3;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -136,7 +136,14 @@ async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new
         let head = table.read_view().unwrap();
         source.release.add_permits(3);
         assert_eq!(build.await.compaction.unwrap().input_files, 3);
+        let before = table.checkpoint_sample().attempts_by_class;
         let result = table.publish_checkpoint().unwrap().wait().await;
+        let after = table.checkpoint_sample().attempts_by_class;
+        let attempts: [u64; 6] = std::array::from_fn(|i| after[i] - before[i]);
+        let sample = table.maintenance_sample().compaction;
+        let job = sample.lifecycle.jobs().next_back().unwrap();
+        assert!(attempts[0] > 0, "freeze must upload the replacement first");
+        assert_eq!(job.upload_attempt_bytes, attempts);
         if values == vec![5] || values == vec![1, 2] {
             assert!(
                 matches!(result, Err(EngineError::CompactionNoBenefit)),
@@ -194,7 +201,7 @@ async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new
 async fn analytics_compaction_pre_cas_drop_and_deferred_noop() {
     for dropping in [true, false] {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = publication_tests::configured(&directory);
+        let mut config = publication_tests::packing_config(&directory);
         config.compaction.enabled = true;
         config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -259,9 +266,10 @@ async fn analytics_compaction_commit_limits_stop_before_cas() {
         [0, u64::MAX, u64::MAX],
         [u64::MAX, 0, u64::MAX],
         [u64::MAX, u64::MAX, 0],
+        [u64::MAX; 3],
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = publication_tests::configured(&directory);
+        let mut config = publication_tests::packing_config(&directory);
         config.compaction.enabled = true;
         config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -280,9 +288,39 @@ async fn analytics_compaction_commit_limits_stop_before_cas() {
             .await
             .unwrap();
         table.request_compaction().unwrap().wait().await.unwrap();
-        super::super::compaction::test_commit_limits(&table.inner, limits);
+        let saturation = if limits == [u64::MAX; 3] {
+            use crate::resources::Claim;
+            let ledger = &table.inner.service.resources;
+            let pool = config.write.index_handoff_pool_bytes;
+            let mut tx = ledger.lock();
+            let free = tx.available(&Claim::global("index handoff", 0, pool));
+            Some(
+                ledger
+                    .reserve(
+                        &mut tx,
+                        vec![Claim::global("index handoff", free, pool)],
+                        "physical refusal",
+                    )
+                    .unwrap(),
+            )
+        } else {
+            super::super::compaction::test_commit_limits(&table.inner, limits);
+            None
+        };
         memory.attempts.lock().unwrap().clear();
         let result = table.publish_checkpoint().unwrap().wait().await;
+        if saturation.is_some() {
+            assert!(
+                matches!(
+                    result,
+                    Err(EngineError::ResourceExhausted {
+                        resource: "physical completion"
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+        drop(saturation);
         assert!(
             matches!(
                 result,
@@ -322,11 +360,63 @@ async fn analytics_compaction_commit_limits_stop_before_cas() {
     }
 }
 
+#[tokio::test]
+async fn m9_manifest_retries_are_charged_once_on_success_and_exhaustion() {
+    for exhaust in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = publication_tests::packing_config(&directory);
+        config.compaction.enabled = true;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (_, table, memory, reader) = setup(&config).await;
+        for i in 0..config.compaction.fan_in as i64 {
+            compaction_flush_values(&table, vec![2 * i, 2 * i + 1]).await;
+        }
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        table
+            .bind_analytics_compaction(Readers {
+                files: Arc::new(FilesFixture {
+                    files: fixture_files(&reader, snapshot.clone()).await,
+                    snapshot,
+                }),
+                rows: reader,
+            })
+            .await
+            .unwrap();
+        let ready = table.request_compaction().unwrap().wait().await.unwrap();
+        assert!(ready.compaction.is_some());
+        let before = table.checkpoint_sample();
+        let failures = if exhaust {
+            config.checkpoint.retry_attempts
+        } else {
+            1
+        };
+        *memory.manifest_fault.lock().unwrap() = Some((failures, 0));
+        let result = table.publish_checkpoint().unwrap().wait().await;
+        assert_eq!(result.is_err(), exhaust, "{result:?}");
+        let (remaining, observed) = memory.manifest_fault.lock().unwrap().take().unwrap();
+        assert_eq!(remaining, 0);
+        assert!(observed > 0);
+        let after = table.checkpoint_sample();
+        let attempts =
+            std::array::from_fn(|i| after.attempts_by_class[i] - before.attempts_by_class[i]);
+        let sample = table.maintenance_sample().compaction;
+        let job = sample.lifecycle.jobs().next_back().unwrap();
+        assert_eq!(job.installed, !exhaust);
+        assert_eq!(job.upload_attempt_bytes, attempts);
+        assert_eq!(attempts[5], observed);
+        assert_eq!(
+            attempts.iter().sum::<u64>(),
+            after.upload_attempt_bytes - before.upload_attempt_bytes
+        );
+        table.close().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_definite_cas_rejection_releases_owner() {
     {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = publication_tests::configured(&directory);
+        let mut config = publication_tests::packing_config(&directory);
         config.compaction.enabled = true;
         config.compaction.fan_in = 2;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -358,7 +448,7 @@ async fn analytics_compaction_definite_cas_rejection_releases_owner() {
         assert_eq!(memory.attempts.lock().unwrap().len(), 1);
         let failed = table.maintenance_sample().compaction.lifecycle;
         assert_eq!((failed.builds_completed, failed.publications), (1, 0));
-        assert_eq!(failed.index_pause_count, 1);
+        assert_eq!(failed.index_pause_count, 0);
         assert_eq!(failed.index_pause_total_us, failed.index_pause_max_us);
         assert_eq!(
             failed.terminal_rejections().collect::<Vec<_>>(),
@@ -387,7 +477,7 @@ async fn analytics_compaction_definite_cas_rejection_releases_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_non_d_new_pk_mismatch_is_corruption() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;

@@ -52,6 +52,14 @@ impl ServiceHealth {
     }
 }
 
+/// One monotone suffix allowance. Waiting submitters retain only a
+/// receiver, so retiring the physical owner wakes all of them.
+#[derive(Default)]
+pub(in crate::write) struct PhysicalSuffix {
+    pub remaining: std::sync::atomic::AtomicU64,
+    pub retired: watch::Sender<()>,
+}
+
 /// Foreground admission and close gate, parameterized over the worker item type.
 pub(in crate::write) struct Gate<W> {
     pub(in crate::write) active: bool,
@@ -63,6 +71,9 @@ pub(in crate::write) struct Gate<W> {
         HashMap<OperationId, watch::Sender<Option<Result<CommitResult, EngineError>>>>,
     pub(in crate::write) accepted: usize,
     pub(in crate::write) pending_bytes: u64,
+    pub(in crate::write) pending_remap: u64,
+    /// The physical proposal owns the strong reference until it is resolved.
+    pub(in crate::write) suffix: Weak<PhysicalSuffix>,
 }
 
 #[derive(Clone, Debug, Default)]

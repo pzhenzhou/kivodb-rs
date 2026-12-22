@@ -424,7 +424,15 @@ fn automatic(dir: &tempfile::TempDir, profile: &str) -> crate::common::config::K
     let mut c = config(dir, profile);
     c.checkpoint.interval = Duration::from_millis(50);
     c.checkpoint.trigger_bytes = 8192;
-    c.checkpoint.rows_per_file = 64;
+    // Cut small checkpoint batches before the writer fills a file. Repeated
+    // range reads must pay for merging the resulting partial files.
+    c.checkpoint.batch_rows = 512;
+    c.compaction.reference_ranges = 1024;
+    // Exercise packing. Optional overlap cuts can otherwise turn four files
+    // into four better-clustered files and exhaust the available merge debt.
+    c.compaction.max_output_files = c.compaction.fan_in / c.compaction.merge_base;
+    // Keep partial purges from consuming the merge observation window.
+    c.compaction.deleted_percent = 100;
     c.compaction.enabled = true;
     c.compaction.interval = Duration::from_millis(50);
     c

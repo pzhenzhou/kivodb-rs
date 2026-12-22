@@ -26,17 +26,9 @@ fn candidate(config: &CompactionConfig) -> Candidate {
         .unwrap()
 }
 fn catalog(candidate: &Candidate, generation: u64) -> Catalog {
-    let mut catalog = Catalog::empty(
-        crate::api::TableHistory {
-            table_id: "t".into(),
-            history_id: "h".into(),
-        },
-        Generation(generation),
-        None,
-    );
-    for file in &candidate.inputs {
-        catalog.insert(file.state.clone(), u64::MAX).unwrap();
-    }
+    let mut catalog = crate::checkpoint::compaction::tests::catalog(&candidate.inputs);
+    catalog.generation = Generation(generation);
+    catalog.layout = catalog.generation;
     catalog
 }
 #[tokio::test(start_paused = true)]
@@ -135,17 +127,7 @@ fn dead_rows_are_selected_after_bounded_open_file_rounds() {
         entry("d", 13, 14, 2, 0, 200),
     ];
     files.push(entry("dead", 20, 22, 3, 1, 3000));
-    let mut catalog = Catalog::empty(
-        crate::api::TableHistory {
-            table_id: "t".into(),
-            history_id: "h".into(),
-        },
-        Generation(1),
-        None,
-    );
-    for file in &files {
-        catalog.insert(file.state.clone(), u64::MAX).unwrap();
-    }
+    let catalog = crate::checkpoint::compaction::tests::catalog(&files);
     for round in 0..=DEAD_WAIT_ROUNDS {
         let selection = select::choose(
             &catalog,
@@ -287,7 +269,7 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
     table.close().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn competing_histories_use_the_highest_score_after_slot_release() {
     let directory = tempfile::tempdir().unwrap();
     let settings = super::super::tests::config(&directory);
@@ -298,12 +280,15 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
         .acquire_owned()
         .await
         .unwrap();
+    let eligible_since = Instant::now().into_std();
     let job = |index: usize, score| {
         let view = tables[index].read_view().unwrap();
         Queued {
             table: tables[index].inner.clone(),
             input: checkpoint::build::Input::IndexedView(view),
             score,
+            eligible_since,
+            automatic: false,
         }
     };
     let config = CompactionConfig::default();
@@ -322,6 +307,16 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
         (0..config.fan_in)
             .map(|i| entry(&format!("f{i}"), 1, 10, 10, 0, 8192))
             .collect(),
+    );
+    let mut older = job(0, rewrite);
+    older.eligible_since -= Duration::from_secs(1);
+    let mut aged = Queue {
+        ready: vec![job(1, open), older],
+        running: true,
+    };
+    assert_eq!(
+        aged.take_highest().unwrap().table.definition.identity(),
+        tables[0].identity()
     );
     let mut queue = Queue {
         ready: vec![job(0, rewrite), job(1, open)],
@@ -377,13 +372,17 @@ async fn in_flight_io_keeps_its_charge_until_the_owner_finishes() {
     assert!(state.charge_io(1, &config, Instant::now()).is_err());
     tokio::time::advance(Duration::from_secs(1)).await;
     state.charge_io(100, &config, Instant::now()).unwrap();
-    // A published job settles at its actual bytes, never above its reservation.
+    // Normal settlement releases unused bytes. A violated reservation must
+    // remain visible even if the actual transfer exceeds the entire window.
     tokio::time::advance(Duration::from_secs(10)).await;
-    for (consumed, recorded) in [(30, 30), (500, 40)] {
+    for consumed in [30, 50, 500] {
         state.expire_io(&config, Instant::now());
         state.in_flight_io = 40;
-        state.settle_io(&config, Some(consumed)).unwrap();
-        assert_eq!(state.io_bytes, recorded);
+        assert_eq!(
+            state.settle_io(&config, Some(consumed)).is_err(),
+            consumed > 40
+        );
+        assert_eq!(state.io_bytes, consumed);
         tokio::time::advance(Duration::from_secs(10)).await;
     }
 }

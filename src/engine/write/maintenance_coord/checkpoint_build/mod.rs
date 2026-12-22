@@ -253,6 +253,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let limit = concurrency.max(1);
         loop {
             if check_compaction {
+                tokio::task::yield_now().await;
                 check_compaction_enabled(self.table()?.as_ref())?;
             }
             let mut uploads = FuturesUnordered::new();
@@ -263,6 +264,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                     let object = if kind == ObjectKind::Data {
                         writer
                             .upload_before(
+                                if matches!(target, Target::Override) {
+                                    file_write::DataRole::Patch
+                                } else {
+                                    file_write::DataRole::Base
+                                },
                                 file,
                                 self.key(&name)?,
                                 deadline,
@@ -326,6 +332,10 @@ impl<S: DataObjects + 'static> Ready<S> {
         let deadline = Instant::now() + self.config.retry_round_timeout;
         let mut checkout = self.checkout()?;
         let state = checkout.state.as_mut().expect("checked out freeze state");
+        let limits = compaction_commit_limits(self.table()?.as_ref())?;
+        let work = Arc::new(WorkLimit::new("compaction rolling IO budget", limits.bytes));
+        writer.limit_upload_work(work.clone())?;
+        state.upload_work = Some(work);
         self.upload_files(state, writer, deadline, COMPACTION_UPLOADS, true)
             .await
     }
@@ -454,9 +464,22 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
                     "compaction directory page work",
                     limits.pages,
                 )));
+                let previous = self.writer.upload_stats();
+                let remaining = limits
+                    .bytes
+                    .checked_sub(
+                        previous
+                            .attempt_bytes
+                            .saturating_add(previous.read_bytes)
+                            .saturating_add(previous.attempts_by_class[0])
+                            .saturating_add(previous.attempts_by_class[1]),
+                    )
+                    .ok_or(EngineError::ResourceExhausted {
+                        resource: "compaction directory upload bytes",
+                    })?;
                 let uploads = Arc::new(WorkLimit::new(
                     "compaction directory upload bytes",
-                    limits.bytes,
+                    remaining,
                 ));
                 self.writer.limit_upload_work(uploads.clone())?;
                 state.upload_work = Some(uploads);

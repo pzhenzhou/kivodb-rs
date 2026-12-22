@@ -30,7 +30,11 @@ pub(super) fn owns_parent(
                     && view.indexed_csn == pending.prepared.indexed_csn
                     && view.view_generation.checked_add(1) == Some(pending.prepared.view_generation)
             }
-            None if matches!(pending.mode, InstallMode::OrdinalMaintenance) => {
+            None if matches!(
+                pending.mode,
+                InstallMode::OrdinalMaintenance | InstallMode::Physical(_)
+            ) =>
+            {
                 index.pause.is_none()
                     && pending.current.checkpoint == original.checkpoint
                     && view
@@ -91,6 +95,8 @@ pub(super) async fn switch(
             Err(std::sync::TryLockError::WouldBlock) => return Ok(Attempt::Busy),
             Err(_) => return Err(failed()),
         };
+        let _timer =
+            crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.local_switch_us);
         if !owns_parent(&p.index, pending) {
             return Err(crate::checkpoint::corrupt(
                 "confirmed publication lost parent",
@@ -121,7 +127,9 @@ pub(super) async fn switch(
                 "confirmed publication lost owner",
             ));
         }
-        let uploaded = state.compaction_uploaded_bytes();
+        let uploaded = state
+            .compaction_uploaded_bytes()
+            .map(|n| n.saturating_add(pending.manifest_attempt_bytes));
         let mut maintenance = table.maintenance.lock().map_err(|_| failed())?;
         let (retired, old) = table.service.protection.transfer(
             &pending.authority,
@@ -161,11 +169,15 @@ pub(super) async fn switch(
             #[cfg(test)]
             &old,
         );
+        maintenance.authority_resolved();
         if !ordinal {
             maintenance.record_installed(&old, pending.current.checkpoint);
         }
         (old, retired, uploaded, previous_head)
     };
+    if let InstallMode::Physical(physical) = &pending.mode {
+        super::physical::installed(physical, &prepared);
+    }
     table.service.protection.notify_transfer();
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
     table.service.index_lane.request(table);
@@ -191,6 +203,10 @@ pub(super) async fn switch(
         Ok(())
     });
     let policy = compaction_update(table, |state| {
+        state.record_switch(
+            &pending.current.publication,
+            table.checkpoint_timings.publication_times(),
+        );
         if let Some(elapsed) = released {
             state.release_pause(elapsed);
         }

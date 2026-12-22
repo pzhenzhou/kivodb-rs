@@ -14,6 +14,7 @@ use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::resources::Retained;
+use crate::storage::analytics::file_write::ClosingReason;
 
 /// Fixed compaction selection and retained workspace. The live check preserves
 /// runtime disable semantics at each merge iteration.
@@ -151,10 +152,18 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         ..Default::default()
     };
     loop {
+        tokio::task::yield_now().await;
         (check_enabled)()?;
         if output.rows.len() == config.rows_per_file {
             output
-                .emit(&view, directory, config, &writer, stage)
+                .emit(
+                    &view,
+                    directory,
+                    config,
+                    &writer,
+                    stage,
+                    ClosingReason::RowLimit,
+                )
                 .await?;
         }
         let remaining = config.rows_per_file - output.rows.len();
@@ -163,6 +172,14 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         let mut rows = Vec::new();
         let mut origins = Vec::new();
         loop {
+            if !rows.is_empty()
+                && rows
+                    .len()
+                    .is_multiple_of(crate::format::SELECTION_PAGE_ROWS)
+            {
+                tokio::task::yield_now().await;
+                (check_enabled)()?;
+            }
             let next = heads
                 .iter()
                 .enumerate()
@@ -189,7 +206,14 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                 })
             {
                 output
-                    .emit(&view, directory, config, &writer, stage)
+                    .emit(
+                        &view,
+                        directory,
+                        config,
+                        &writer,
+                        stage,
+                        ClosingReason::SplitConstraint,
+                    )
                     .await?;
             }
             moved[i] += 1;
@@ -273,7 +297,14 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                 || output.rows.len() + rows.len() > config.rows_per_file)
         {
             output
-                .emit(&view, directory, config, &writer, stage)
+                .emit(
+                    &view,
+                    directory,
+                    config,
+                    &writer,
+                    stage,
+                    ClosingReason::MaterializeLimit,
+                )
                 .await?;
         }
         // An emit above may have closed the previous block. Only now do
@@ -317,7 +348,14 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         }
     }
     output
-        .emit(&view, directory, config, &writer, stage)
+        .emit(
+            &view,
+            directory,
+            config,
+            &writer,
+            stage,
+            ClosingReason::EarlyFlush,
+        )
         .await?;
     let mut mapping = output.mapping.take().expect("build mapping");
     let limit = config.temp_bytes;
@@ -466,6 +504,7 @@ impl Output {
         config: &crate::common::config::CheckpointConfig,
         writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
         stage: &mut AttemptStage,
+        closing: ClosingReason,
     ) -> Result<(), EngineError> {
         if self.rows.is_empty() {
             return Ok(());
@@ -511,10 +550,13 @@ impl Output {
             rows,
             batch,
             physical,
-            Some(crate::storage::analytics::file_write::RewritePolicy::new(
-                available,
-                self.target,
-            )),
+            (
+                closing,
+                Some(crate::storage::analytics::file_write::RewritePolicy::new(
+                    available,
+                    self.target,
+                )),
+            ),
         )
         .await?;
         *stage = AttemptStage::Merge;

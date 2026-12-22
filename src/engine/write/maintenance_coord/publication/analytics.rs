@@ -15,14 +15,13 @@ use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::common::identity::{CommitPoint, CommitSeq};
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::{EngineError, RemotePhase};
-use crate::format::page::FileKey;
 use crate::index::IndexSnapshot;
 use crate::object_store::{ObjectIdentity, ObjectKey, control};
 use crate::resources::{Claim, Lease, Loan, Retained};
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::visibility::ReadView;
 use crate::write::checkpoint_state::{CatchUp, InstallMode, Step, UploadEvent, remote_error};
-use crate::write::proposal::{Proposal, ProposalMode, Relocation};
+use crate::write::proposal::{Proposal, ProposalMode};
 use crate::write::table_core::Table;
 use crate::write::{failed, indexing};
 use crate::{checkpoint, common};
@@ -97,20 +96,27 @@ pub(super) async fn start_analytics(
         let _permit = permit;
         build.freeze(head_view, deadline).await
     })
-    .await
-    .map_err(error)?;
+    .await;
     let stats = proposal.stats();
     table
         .checkpoint
         .lock()
         .map_err(|_| failed())?
         .record_upload(UploadEvent::Frozen(&stats, &head.current.history, &id));
-    let mut frozen = result.map_err(|failure| match failure {
+    // Freeze can reject a stale plan after uploading its immutable objects.
+    // Snapshot cumulative writer counters before propagating any failure.
+    if proposal.compacting() {
+        crate::write::table_core::compaction_update(table, |state| {
+            state.record_freeze(&id, stats.attempts_by_class);
+            Ok(())
+        })?;
+    }
+    let mut frozen = result.map_err(error)?.map_err(|failure| match failure {
         EngineError::Object(source) => EngineError::RemotePublication {
             identity: Arc::new(head.current.history.clone()),
             publication_id: id.clone(),
             phase: RemotePhase::Artifact,
-            key: stats.last_key,
+            key: stats.last_key.clone(),
             cas_may_have_started: false,
             source,
         },
@@ -137,6 +143,7 @@ pub(super) async fn start_analytics(
     let mut remaining = config.retry_attempts;
     let key =
         ObjectKey::new(format!("rust-analytics-1/checkpoint/{id}/manifest.json")).map_err(error)?;
+    let manifest_size = frozen.bytes.len() as u64;
     let manifest = upload(
         table,
         remote,
@@ -148,7 +155,26 @@ pub(super) async fn start_analytics(
         &id,
         frozen.upload_work.as_deref(),
     )
-    .await?;
+    .await;
+    // Only failed dispatches consume the retry allowance. Deadline and quota
+    // refusals before a put do not count as attempts.
+    let attempts = config.retry_attempts - remaining + usize::from(manifest.is_ok());
+    let manifest_attempt_bytes = manifest_size.saturating_mul(attempts as u64);
+    if proposal.compacting() {
+        crate::write::table_core::compaction_update(table, |state| {
+            state.record_manifest(&id, manifest_attempt_bytes);
+            if manifest.is_err() {
+                return Ok(());
+            }
+            state.reconcile(
+                &id,
+                &stats,
+                manifest_attempt_bytes,
+                table.checkpoint_timings.publication_times(),
+            )
+        })?;
+    }
+    let manifest = manifest?;
     frozen.snapshot.manifest = Some(Arc::new(
         ObjectRef::new(
             manifest.key.as_str().into(),
@@ -180,6 +206,22 @@ pub(super) async fn start_analytics(
             ..capture.as_ref().clone()
         };
         (Arc::new(template), InstallMode::OrdinalMaintenance)
+    } else if let Some(relocation) = frozen.relocation {
+        table
+            .checkpoint
+            .lock()
+            .map_err(|_| failed())?
+            .set_step(Step::PrepareInstall);
+        hook(table, CheckpointPhase::PrepareInstall).await;
+        let template = ReadView {
+            directories: Some(Arc::new(frozen.snapshot)),
+            base: Some(manifest.clone()),
+            protection: Some(pin),
+            reader: None,
+            ..capture.as_ref().clone()
+        };
+        let (prepared, physical) = super::physical::prepare(table, relocation, template).await?;
+        (prepared, InstallMode::Physical(Box::new(physical)))
     } else {
         // Handoff work borrows only the reserved maintenance workspace.
         let workspace = Arc::new(
@@ -298,8 +340,6 @@ pub(super) async fn start_analytics(
                 &pause,
                 handoff,
                 workspace,
-                deadline,
-                frozen.relocation,
             )
             .await
             {
@@ -363,6 +403,7 @@ pub(super) async fn start_analytics(
         authority,
         mode,
         catalog: frozen.catalog,
+        manifest_attempt_bytes,
         original: head,
         current,
         bytes,
@@ -444,7 +485,6 @@ async fn pre_resolve_survivors(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn prepare_analytics(
     table: &Arc<Table>,
     previous: Arc<ReadView>,
@@ -453,8 +493,6 @@ async fn prepare_analytics(
     pause: &str,
     handoff: Lease,
     workspace: Arc<Loan>,
-    deadline: tokio::time::Instant,
-    relocation: Option<Relocation>,
 ) -> Result<ReadView, EngineError> {
     let mut idle = table.index_idle.subscribe();
     while !*idle.borrow_and_update() {
@@ -471,75 +509,10 @@ async fn prepare_analytics(
             previous.indexed_csn,
         )?
     };
-    let roots = if let Some(relocation) = relocation {
-        let roots = previous.roots.clone();
-        let schema = previous.schema.clone();
-        let permit = cpu(table).await?;
-        let limit = table.service.config.compaction.memory_bytes;
-        let (roots, rows) =
-            task::spawn_blocking(move || {
-                let _permit = permit;
-                let _workspace = workspace;
-                let mut readers = Vec::with_capacity(relocation.mapping.inputs.len());
-                for index in 0..relocation.mapping.inputs.len() {
-                    readers.push(None);
-                    // Open lazily: an untouched input does not require mapping I/O.
-                    if roots
-                        .overlay_for(&FileKey::from_file(relocation.mapping.inputs[index].data()))
-                        .is_some()
-                        || roots.updates().contains(&crate::index::Container::Base(
-                            FileKey::from_file(relocation.mapping.inputs[index].data()),
-                        ))
-                    {
-                        let mut reader = relocation.mapping.open(index)?;
-                        reader.work = Some(relocation.page_work.clone());
-                        readers[index] = Some(reader);
-                    }
-                }
-                roots.remap_overlay(
-                    &schema,
-                    &relocation.mapping.inputs,
-                    &relocation.outputs,
-                    |input, old| {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(EngineError::MaintenanceDeadline {
-                                phase: "compaction overlay",
-                            });
-                        }
-                        let position = readers[input]
-                            .as_mut()
-                            .ok_or_else(|| checkpoint::corrupt("missing overlay mapping reader"))?
-                            .lookup(old)?;
-                        if relocation
-                            .deleted
-                            .get(position.output)
-                            .is_none_or(|deleted| deleted.binary_search(&position.ordinal).is_ok())
-                        {
-                            return Err(checkpoint::corrupt(
-                                "compaction overlay maps deleted output",
-                            ));
-                        }
-                        Ok((position.output, position.ordinal))
-                    },
-                    handoff,
-                    limit,
-                )
-            })
-            .await
-            .map_err(error)??;
-        #[cfg(test)]
-        table
-            .analytics_overlay_rows
-            .fetch_add(rows, Ordering::Relaxed);
-        #[cfg(not(test))]
-        let _ = rows;
-        Arc::new(roots)
-    } else {
-        // Same-C coverage preserves physical positions and tail ownership.
-        #[cfg(test)]
-        table.analytics_full_rebases.fetch_add(1, Ordering::Relaxed);
-        previous.roots.clone()
-    };
+    drop((workspace, handoff));
+    #[cfg(test)]
+    table.analytics_full_rebases.fetch_add(1, Ordering::Relaxed);
+    let roots = previous.roots.clone();
     Ok(ReadView {
         protection: None,
         reader: None,

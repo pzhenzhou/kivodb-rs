@@ -227,6 +227,7 @@ impl<S: DataObjects> FileWriter<S> {
                         "completed artifact bytes",
                     )?;
                     let artifact = Arc::new(EncodedFile {
+                        closing: None,
                         path,
                         digest,
                         rows: 0,
@@ -372,6 +373,7 @@ impl<S: DataObjects> FileWriter<S> {
             }
             let mut rows = batch.num_rows() - offset;
             let mut canonical_retries = 0;
+            let mut closing = (offset != 0).then_some(super::ClosingReason::SplitConstraint);
             let mut allow_shredding = self.config.shred_max_fields > 0;
             loop {
                 // A split leaves at least one more nonempty output. Abort
@@ -395,6 +397,9 @@ impl<S: DataObjects> FileWriter<S> {
                 } else {
                     self.config.target_bytes
                 };
+                if shape.canonical_bytes() >= target {
+                    closing = Some(super::ClosingReason::CanonicalByteLimit);
+                }
                 if shape.canonical_bytes() > target {
                     if rows == 1 {
                         return Err(EngineError::ResourceExhausted {
@@ -550,6 +555,7 @@ impl<S: DataObjects> FileWriter<S> {
                     }
                     // The encoded file exceeded the cap. Drop the partial
                     // file through its armed guard and retry with half the rows.
+                    closing = Some(super::ClosingReason::EncodedByteLimit);
                     rows = rows.div_ceil(2);
                     continue;
                 }
@@ -566,6 +572,11 @@ impl<S: DataObjects> FileWriter<S> {
                 // The completed owner now has the same path and lease; disarm the temporary guard.
                 let is_shredded = dynamic_layout.is_some();
                 let artifact = Arc::new(EncodedFile {
+                    closing: if length >= self.config.file_bytes {
+                        Some(super::ClosingReason::EncodedByteLimit)
+                    } else {
+                        closing
+                    },
                     path: guard.path.clone(),
                     digest,
                     rows: rows as u64,
@@ -699,6 +710,7 @@ impl<S: DataObjects> FileWriter<S> {
                     .join(format!("{}.encoded", identity::fresh_id()));
                 fs::rename(source, &path).map_err(local)?;
                 Ok(Arc::new(EncodedFile {
+                    closing: None,
                     path,
                     digest: encoded,
                     dynamic_layout: None,

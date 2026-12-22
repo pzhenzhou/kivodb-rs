@@ -107,7 +107,7 @@ pub(super) async fn drive(
                 .take()
                 .ok_or_else(failed)?,
         ),
-        InstallMode::Paused(_) | InstallMode::OrdinalMaintenance => None,
+        InstallMode::Paused(_) | InstallMode::Physical(_) | InstallMode::OrdinalMaintenance => None,
     };
     table
         .checkpoint
@@ -242,7 +242,25 @@ async fn attempt(
                 std::io::Error::from(std::io::ErrorKind::Interrupted).into(),
             ));
         }
-        crate::write::exact::install_local(table, &pending.prepared).await?;
+        if matches!(pending.mode, InstallMode::Physical(_)) {
+            // The bundle already owns a bounded compaction worker. Do not
+            // borrow the advancing exact worker after authority changed.
+            if let Some(directory) = pending
+                .prepared
+                .directories()
+                .and_then(|d| d.exact.as_ref())
+            {
+                let install = crate::directory::checkpoint::installation(directory.as_ref())?;
+                let _timer = crate::common::metrics::ElapsedMicros::start(
+                    &table.checkpoint_timings.exact_install_us,
+                );
+                tokio::task::spawn_blocking(install)
+                    .await
+                    .map_err(crate::checkpoint::worker_error)??;
+            }
+        } else {
+            crate::write::exact::install_local(table, &pending.prepared).await?;
+        }
         progress.directory_staged = true;
     }
     let mut state = state;
@@ -313,6 +331,13 @@ async fn attempt(
             return Ok(Attempt::Race);
         }
         catch_up::prepare(state, &pending.prepared, &live)?
+    } else if let InstallMode::Physical(physical) = &pending.mode {
+        let prepared =
+            super::physical::catch_up(physical, table, &pending.prepared, progress.switch_races)
+                .await?;
+        progress.slices += 1;
+        progress.physical_h = prepared.indexed_csn();
+        prepared
     } else {
         pending.prepared.clone()
     };

@@ -13,10 +13,12 @@ use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
 use crate::resources::{Claim, Lease, Ledger, Retained};
+use crate::storage::analytics::file_write::ClosingReason;
 use crate::storage::analytics::{FileState, SelectionMode};
 
 /// One file insertion, replacement, or removal in a new metadata generation.
 pub(crate) struct FileChange {
+    pub closing: Option<ClosingReason>,
     pub key: FileKey,
     pub value: Option<FileState>,
     pub floor: Option<CanonicalFloor>,
@@ -61,9 +63,10 @@ impl CommitLease {
         Ok(Retained::from_arc(self.charge.clone()))
     }
 
-    pub(crate) fn keep_deletions(&mut self, rows: u64, inputs: usize) {
+    pub(crate) fn keep_mapping(&mut self, rows: u64, inputs: usize) {
         if let Some(charge) = Arc::get_mut(&mut self.charge) {
-            charge.shrink(STATE_BYTES, commit_bytes(rows, inputs));
+            let bytes = rows.saturating_mul(size_of::<super::mapping::Record>() as u64);
+            charge.shrink(STATE_BYTES, commit_bytes(0, inputs).saturating_add(bytes));
         }
     }
 }
@@ -96,6 +99,7 @@ impl Accounting {
 
 #[derive(Debug)]
 pub(crate) struct Entry {
+    pub closing: std::sync::OnceLock<ClosingReason>,
     pub key: FileKey,
     pub state: FileState,
     pub charge: u64,
@@ -110,6 +114,10 @@ impl Entry {
         self.live() > 0
             && u128::from(self.live()) * config.merge_base as u128 <= config.target_rows as u128
             && self.live_bytes() * config.merge_base as f64 <= config.target_bytes as f64
+    }
+
+    pub(super) fn packable(&self, config: &CompactionConfig) -> bool {
+        self.closing.get() == Some(&ClosingReason::EarlyFlush) && self.small(config)
     }
 
     pub(super) fn purge(&self, config: &CompactionConfig) -> bool {
@@ -211,6 +219,7 @@ pub(crate) fn entry(
 
     let lease = accounting.map(|a| a.reserve(charge)).transpose()?;
     Ok(Arc::new(Entry {
+        closing: Default::default(),
         key,
         state,
         charge,
@@ -258,14 +267,15 @@ impl Catalog {
     }
 
     pub fn insert(&mut self, state: FileState, limit: u64) -> Result<(), EngineError> {
-        self.replace(state, limit, None)
+        self.replace(state, limit, None, None)
     }
 
-    fn replace(
+    pub(super) fn replace(
         &mut self,
         state: FileState,
         limit: u64,
         floor: Option<CanonicalFloor>,
+        closing: Option<ClosingReason>,
     ) -> Result<(), EngineError> {
         let (table, history, _, _) = state.deleted().domain();
         if table != self.identity.table_id || history != self.identity.history_id {
@@ -275,6 +285,13 @@ impl Catalog {
         let prior = self.entries.get(&entry.key.encoded());
         let bound = floor.or_else(|| prior.map(|old| old.floor().rebase(&old.state, &entry.state)));
         let replacement = Arc::get_mut(&mut entry).expect("new entry");
+        if let Some(reason) = closing.or_else(|| {
+            prior
+                .filter(|old| old.state.data() == replacement.state.data())
+                .and_then(|old| old.closing.get().copied())
+        }) {
+            replacement.closing = reason.into();
+        }
         if let Some(bound) = bound {
             replacement.floor = Mutex::new(bound);
         }
@@ -309,7 +326,7 @@ impl Catalog {
         next.generation = generation;
         for change in changes {
             match &change.value {
-                Some(state) => next.replace(state.clone(), limit, change.floor)?,
+                Some(state) => next.replace(state.clone(), limit, change.floor, change.closing)?,
                 None => {
                     let old = next.entries.remove(&change.key.encoded()).ok_or_else(|| {
                         checkpoint::corrupt("compaction catalog missing retirement")
@@ -336,7 +353,7 @@ impl Catalog {
                 debt.purge = true;
                 break;
             }
-            debt.small += usize::from(file.small(config));
+            debt.small += usize::from(file.packable(config));
             let (min, max) = file.bounds();
             ends.retain(|end| *end >= min);
             ends.push(max);
@@ -411,9 +428,28 @@ impl Catalog {
         debt.purge || debt.small >= threshold.max(config.merge_base) || debt.peak >= threshold
     }
 
-    pub(crate) fn seed_schema(&self, schema: &crate::common::schema::TableDef, target: u64) {
+    pub(crate) fn seed_schema(
+        &mut self,
+        schema: &crate::common::schema::TableDef,
+        config: &crate::common::config::KivoConfig,
+    ) {
+        let target = config.compaction_canonical_target();
         let floor = CanonicalFloor::schema(schema);
         for file in self.entries.values() {
+            file.closing.get_or_init(|| {
+                if file.rows() >= config.checkpoint.rows_per_file as u64 {
+                    ClosingReason::RowLimit
+                } else if file.state.data().data().length() >= config.analytics_write.file_bytes {
+                    ClosingReason::EncodedByteLimit
+                } else if file.state.data().schema() == schema.fingerprint()
+                    && floor.bytes(file.rows(), config.analytics_write.target_bytes)
+                        >= config.analytics_write.target_bytes
+                {
+                    ClosingReason::CanonicalByteLimit
+                } else {
+                    ClosingReason::Unknown
+                }
+            });
             if file.state.data().schema() == schema.fingerprint() {
                 file.observe(floor, target);
             }
@@ -526,16 +562,19 @@ mod tests {
         let added = entry("c", 400, 500, 100, 0, 1000);
         let changes = vec![
             FileChange {
+                closing: None,
                 key: first.key.clone(),
                 value: None,
                 floor: None,
             },
             FileChange {
+                closing: None,
                 key: replacement.key.clone(),
                 value: Some(replacement.state.clone()),
                 floor: None,
             },
             FileChange {
+                closing: None,
                 key: added.key.clone(),
                 value: Some(added.state.clone()),
                 floor: None,
@@ -608,10 +647,10 @@ fn m9_unified_commit_co_reservation() {
         assert_eq!(ledger.used("file metadata"), resident);
         assert_eq!(ledger.used(STATE_BYTES), full);
         let reader = commit.prepare().unwrap();
-        commit.keep_deletions(0, 6);
+        commit.keep_mapping(0, 6);
         assert_eq!(ledger.used(STATE_BYTES), full);
         drop(reader);
-        commit.keep_deletions(0, 6);
+        commit.keep_mapping(0, 6);
         assert_eq!(ledger.used(STATE_BYTES), 6 * 24576);
         let other = account.reserve(1).unwrap();
         assert!(matches!(

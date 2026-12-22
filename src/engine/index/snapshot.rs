@@ -72,6 +72,22 @@ impl FileOverlay {
     const PAGE_ENTRY: u64 = 101;
     const PAGE_ROOT: u64 = 448;
 
+    pub(crate) fn tile_reservation(rows: u64, fields: u64, payload: u64) -> u64 {
+        rows.saturating_mul(fields)
+            .saturating_mul(1024)
+            .saturating_add(payload)
+    }
+
+    // Before I, every cell can land in a distinct window. Once Q
+    // publishes, only windows actually touched consume the revision lease.
+    pub(crate) fn suffix_reservation(rows: u64, fields: u64, payload: u64) -> u64 {
+        // Budget one tile per cell, copied values and interleave scratch.
+        // Each predecessor also pays for a COW location and a sparse mask.
+        Self::tile_reservation(rows, fields, payload)
+            .saturating_mul(3)
+            .saturating_add(Self::reservation(rows))
+    }
+
     /// Reserve room for a copied map path and tile. A no-match decision
     /// needs no file or page storage.
     pub(crate) fn reservation(rows: u64) -> u64 {
@@ -552,6 +568,26 @@ impl IndexSnapshot {
         Ok(overlay)
     }
 
+    pub(crate) fn physical_bytes(&self, inputs: &[crate::storage::analytics::FileState]) -> u64 {
+        let mut bytes = Self::ROOT_BYTES;
+        for f in inputs {
+            let key = crate::format::page::FileKey::from_file(f.data());
+            let masks = self.overlay.get(&key).map_or(0, |overlay| {
+                overlay
+                    .pages
+                    .values()
+                    .map(|page| page.offsets().count() as u64)
+                    .sum()
+            });
+            bytes = bytes
+                .saturating_add(4096)
+                .saturating_add(f.data().row_count().div_ceil(8) + 64)
+                .saturating_add(masks.saturating_mul(256))
+                .saturating_add(self.updates.remap_bytes(&key));
+        }
+        bytes
+    }
+
     /// Remap only overlays of replaced input files. Other roots and their leases
     /// remain shared. The caller supplies a bounded, validated position mapping.
     pub(crate) fn remap_overlay(
@@ -560,12 +596,14 @@ impl IndexSnapshot {
         inputs: &[crate::storage::analytics::FileState],
         outputs: &[crate::storage::analytics::FileState],
         mut lookup: impl FnMut(usize, u64) -> Result<(usize, u64), EngineError>,
-        mut lease: crate::resources::Lease,
+        lease: impl Into<Arc<crate::resources::Lease>>,
         limit: u64,
     ) -> Result<(Self, u64), EngineError> {
         use crate::format::page::FileKey;
         use crate::format::row_selection::Domain;
         let mut roots = self.clone();
+        let lease = lease.into();
+        roots.predecessors = None;
         let mut changed = std::collections::BTreeMap::<(usize, u64), BooleanBufferBuilder>::new();
         let mut rows = 0u64;
         let mut cost = 0u64;
@@ -578,6 +616,7 @@ impl IndexSnapshot {
                     outputs,
                     |ord| lookup(index, ord),
                     limit.saturating_sub(cost),
+                    &lease,
                 )?;
             }
             let Some(overlay) = self.overlay.get(&key) else {
@@ -633,8 +672,11 @@ impl IndexSnapshot {
             }
             roots.overlay.remove(&key);
         }
-        lease.resize("index handoff", cost, "compaction overlay remap")?;
-        let lease = Arc::new(lease);
+        if cost > limit || cost > lease.amount("index handoff") {
+            return Err(EngineError::ResourceExhausted {
+                resource: "compaction overlay work",
+            });
+        }
         for ((output, number), mut bits) in changed {
             let file = outputs[output].data();
             let key = FileKey::from_file(file);

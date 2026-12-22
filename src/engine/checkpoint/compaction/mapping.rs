@@ -124,6 +124,7 @@ impl<R: Read + Seek> MappingReader<R> {
         Ok(record)
     }
 
+    #[cfg(test)]
     pub fn lookup(&mut self, ordinal: u64) -> Result<Position, EngineError> {
         // Both remap passes visit ascending ordinals. Only a new pass or
         // an arbitrary directory lookup needs a backwards seek.

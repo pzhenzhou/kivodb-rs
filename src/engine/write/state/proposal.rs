@@ -112,10 +112,10 @@ pub(crate) struct Frozen {
 
 #[derive(Clone)]
 pub(crate) struct Relocation {
-    pub page_work: Arc<WorkLimit>,
+    /// Only live positions, validated in old ordinal order during freeze.
+    pub positions: Arc<Vec<Vec<crate::checkpoint::compaction::mapping::Record>>>,
     pub mapping: Arc<Mapping>,
     pub outputs: Vec<FileState>,
-    pub deleted: Vec<Vec<u64>>,
 }
 
 pub(crate) struct Bundle {

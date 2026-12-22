@@ -403,6 +403,7 @@ impl Run<'_> {
             }
             let activates_paths = plan.mixed_index == Some(0);
             let already_evolved = plan.mixed_index.is_some_and(|index| index > 0);
+            let diagnostics = metrics::diagnostics(&self.table, self.db)?;
             let before = self.table.maintenance_sample().compaction;
             let mut measured = self
                 .round(
@@ -417,6 +418,7 @@ impl Run<'_> {
                 .await?;
             let after = self.table.maintenance_sample().compaction;
             measured["compaction"] = metrics::compaction(&before, &after);
+            measured["diagnostics"] = json!({"before":diagnostics,"after_drain":metrics::diagnostics(&self.table,self.db)?});
             if !topup_info.is_null() {
                 measured["topup"] = topup_info;
             }

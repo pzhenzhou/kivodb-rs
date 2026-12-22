@@ -60,7 +60,11 @@ pub(crate) fn entry(
     let deleted = Arc::new(
         SelectionRoot::new("t".into(), "h".into(), id.into(), rows, deleted, mode).unwrap(),
     );
-    super::catalog::entry(FileState::new("t", "h", data, deleted).unwrap(), None).unwrap()
+    let mut entry =
+        super::catalog::entry(FileState::new("t", "h", data, deleted).unwrap(), None).unwrap();
+    Arc::get_mut(&mut entry).unwrap().closing =
+        crate::storage::analytics::file_write::ClosingReason::EarlyFlush.into();
+    entry
 }
 pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
     let mut catalog = Catalog::empty(
@@ -72,7 +76,14 @@ pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
         None,
     );
     for file in files {
-        catalog.insert(file.state.clone(), u64::MAX).unwrap();
+        catalog
+            .replace(
+                file.state.clone(),
+                u64::MAX,
+                None,
+                file.closing.get().copied(),
+            )
+            .unwrap();
     }
     catalog
 }
@@ -476,9 +487,11 @@ fn exhaustive_small_rewrites_strictly_reduce_potential() {
 async fn commit_metadata_reduces_fan_in_before_upload() {
     let files: Vec<_> = ["a", "b", "c", "d"]
         .into_iter()
-        .map(|id| entry(id, 1, 100, 65536, 0, 100))
+        .map(|id| entry(id, 1, 100, 65536, 0, 1 << 20))
         .collect();
+    // Isolate the commit memory boundary with realistic encoded bytes.
     let mut cfg = config(4 * 65536);
+    cfg.target_bytes = 16 << 20;
     cfg.fan_in = 3;
     cfg.max_inputs = 4;
     cfg.memory_bytes = 64 << 20;
@@ -515,15 +528,21 @@ pub(crate) fn with_patch(file: &Arc<Entry>, bytes: u64) -> Arc<Entry> {
         .unwrap(),
     );
     let refs = crate::format::FilePatches::new(Some(fixed), vec![1].into(), None).unwrap();
-    super::catalog::entry(file.state.clone().with_patches(refs), None).unwrap()
+    let mut entry = super::catalog::entry(file.state.clone().with_patches(refs), None).unwrap();
+    Arc::get_mut(&mut entry).unwrap().closing = file.closing.clone();
+    entry
 }
 
 fn disjoint(rows: &[u64]) -> Vec<Arc<Entry>> {
+    disjoint_with_bytes(rows, 100)
+}
+
+fn disjoint_with_bytes(rows: &[u64], bytes: u64) -> Vec<Arc<Entry>> {
     rows.iter()
         .enumerate()
         .map(|(i, &n)| {
             let key = i as u64 * 200000;
-            entry(&format!("base{i}"), key, key + n - 1, n, 0, 100)
+            entry(&format!("base{i}"), key, key + n - 1, n, 0, bytes)
         })
         .collect()
 }
@@ -564,12 +583,37 @@ fn m9_full_file_cascade_requires_overlap() {
 }
 
 #[test]
+fn m9_reference_ranges_price_only_the_reduction_in_read_bytes() {
+    // Four outputs still require one fourth of live bytes per query.
+    // These tiny data objects cannot pay for moving 4000 keys in 32 opens.
+    let cfg = config(1000);
+    let files: Vec<_> = (0..4)
+        .map(|i| entry(&format!("f{i}"), 1, 1000, 1000, 0, 1000))
+        .collect();
+    assert!(choose(&files, &cfg).candidate.is_none());
+    let mut more_opens = cfg.clone();
+    more_opens.reference_ranges *= 4;
+    assert_eq!(
+        choose(&files, &more_opens).candidate.unwrap().reason,
+        Reason::Overlap
+    );
+}
+
+#[test]
+fn m9_negative_relocation_benefit_is_rejected() {
+    let mut cfg = config(100);
+    let files = disjoint(&[40; 4]);
+    cfg.reference_ranges = 3;
+    assert!(choose(&files, &cfg).candidate.is_none());
+}
+
+#[test]
 fn m9_io_window_independent_eligibility() {
     for window in [2u64 << 30, 10u64 << 30] {
         let mut cfg = config(100);
         cfg.io_budget_bytes_per_window = window;
         assert!(
-            choose(&disjoint(&[30, 30, 30, 30]), &cfg)
+            choose(&disjoint_with_bytes(&[30; 4], 300), &cfg)
                 .candidate
                 .is_some()
         );
@@ -592,7 +636,7 @@ fn m9_weighted_overlap_sliver_and_four_way() {
     assert!(choose(&sliver, &cfg).candidate.is_none());
     cfg.fan_in = 4;
     let full: Vec<_> = (0..4)
-        .map(|i| entry(&format!("f{i}"), 1, 100, 100, 0, 100))
+        .map(|i| entry(&format!("f{i}"), 1, 100, 100, 0, 1000))
         .collect();
     assert_eq!(choose(&full, &cfg).candidate.unwrap().inputs.len(), 4);
     let partial = entry("partial", 1, 10, 10, 7, 100);
@@ -608,7 +652,7 @@ fn m9_weighted_overlap_sliver_and_four_way() {
 
 #[test]
 fn m9_catalog_urgent_peak_subset() {
-    let cfg = config(100);
+    let mut cfg = config(100);
     let pair = vec![
         entry("left", 1, 99, 100, 0, 100),
         entry("right", 99, 200, 100, 0, 100),
@@ -617,6 +661,15 @@ fn m9_catalog_urgent_peak_subset() {
     for i in 2..cfg.warn_fanout {
         files.push(entry(&format!("other{i}"), 90, 110, 100, 0, 100));
     }
+    // A warning does not authorize negative ROI. Isolate the fanout
+    // threshold with a longer reference horizon for this one-key overlap.
+    assert!(
+        select::evaluate(pair.clone(), &files, &cfg, cfg.quiet_fan_in, false)
+            .unwrap()
+            .candidate()
+            .is_none()
+    );
+    cfg.reference_ranges = 65536;
     let eligible = |files: &[Arc<Entry>]| {
         select::evaluate(pair.clone(), files, &cfg, cfg.quiet_fan_in, false)
             .unwrap()
@@ -650,16 +703,48 @@ fn m9_extensive_roi_prefers_larger_overlap_batch() {
 #[test]
 fn m9_extensive_roi_tie_uses_larger_benefit() {
     let cfg = config(100);
-    let files = disjoint(&[50; 8]);
+    let files = disjoint_with_bytes(&[50; 8], 500);
     let best = choose(&files, &cfg).candidate.unwrap();
     assert_eq!((best.inputs.len(), best.estimated.len()), (8, 4));
     assert_eq!(best.reason, Reason::SmallFiles);
 }
 
 #[test]
+fn m9_binding_limits_and_ambiguous_recovery_exclude_only_disjoint_packing() {
+    use crate::storage::analytics::file_write::ClosingReason::*;
+    let cfg = config(100);
+    for closing in [
+        RowLimit,
+        CanonicalByteLimit,
+        EncodedByteLimit,
+        MaterializeLimit,
+        SplitConstraint,
+        Unknown,
+    ] {
+        let mut separate = disjoint(&[50; 4]);
+        let mut overlap = overlapping_sizes(&[50; 4]);
+        for entry in separate.iter_mut().chain(overlap.iter_mut()) {
+            Arc::get_mut(entry).unwrap().closing = closing.into();
+        }
+        assert!(!catalog(&separate).due(&cfg, cfg.fan_in));
+        assert!(choose(&separate, &cfg).candidate.is_none());
+        assert_eq!(
+            choose(&overlap, &cfg).candidate.unwrap().reason,
+            Reason::Overlap
+        );
+        let mut dead = entry("dead", 1, 100, 50, 30, 500);
+        Arc::get_mut(&mut dead).unwrap().closing = closing.into();
+        assert_eq!(
+            choose(&[dead], &cfg).candidate.unwrap().reason,
+            Reason::DeadRows
+        );
+    }
+}
+
+#[test]
 fn m9_small_files_requires_threshold() {
     let cfg = config(100);
-    let files = disjoint(&[50; 4]);
+    let files = disjoint_with_bytes(&[50; 4], 500);
     let pair = &files[..2];
     let two = catalog(pair);
     assert!(!two.due(&cfg, cfg.fan_in));

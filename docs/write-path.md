@@ -99,9 +99,15 @@ space for future checkpoint keys. Before CAS, the checkpoint owner protects
 enough pool capacity to complete one private candidate for the frozen file
 directory. If another owner or reader holds that capacity, the checkpoint
 defers before CAS. It keeps the demand for installation.
-Physical compaction and same-`C` exact-directory or coverage refreshes
-pause `Q` during publication. Ordinal maintenance preserves Base row
-positions and leaves indexing active.
+Physical compaction keeps indexing active during remap and remote publication.
+Before CAS the owner validates the resident relocation map, pins the source at
+`H = Q` and reserves space for accepted work and a bounded suffix. After
+confirmation it stages the local exact directory. It remaps the latest
+immutable overlays and assignment tiles outside the publication lock.
+A switch race retries with the new source. After bounded races the owner
+closes suffix admission until the switch. Same-`C` exact-directory or coverage
+refreshes still pause `Q`. Ordinal maintenance preserves Base row positions
+and leaves indexing active.
 
 Patch consolidation combines winning patches with each establishing Tail
 row. In `analytics-zonemap-shard/4`, `FilePatches` maps each changed field and

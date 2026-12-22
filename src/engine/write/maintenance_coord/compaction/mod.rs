@@ -54,10 +54,7 @@ pub(super) async fn ensure_catalog(
     match loaded {
         Ok(mut catalog) => {
             catalog.recover_ordinals(&table.definition);
-            catalog.seed_schema(
-                &table.definition,
-                table.service.config.compaction_canonical_target(),
-            );
+            catalog.seed_schema(&table.definition, &table.service.config);
             let catalog = Arc::new(catalog);
             {
                 let publication = table

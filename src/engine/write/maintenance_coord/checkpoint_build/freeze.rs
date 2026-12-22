@@ -440,6 +440,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.config.memory_bytes,
             )?;
             file_changes.push(FileChange {
+                closing: Some(file.closing),
                 key: file_key.clone(),
                 value: Some(file_state),
                 floor: Some(file.floor),
@@ -518,6 +519,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.config.memory_bytes,
             )?;
             file_changes.push(FileChange {
+                closing: None,
                 key: key.clone(),
                 value: None,
                 floor: None,
@@ -658,6 +660,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.config.memory_bytes,
             )?;
             file_changes.push(FileChange {
+                closing: None,
                 key: key.clone(),
                 value: Some(file),
                 floor: None,
@@ -784,12 +787,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         // opens. Keep the mapping readers and relocated deletions charged.
         drop(expectations);
         drop(expected_skips);
-        let relocated = commit.map(|verified| verified.deleted);
-        if let (Some(deleted), Some(mapping), Some(lease)) =
-            (&relocated, &self.mapping, state.commit_lease.as_mut())
-        {
-            let rows = deleted.iter().map(|d| d.len() as u64).sum();
-            lease.keep_deletions(rows, mapping.inputs.len());
+        let relocated = commit.map(|verified| Arc::new(verified.positions));
+        if let (Some(mapping), Some(lease)) = (&self.mapping, state.commit_lease.as_mut()) {
+            lease.keep_mapping(mapping.counts.iter().sum(), mapping.inputs.len());
         }
         let catalog = self.table.upgrade().and_then(|table| {
             prepare_compaction_catalog(
@@ -829,10 +829,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 revisions,
                 catalog,
                 relocation: self.mapping.clone().map(|mapping| Relocation {
-                    page_work: state.page_work.clone().expect("compaction page allowance"),
+                    positions: relocated.expect("relocation commit"),
                     mapping,
                     outputs: output_states,
-                    deleted: relocated.expect("relocation commit"),
                 }),
             },
         )

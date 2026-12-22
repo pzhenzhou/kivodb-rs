@@ -65,7 +65,7 @@ impl ReferenceBound {
 }
 
 /// Discriminants are part of the IPC wire contract, not Rust enum ordinals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum ObjectKind {
     Data = 1,
@@ -84,7 +84,7 @@ pub enum ObjectKind {
 
 /// Exact immutable object identity. Native pointers and local proposal IDs
 /// cannot be substituted for a confirmed remote version.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct ObjectRef {
     key: String,
     version: String,

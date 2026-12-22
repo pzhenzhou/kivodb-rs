@@ -29,7 +29,7 @@ fn cost(
     inputs: &[Arc<Entry>],
     outputs: usize,
     exact: crate::directory::checkpoint::RelocationCost,
-) -> f64 {
+) -> (f64, u64, u64) {
     let mut base = 0.0;
     let mut metadata = 0.0;
     let mut delta = 0.0;
@@ -43,7 +43,16 @@ fn cost(
             + 3 * size_of::<i32>();
         delta += file.live() as f64 * (width as f64 + 1.0 / u8::BITS as f64);
     }
-    base + metadata * (1.0 + outputs as f64 / inputs.len() as f64) + exact.bytes(delta)
+    let relocation = exact.bytes(delta).ceil();
+    let metadata = (metadata * (1.0 + outputs as f64 / inputs.len() as f64)).ceil();
+    // Refill once for rewritten live data. Include the PK delta even when no
+    // shard rolls over, and the previous snapshot when rollover is due.
+    let refill = inputs.iter().map(|file| file.live_bytes()).sum::<f64>();
+    (
+        base + metadata + relocation + refill,
+        relocation as u64,
+        metadata as u64,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -169,13 +178,21 @@ fn evaluate_set(
     if estimated.len() > inputs.len() {
         return rejected(Rejection::MoreOutputs);
     }
+    let horizon = config.reference_ranges as f64;
+    let metadata = inputs
+        .iter()
+        .map(|file| file.state.data().metadata().length() as f64)
+        .sum::<f64>();
     let mut urgent = false;
-    let (reason, gain, benefit_bytes) = if inputs.len() == 1 {
+    let (reason, gain, saved) = if inputs.len() == 1 {
         let file = &inputs[0];
+        let dead = (file.bytes() as f64 - file.live_bytes()).max(0.0);
+        // Reclaim one copy. The descriptor survives a partial purge.
+        let removed = if file.live() == 0 { metadata } else { 0.0 };
         (
             Reason::DeadRows,
             file.deleted() as f64 / file.rows() as f64,
-            (file.bytes() as f64 - file.live_bytes()).max(0.0),
+            dead * (1.0 + horizon) + removed * horizon,
         )
     } else {
         if inputs.len() < threshold {
@@ -185,29 +202,42 @@ fn evaluate_set(
         if !limits.quiet && !urgent && !plan::homogeneous(&inputs, config) {
             return rejected(Rejection::Incompatible);
         }
-        let packing = plan::packing_gain(&inputs, estimated.len(), threshold, config);
         let segments = fanout::scan(&inputs, config.max_boundaries)?;
         let mut mass = fanout::Mass::default();
         for cell in &segments {
             mass.add(cell.weight, cell.fanout);
         }
-        let overlap = mass.gain(threshold, urgent, config);
-        let live = inputs.iter().map(|file| file.live_bytes()).sum::<f64>();
-        // Compare alternate proofs on the same set without counting either benefit twice.
-        let packed = packing.map(|_| inputs.len() as f64 / estimated.len() as f64 - 1.0);
-        if let Some(gain) = overlap
-            && packed.is_none_or(|ratio| mass.excess() > ratio)
-        {
-            (Reason::Overlap, gain, mass.excess() * live)
-        } else if let Some((gain, ratio)) = packing.zip(packed) {
-            (Reason::SmallFiles, gain, ratio * live)
-        } else if segments.iter().any(|s| s.fanout >= threshold) {
-            return rejected(Rejection::ReadGain);
-        } else {
-            return rejected(Rejection::NoOverlap);
+        // A narrow range reads the weighted fanout of input files, then
+        // one output. Packing alone avoids only fixed descriptor work.
+        let overlap = mass.gain(threshold, urgent, config).map(|gain| {
+            let fanout = mass.excess() + 1.0;
+            let fraction = (fanout / inputs.len() as f64 - 1.0 / estimated.len() as f64).max(0.0);
+            let live = inputs.iter().map(|file| file.live_bytes()).sum::<f64>();
+            (
+                Reason::Overlap,
+                gain,
+                (fraction * live + gain * metadata) * horizon,
+            )
+        });
+        let packing = plan::packing_gain(&inputs, estimated.len(), threshold, config)
+            .map(|gain| (Reason::SmallFiles, gain, gain * metadata * horizon));
+        // Use the stronger proof once. Prefer packing on ties because it
+        // does not require a live overlap witness at commit.
+        match (overlap, packing) {
+            (Some(a), Some(b)) if a.2 > b.2 => a,
+            (_, Some(b)) => b,
+            (Some(a), None) => a,
+            _ if segments.iter().any(|s| s.fanout >= threshold) => {
+                return rejected(Rejection::ReadGain);
+            }
+            _ => return rejected(Rejection::NoOverlap),
         }
     };
-    let bytes = cost(&inputs, estimated.len(), limits.exact);
+    let (bytes, relocation_bytes, metadata_bytes) = cost(&inputs, estimated.len(), limits.exact);
+    let benefit_bytes = saved - bytes;
+    if benefit_bytes <= 0.0 {
+        return rejected(Rejection::ReadGain);
+    }
     // The shared queue still compares normalized gain per byte across histories.
     let score = gain / bytes;
     let identity = PlanIdentity {
@@ -231,6 +261,8 @@ fn evaluate_set(
         estimated,
         score,
         input_bytes,
+        relocation_bytes,
+        metadata_bytes,
     }))
 }
 
@@ -413,6 +445,92 @@ mod tests {
     use super::super::select;
     use super::super::tests::{choose, config, example};
     #[test]
+    fn m9_dead_rows_credit_space_and_scan_but_not_surviving_metadata() {
+        use super::super::tests::entry;
+        let mut cfg = super::CompactionConfig::default();
+        let purge = |file, cfg: &super::CompactionConfig| {
+            select::evaluate(vec![file], &[], cfg, cfg.fan_in, false)
+                .unwrap()
+                .candidate()
+        };
+        let file = entry("dead", 1, 100, 100, 30, 10000);
+        let (cost, _, _) = select::cost(std::slice::from_ref(&file), 1, Default::default());
+        let plan = purge(file, &cfg).unwrap();
+        assert_eq!(plan.benefit_bytes, 3000.0 * 33.0 - cost);
+        assert_eq!(plan.roi, plan.benefit_bytes / cost);
+        cfg.deleted_percent = 1;
+        assert!(purge(entry("tiny", 1, 65, 65, 1, 6500), &cfg).is_none());
+        let file = entry("gone", 1, 100, 100, 100, 10000);
+        let (cost, _, _) = select::cost(std::slice::from_ref(&file), 0, Default::default());
+        assert_eq!(
+            purge(file, &cfg).unwrap().benefit_bytes,
+            10000.0 * 65.0 - cost
+        );
+    }
+
+    #[test]
+    fn m9_overlap_prices_fanout_per_output_and_pk_relocation() {
+        use super::super::tests::{entry, with_patch};
+        let cfg = super::CompactionConfig {
+            target_rows: 160000,
+            ..Default::default()
+        };
+        // A four-file overlap and two disjoint spans. Redistribute the same
+        // 480k rows to vary weighted fanout without changing relocation cost.
+        for (shared, fanout, eligible) in [(64000, 2.6, false), (88000, 3.2, true)] {
+            let files: Vec<_> = (0..6)
+                .map(|i| {
+                    let rows = if i < 4 {
+                        shared
+                    } else {
+                        (480000 - 4 * shared) / 2
+                    };
+                    let start = if i < 4 { 1 } else { i * 200000 };
+                    with_patch(
+                        &entry(&format!("f{i}"), start, start + rows - 1, rows, 0, 4096),
+                        rows * 46 - 4096,
+                    )
+                })
+                .collect();
+            let (cost, pk, _) = select::cost(&files, 3, Default::default());
+            let saved = ((fanout / 6.0 - 1.0 / 3.0) * 480000.0 * 46.0
+                + (1.0 - 1.0 / fanout) * 6.0 * 4096.0)
+                * 32.0;
+            assert!(saved > cost - pk as f64);
+            assert_eq!(saved > cost, eligible);
+            let choice = select::evaluate_set(
+                files.clone(),
+                &files,
+                select::test_limits(&cfg, true),
+                cfg.fan_in,
+                false,
+                &[],
+                &mut 0,
+            )
+            .unwrap();
+            if eligible {
+                let plan = choice.candidate().unwrap();
+                assert_eq!(plan.estimated.len(), 3);
+                assert!((plan.benefit_bytes - (saved - cost)).abs() < 0.01);
+            } else {
+                assert!(matches!(
+                    choice,
+                    super::Evaluation::Rejected(super::Rejection::ReadGain)
+                ));
+            }
+        }
+        let files: Vec<_> = (0..4)
+            .map(|i| entry(&format!("f{i}"), 1, 80000, 80000, 0, 4000000))
+            .collect();
+        let plan = select::evaluate(files.clone(), &files, &cfg, 4, false)
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(plan.estimated.len(), 2);
+        assert_eq!(plan.reason, super::Reason::Overlap);
+    }
+
+    #[test]
     fn fixed_example_has_positive_repeatable_gain_and_bounded_enumeration() {
         let files = example();
         let inputs = vec![
@@ -458,6 +576,6 @@ fn m9_cross_tier_priority_stays_per_byte() {
     let plan = super::tests::choose(&files, &cfg).candidate.unwrap();
     // The stronger overlap proof drives selection. The shared queue
     // still compares normalized gain per byte with ordinal jobs.
-    let bytes = cost(&files, 2, Default::default());
+    let (bytes, _, _) = cost(&files, 2, Default::default());
     assert_eq!(plan.score, 0.75 / bytes);
 }

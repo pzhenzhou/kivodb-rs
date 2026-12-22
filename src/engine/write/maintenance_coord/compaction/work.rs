@@ -32,6 +32,7 @@ pub(super) async fn turn(
     table: &Arc<Table>,
     input: checkpoint::build::Input,
     permit: OwnedSemaphorePermit,
+    queue_us: u64,
 ) {
     if table
         .index_stopped
@@ -90,6 +91,9 @@ pub(super) async fn turn(
         .compact(input, directory, config, readers, &mut stage)
         .await;
     if update(table, |state| {
+        if let Ok(bundle) = &built {
+            state.record_job(&bundle.report, queue_us);
+        }
         state.finish_active(
             stage,
             built
@@ -102,6 +106,9 @@ pub(super) async fn turn(
     .is_err()
     {
         mark_service_failed(&table.service);
+    }
+    if let Ok(mut maintenance) = table.maintenance.lock() {
+        maintenance.serviced();
     }
     let Ok(mut state) = work.lock() else {
         mark_service_failed(&table.service);
@@ -117,6 +124,7 @@ pub(super) async fn turn(
     } else {
         state.complete_build(built);
     }
+    drop(state);
 }
 
 /// Only an idle publication lane may accept this proposal. A flush already in

@@ -198,6 +198,7 @@ async fn run(
     context.probe.record("scan");
     match task {
         ScanTask::Base { file, rows } => {
+            file.start(&context.base.reads);
             let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
             let registration = context.base.reads.registration.clone();
             let stream = context
@@ -218,17 +219,20 @@ async fn run(
                 .await?;
             Ok(context.cpu_slots.gate_stream(stream, registration))
         }
-        ScanTask::Tail(pages) => Ok(tail::scan(
-            context.snapshot.clone(),
-            context.base.reads.registration.clone(),
-            context.tail_cache.clone(),
-            context.cpu_slots.clone(),
-            pages,
-            projection,
-            output,
-            tail_filter,
-            task_context.session_config().batch_size(),
-        )),
+        ScanTask::Tail(pages) => {
+            context.base.reads.registration.record_tail_task();
+            Ok(tail::scan(
+                context.snapshot.clone(),
+                context.base.reads.registration.clone(),
+                context.tail_cache.clone(),
+                context.cpu_slots.clone(),
+                pages,
+                projection,
+                output,
+                tail_filter,
+                task_context.session_config().batch_size(),
+            ))
+        }
     }
 }
 

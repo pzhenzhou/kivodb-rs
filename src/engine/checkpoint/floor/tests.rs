@@ -157,6 +157,7 @@ fn observed_or_local_bounds_reject_overlapping_windows_across_cuts() {
             let changes: Vec<_> = files
                 .iter()
                 .map(|f| FileChange {
+                    closing: None,
                     key: f.key.clone(),
                     value: Some(f.state.clone()),
                     floor: Some(floor),
@@ -204,11 +205,13 @@ fn observed_or_local_bounds_reject_overlapping_windows_across_cuts() {
                     Generation(cat.generation.0 + 1),
                     &[
                         FileChange {
+                            closing: None,
                             key: f.key.clone(),
                             value: Some(changed),
                             floor: None,
                         },
                         FileChange {
+                            closing: None,
                             key: tail.key.clone(),
                             value: Some(tail.state.clone()),
                             floor: None,

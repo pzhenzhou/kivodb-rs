@@ -74,6 +74,24 @@ impl State {
         }
     }
 
+    /// The recovery fixture builds a descriptor-only proposal independently
+    /// of selection. It still needs an I/O reservation until installation.
+    #[cfg(test)]
+    pub(in crate::write) fn reserve_ordinal_fixture(
+        &mut self,
+        config: &CompactionConfig,
+        generation: u64,
+    ) {
+        assert_eq!(self.in_flight_io, 0);
+        self.in_flight_io = config.target_bytes;
+        self.ordinal = Some(Arc::new(Batch {
+            generation: Generation(generation),
+            inputs: Vec::new(),
+            input_bytes: 0,
+            more: false,
+        }));
+    }
+
     pub(in crate::write) fn installed_ordinal(
         &mut self,
         config: &CompactionConfig,

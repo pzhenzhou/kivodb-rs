@@ -44,6 +44,11 @@ impl ErrorClass {
 pub(crate) struct QueryMetrics {
     pub(in crate::query) owner: ReadOwner,
     queries: AtomicU64,
+    scan_selected_files: AtomicU64,
+    scan_executed_files: AtomicU64,
+    scan_tasks: AtomicU64,
+    scan_tail_tasks: AtomicU64,
+    scan_footer_inits: AtomicU64,
     scan_files: AtomicU64,
     scan_bytes: AtomicU64,
     scan_opens: AtomicU64,
@@ -65,6 +70,26 @@ impl QueryMetrics {
             owner: ReadOwner::Mutation,
             ..Self::default()
         }
+    }
+
+    pub(super) fn record_selected(&self, files: usize) {
+        self.scan_selected_files
+            .fetch_add(files as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_base_task(&self, first: bool) {
+        self.scan_tasks.fetch_add(1, Ordering::Relaxed);
+        if first {
+            self.scan_executed_files.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_tail_task(&self) {
+        self.scan_tail_tasks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_footer_init(&self) {
+        self.scan_footer_inits.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn scan_file(&self) {
@@ -127,6 +152,11 @@ impl QueryMetrics {
         let errors: [u64; ErrorClass::COUNT] =
             array::from_fn(|class| self.errors[class].load(Ordering::Relaxed));
         ReadSample {
+            scan_selected_files: self.scan_selected_files.load(Ordering::Relaxed),
+            scan_executed_files: self.scan_executed_files.load(Ordering::Relaxed),
+            scan_tasks: self.scan_tasks.load(Ordering::Relaxed),
+            scan_tail_tasks: self.scan_tail_tasks.load(Ordering::Relaxed),
+            scan_footer_inits: self.scan_footer_inits.load(Ordering::Relaxed),
             scan_files: self.scan_files.load(Ordering::Relaxed),
             scan_bytes: self.scan_bytes.load(Ordering::Relaxed),
             scan_opens: self.scan_opens.load(Ordering::Relaxed),
@@ -155,12 +185,22 @@ impl QueryMetrics {
 /// Cumulative read metrics of one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadSample {
+    /// Base files selected before LIMIT scheduling.
+    pub scan_selected_files: u64,
+    /// Base inputs started, once across all ranges.
+    pub scan_executed_files: u64,
+    /// Base ranges and exact file groups started.
+    pub scan_tasks: u64,
+    /// Tail task groups started.
+    pub scan_tail_tasks: u64,
+    /// Successful scan footer initializations, excluding decoded cache seeding.
+    pub scan_footer_inits: u64,
     /// Files first opened by scans, once per file per query.
     pub scan_files: u64,
     /// Verified segment and whole-object bytes returned to scans, from cache
     /// or origin. Whole objects count once per file per query; footers do not count.
     pub scan_bytes: u64,
-    /// Number of `BaseScan::open` calls across all scan tasks.
+    /// Object open attempts, including repeated Base and patch opens.
     pub scan_opens: u64,
     /// Number of segment requests processed by `FileSegments::request`.
     pub scan_segment_requests: u64,

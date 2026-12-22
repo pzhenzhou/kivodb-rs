@@ -94,7 +94,15 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         second.commit_point()
     );
     let done = table.maintenance_sample().compaction.lifecycle;
-    assert_eq!((done.publications, done.index_pause_count), (1, 1));
+    assert_eq!((done.publications, done.index_pause_count), (1, 0));
+    assert_eq!(
+        table
+            .inner
+            .publication_hooks
+            .pause_acquisitions
+            .load(Ordering::Relaxed),
+        0
+    );
     assert_eq!(done.index_pause_total_us, done.index_pause_max_us);
     assert_eq!(done.terminal_rejections().count(), 0);
     table.inner.release_maintenance();
@@ -385,7 +393,7 @@ async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_small_files_resumes_capability() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = publication_tests::configured(&dir);
+    let mut c = publication_tests::packing_config(&dir);
     c.compaction.enabled = true;
     c.compaction.fan_in = 2;
     c.write.maintenance_bytes += c.compaction.memory_bytes;
@@ -456,7 +464,7 @@ async fn analytics_compaction_small_files_resumes_capability() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_uses_independent_output_row_capacity() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.target_rows = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -682,7 +690,15 @@ async fn same_checkpoint_remaps_assignments_without_a_deletion_overlay() {
     let mut c = publication_tests::configured(&dir);
     c.compaction.enabled = true;
     c.write.maintenance_bytes += c.compaction.memory_bytes;
-    let (_service, table, _memory, reader) = setup(&c).await;
+    // A's effective handoff, retained, workspace and admission limits.
+    c.write.index_retained_bytes = 480 << 20;
+    c.write.index_retained_global_bytes = 480 << 20;
+    c.write.index_handoff_bytes = 503382016;
+    c.write.index_handoff_pool_bytes = 1008795648;
+    c.write.index_workspace_bytes = 128 << 20;
+    c.write.accepted_bytes = 256 << 20;
+    c.wal.max_open_logs = 32;
+    let (_service, table, memory, reader) = setup(&c).await;
     compaction_flush_values(&table, vec![1, 2, 3]).await;
     compaction_flush_values(&table, vec![2, 3]).await;
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
@@ -700,6 +716,22 @@ async fn same_checkpoint_remaps_assignments_without_a_deletion_overlay() {
         .await
         .unwrap();
     table.request_compaction().unwrap().wait().await.unwrap();
+    // Publish H with no patch, then install an assignment under the old
+    // directory while the remote CAS response is in flight.
+    let hook = &memory.response;
+    hook.arm(crate::api::CheckpointPhase::Publish);
+    let waiter = table.publish_checkpoint().unwrap();
+    crate::write::tests::until(|| hook.entered.load(Ordering::Acquire)).await;
+    assert!(table.checkpoint_sample().pause_age.is_none());
+    // A 200 ms CAS window at 12k rows/s. Use 24 separate accepted batches.
+    for batch_id in 0..24 {
+        let start = 1000 + 100 * batch_id;
+        let put = table
+            .put(batch((start..start + 100).collect()))
+            .await
+            .unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
+    }
     let result = table
         .update(crate::api::Update::new(batch(vec![1]).records))
         .await
@@ -707,16 +739,81 @@ async fn same_checkpoint_remaps_assignments_without_a_deletion_overlay() {
     table.await_indexed(result.commit_point()).await.unwrap();
     let old = table.read_view().unwrap();
     assert!(old.roots().overlays().next().is_none());
-    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let service = &table.inner.service;
+    let workspace = service
+        .handoff_workspace
+        .borrow(c.write.index_workspace_bytes)
+        .await
+        .unwrap();
+    let exact = service.exact_work.clone().try_acquire_owned().unwrap();
+    let saturation = {
+        use crate::resources::Claim;
+        let mut tx = service.resources.lock();
+        let pool = c.write.index_handoff_pool_bytes;
+        let free = tx.available(&Claim::global("index handoff", 0, pool));
+        assert!(free >= c.write.index_handoff_bytes);
+        service
+            .resources
+            .reserve(
+                &mut tx,
+                vec![Claim::global("index handoff", free, pool)],
+                "M9 saturation",
+            )
+            .unwrap()
+    };
+    let switch = &table.inner.publication_hooks;
+    switch.arm(publication_tests::Hold::Switch);
+    hook.release.notify_one();
+    crate::write::tests::until(|| switch.entered.load(Ordering::Acquire)).await;
+    let put = table.put(batch(vec![10])).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
+    // Close suffix admission exactly as a bounded switch-race loss would.
+    table
+        .inner
+        .gate
+        .lock()
+        .unwrap()
+        .suffix
+        .upgrade()
+        .unwrap()
+        .remaining
+        .store(0, Ordering::Relaxed);
+    assert!(matches!(
+        table.try_submit_put(batch(vec![11])),
+        Err(EngineError::Backlog {
+            reason: "physical install suffix"
+        })
+    ));
+    let waiting = table.put(batch(vec![11]));
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    switch.release.notify_one();
+    waiter.wait().await.unwrap();
+    drop((workspace, exact, saturation));
+    assert_eq!(
+        table.checkpoint_sample().local.completed_h,
+        put.original.csn
+    );
+    assert_eq!(switch.pause_acquisitions.load(Ordering::Relaxed), 0);
+    assert_eq!(table.checkpoint_sample().local.switch_races, 1);
+    let sample = table.maintenance_sample().compaction;
+    let job = sample.lifecycle.jobs().next_back().unwrap();
+    assert!(job.installed);
+    eprintln!(
+        "M9 saturated physical remap={} us switch={} us",
+        job.remap_us, job.switch_us
+    );
     table.inner.release_maintenance();
     let new = table.read_view().unwrap();
     assert_eq!(new.checkpoint_csn(), snapshot.checkpoint);
-    assert_eq!(new.indexed_csn(), result.original.csn);
+    assert_eq!(new.indexed_csn(), put.original.csn);
     let old_updates = old.roots().updates();
     let new_updates = new.roots().updates();
     let before = old_updates.base_files().next().unwrap().0;
     let after = new_updates.base_files().next().unwrap().0;
     assert_ne!(before, after);
+    let resumed = waiting.await.unwrap();
+    table.await_indexed(resumed.commit_point()).await.unwrap();
     assert!(
         new.directories()
             .unwrap()

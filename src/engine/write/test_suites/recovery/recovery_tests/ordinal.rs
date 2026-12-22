@@ -49,6 +49,14 @@ async fn stage(table: &WriteTable) -> Bundle {
 
 fn accept(table: &WriteTable, bundle: Bundle) {
     let inner = &table.inner;
+    crate::write::table_core::compaction_update(inner, |state| {
+        state.reserve_ordinal_fixture(
+            &inner.service.config.compaction,
+            bundle.proposal.view().directories().unwrap().generation,
+        );
+        Ok(())
+    })
+    .unwrap();
     inner.checkpoint.lock().unwrap().accept_proposal(
         inner.service.config.checkpoint.retry_round_timeout,
         &inner.checkpoint_idle,

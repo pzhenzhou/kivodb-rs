@@ -141,6 +141,33 @@ fn records(ids: std::ops::Range<i64>, score: i64, docs: &[Option<Value>]) -> Rec
 }
 
 #[tokio::test]
+async fn m9_cached_footer_cold_columns() {
+    let f = Fixture::new(8209, 128 << 20).await;
+    let sql = "SELECT score FROM samples";
+    let cold = f.table.read_sample();
+    let expected = run(&f.table, sql).await.unwrap();
+    let first = f.table.read_sample();
+    assert_eq!(first.scan_files - cold.scan_files, 1);
+    eprintln!(
+        "M9 first open {} footer initializations {}",
+        first.scan_files - cold.scan_files,
+        first.scan_footer_inits - cold.scan_footer_inits
+    );
+    crate::query::cache_tests::clear_columns(&f.table.inner.service.queries).await;
+    let before = f.table.read_sample();
+    assert_eq!(run(&f.table, sql).await.unwrap(), expected);
+    let after = f.table.read_sample();
+    assert!(after.scan_opens > before.scan_opens);
+    assert_eq!(after.scan_files - before.scan_files, 1);
+    assert_eq!(after.scan_footer_inits, before.scan_footer_inits);
+    assert_eq!(after.scan_selected_files - before.scan_selected_files, 1);
+    assert_eq!(after.scan_executed_files - before.scan_executed_files, 1);
+    assert_eq!(after.scan_tasks - before.scan_tasks, 1);
+    f.repeat(sql).await;
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn m9_resolved_warm_predicate() {
     let f = Fixture::new(256, 128 << 20).await;
     f.patch(7, 42).await;
@@ -209,7 +236,11 @@ async fn m9_resolved_dynamic_paths_and_root() {
     for event in ["stream", "overlay"] {
         assert_eq!(events.iter().filter(|&&e| e == event).count(), 1);
     }
-    assert_eq!(f.table.read_sample().scan_files, before.scan_files);
+    // Forced streaming reopens the Base and patch inputs with seeded footers.
+    let after = f.table.read_sample();
+    assert_eq!(after.scan_footer_inits, before.scan_footer_inits);
+    assert_eq!(after.scan_files - before.scan_files, 2);
+    assert!(after.scan_opens - before.scan_opens >= 2);
     f.repeat(sql).await;
     f.repeat("SELECT value FROM samples WHERE id=7").await;
     f.db.close().await.unwrap();

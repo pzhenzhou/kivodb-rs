@@ -219,10 +219,10 @@ impl BaseScan {
             .input
             .get_or_try_init(|| async {
                 let pool = self.reads.registration.memory();
-                if state.footer.get().is_none()
+                if state.footer.cached.get().is_none()
                     && let Some(footer) = self.cache.footer(source, pool)?
                 {
-                    let _ = state.footer.set(Arc::new(footer));
+                    let _ = state.footer.cached.set(Arc::new(footer));
                 }
                 let charge = MemoryConsumer::new("patch segments").register(pool);
                 let opened = self

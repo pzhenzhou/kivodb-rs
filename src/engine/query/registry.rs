@@ -242,6 +242,7 @@ impl Registry {
             self.active.send_modify(|active| *active += 1);
         }
         Ok(Arc::new(Registration {
+            opened: Default::default(),
             entry,
             registry: self.clone(),
             metrics: input.metrics,
@@ -313,6 +314,7 @@ fn poisoned() -> EngineError {
 /// the entry and records the query's metrics.
 #[must_use]
 pub(crate) struct Registration {
+    opened: Mutex<std::collections::HashSet<Arc<crate::format::ObjectRef>>>,
     entry: Arc<Entry>,
     registry: Arc<Registry>,
     metrics: Arc<QueryMetrics>,
@@ -369,8 +371,32 @@ impl Registration {
         self.metrics.admitted(waited);
     }
 
-    pub(crate) fn record_scan_file(&self) {
-        self.metrics.scan_file();
+    pub(super) fn record_selected(&self, files: usize) {
+        self.metrics.record_selected(files);
+    }
+
+    pub(super) fn record_base_task(&self, first: bool) {
+        self.metrics.record_base_task(first);
+    }
+
+    pub(super) fn record_tail_task(&self) {
+        self.metrics.record_tail_task();
+    }
+
+    pub(super) fn record_footer_init(&self) {
+        self.metrics.record_footer_init();
+    }
+
+    pub(crate) fn record_scan_file(&self, object: &Arc<crate::format::ObjectRef>) {
+        // Aliases can own independent inputs for the same immutable object.
+        if self
+            .opened
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(object.clone())
+        {
+            self.metrics.scan_file();
+        }
     }
 
     pub(crate) fn record_scan_bytes(&self, bytes: u64) {

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
+use kivodb::api::IndexTracker;
 use kivodb::write::CompactionSample;
 use serde_json::{Value, json};
 
@@ -148,6 +149,15 @@ pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value 
         let mut totals = BTreeMap::from([
             ("checks".to_owned(), sample.checks),
             ("selected".to_owned(), c.selected),
+            ("selected_overlap".to_owned(), c.selected_by_reason[0]),
+            ("selected_dead_rows".to_owned(), c.selected_by_reason[1]),
+            ("selected_small_files".to_owned(), c.selected_by_reason[2]),
+            (
+                "ordinal_builds_completed".to_owned(),
+                c.ordinal_builds_completed,
+            ),
+            ("ordinal_encoded_bytes".to_owned(), c.ordinal_encoded_bytes),
+            ("ordinal_publications".to_owned(), c.ordinal_publications),
             ("no_candidate".to_owned(), c.no_candidate),
             ("builds".to_owned(), c.builds),
             ("builds_completed".to_owned(), c.builds_completed),
@@ -167,6 +177,17 @@ pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value 
         }
         totals
     }
+    let jobs = after
+        .lifecycle
+        .jobs()
+        .filter(|job| {
+            !before.lifecycle.jobs().any(|old| {
+                old.publication == job.publication
+                    && old.installed == job.installed
+                    && old.upload_attempt_bytes == job.upload_attempt_bytes
+            })
+        })
+        .collect::<Vec<_>>();
     let start = counters(before);
     let end = counters(after);
     let delta: BTreeMap<_, _> = end
@@ -179,11 +200,50 @@ pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value 
         })
         .collect();
     json!({
+        "jobs": jobs,
+        "jobs_evicted": after.lifecycle.jobs_evicted()-before.lifecycle.jobs_evicted(),
         "start": start,
         "after_drain": end,
         "through_drain": delta,
         "index_pause_lifetime_max_us": after.lifecycle.index_pause_max_us,
     })
+}
+
+/// Cumulative counters and gauges outside the measured window. The locked
+/// interval stream supplies I, Q and C at each sample.
+pub fn diagnostics(
+    table: &kivodb::write::WriteTable,
+    db: &kivodb::database::Database<kivodb::object_store::S3Store>,
+) -> Result<Value> {
+    let cache = db.cache_sample().work;
+    let read = table.read_sample();
+    let checkpoint = table.checkpoint_sample();
+    let progress = table.watermarks()?;
+    let [base, patch, delta, shard, metadata, manifest] = checkpoint.attempts_by_class;
+    if checkpoint.attempts_by_class.iter().sum::<u64>() != checkpoint.upload_attempt_bytes {
+        return Err("inconsistent checkpoint upload totals".into());
+    }
+    Ok(json!({
+        "resident_cache_bytes": cache.resident_charged_bytes,
+        "resident_indexed_bytes": cache.resident_indexed_bytes,
+        "query_retained_bytes": cache.query_retained_bytes,
+        "scan_selected_files": read.scan_selected_files,
+        "scan_executed_files": read.scan_executed_files,
+        "scan_tasks": read.scan_tasks,
+        "scan_tail_tasks": read.scan_tail_tasks,
+        "scan_footer_inits": read.scan_footer_inits,
+        "scan_files": read.scan_files,
+        "scan_opens": read.scan_opens,
+        "i_minus_q": progress.committed().csn - progress.indexed().csn,
+        "q_minus_c": progress.indexed().csn - progress.checkpointed().csn,
+        "upload_attempt_bytes": {"base":base,"patch":patch,"pk_delta":delta,"pk_shard":shard,"metadata":metadata,"manifest":manifest},
+        "queue_us": {"build":checkpoint.build_queue.as_micros(),"upload":checkpoint.upload_cpu_queue.as_micros(),"install":checkpoint.prepare_install_cpu_queue.as_micros()},
+        "compaction_queue_us": checkpoint.compaction_queue.as_micros(),
+        "physical_remap_us": checkpoint.physical_remap.as_micros(),
+        "current_cas_us": checkpoint.current_cas.as_micros(),
+        "local_switch_us": checkpoint.local_switch.as_micros(),
+        "overlay_rebase_us": checkpoint.overlay_rebase.as_micros(),
+    }))
 }
 
 pub fn persist(dir: &Path, report: &Value) -> Result<()> {

@@ -122,7 +122,14 @@ async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_poten
     let files = fixture_files(&reader, snapshot.clone()).await;
     let entries: Vec<_> = files
         .iter()
-        .map(|file| crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap())
+        .map(|file| {
+            let entry = crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap();
+            entry
+                .closing
+                .set(crate::storage::analytics::file_write::ClosingReason::EarlyFlush)
+                .unwrap();
+            entry
+        })
         .collect();
     let selected: Vec<_> = entries
         .iter()
@@ -181,7 +188,7 @@ async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_poten
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;
     config.compaction.target_rows = 8;
@@ -346,7 +353,7 @@ async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
 async fn analytics_compaction_outputs_never_cross_protected_gap() {
     use crate::checkpoint::compaction::select;
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.target_rows = 8;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -364,7 +371,14 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
     let files = fixture_files(&reader, snapshot.clone()).await;
     let entries: Vec<_> = files
         .iter()
-        .map(|file| crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap())
+        .map(|file| {
+            let entry = crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap();
+            entry
+                .closing
+                .set(crate::storage::analytics::file_write::ClosingReason::EarlyFlush)
+                .unwrap();
+            entry
+        })
         .collect();
     let middle = entries[2].clone();
     let inputs = entries
@@ -412,6 +426,10 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
     config.compaction.enabled = true;
     config.compaction.fan_in = 3;
     config.compaction.target_rows = 24576;
+    // Keep the 8,192-row pieces premature under the producer's own limits.
+    config.checkpoint.rows_per_file = 24576;
+    // Relocating 24,576 keys costs more than the smaller packing fixtures.
+    config.compaction.reference_ranges = 8192;
     config.compaction.memory_bytes = 128 << 20;
     // The existing Q admission model reserves worst-case tree copies for one
     // 8192-row revision. These are quota ceilings, not measured allocations.

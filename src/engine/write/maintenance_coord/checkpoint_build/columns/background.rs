@@ -73,6 +73,7 @@ pub(in crate::write::checkpoint_build) async fn maintain<S: DataObjects>(
     };
     let mut result = Changes::new();
     for input in inputs {
+        tokio::task::yield_now().await;
         check_compaction_enabled(table)?;
         if Instant::now() >= deadline {
             return Err(EngineError::MaintenanceDeadline {

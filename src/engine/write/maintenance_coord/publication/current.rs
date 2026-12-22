@@ -74,6 +74,8 @@ pub(super) async fn resolve(
             drop(discarded);
             return Err(error);
         }
+        let timer =
+            crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.current_cas_us);
         let outcome = remote
             .put_conditional(
                 key.clone(),
@@ -82,6 +84,7 @@ pub(super) async fn resolve(
                 deadline,
             )
             .await;
+        drop(timer);
         if let Err(source) = &outcome {
             remember_current_error(table, &pending, &key, source.clone());
         }

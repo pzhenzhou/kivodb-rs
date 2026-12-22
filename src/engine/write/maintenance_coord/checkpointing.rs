@@ -290,7 +290,11 @@ pub(super) async fn finish_cleanup(
             let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
             p.index.view.checkpoint_csn() < p.index.view.indexed_csn()
         };
-        if has_remaining {
+        let parked = compaction_work(table)?
+            .lock()
+            .map_err(|_| failed())?
+            .ready();
+        if has_remaining || parked {
             table.service.maintenance_lane.request(table);
         }
     }

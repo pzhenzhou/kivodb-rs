@@ -106,7 +106,7 @@ async fn captured_index_completes_during_publication() {
 
 // A compaction and a checkpoint of different histories share one handoff slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
+async fn physical_compaction_leaves_handoff_for_advancing_checkpoint() {
     use std::sync::atomic::Ordering;
 
     use super::analytics_checkpoint_tests::compaction_flush_values;
@@ -139,21 +139,21 @@ async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
     assert_eq!(Some(&holder.publication_id), compact.publication.as_ref());
     until(|| a.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let pool = &a.inner.service.handoff_workspace;
-    assert_eq!(pool.available_bytes().unwrap(), 0);
+    assert!(pool.available_bytes().unwrap() > 0);
     let waiter = b.publish_checkpoint().unwrap();
     assert_eq!(
         Some(&waiter.publication_id),
         checkpoint.publication.as_ref()
     );
-    until(|| pool.waiting_borrows() == 1).await;
-    drop(waiter.clone());
+    assert_eq!(waiter.wait().await.unwrap(), first);
+    assert_eq!(pool.waiting_borrows(), 0);
     let next = b.put(batch(vec![8])).await.unwrap().commit_point();
     time::timeout(Duration::from_secs(5), b.await_indexed(next.clone()))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(b.watermarks().unwrap().checkpointed().csn, 0);
-    assert_eq!(pool.available_bytes().unwrap(), 0);
+    assert_eq!(b.watermarks().unwrap().checkpointed(), first);
+    assert!(pool.available_bytes().unwrap() > 0);
     a.inner.publication_hooks.release.notify_one();
     assert_eq!(holder.wait().await.unwrap(), compact.target);
     check_installed(&a, compact.publication.as_ref());
@@ -161,7 +161,7 @@ async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
         a.read_view().unwrap().directories().unwrap().generation,
         generation + 1
     );
-    assert_eq!(waiter.wait().await.unwrap(), first);
+
     check_installed(&b, checkpoint.publication.as_ref());
     let p = b.watermarks().unwrap();
     assert_eq!(
@@ -193,7 +193,7 @@ async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
         bytes
     );
     println!(
-        "shared publications {:?} and {:?}; compaction C={} generation {}->{}; second Q advanced with handoff full; pools restored to {bytes}; close={close:?}",
+        "shared publications {:?} and {:?}; compaction C={} generation {}->{}; second C advanced before physical publication; pools restored to {bytes}; close={close:?}",
         compact.publication,
         checkpoint.publication,
         compact.target.csn,

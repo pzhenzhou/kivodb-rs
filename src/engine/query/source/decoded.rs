@@ -158,6 +158,7 @@ impl BaseScan {
         let footer = file
             .footers
             .base
+            .cached
             .get()
             .ok_or_else(|| failure::corrupt("missing block footer"))?;
         let schema = self
@@ -348,12 +349,12 @@ impl BaseScan {
 
         let input = Arc::new(OnceCell::new());
         let footer = async {
-            if file.footers.base.get().is_none() {
+            if file.footers.base.cached.get().is_none() {
                 if let Some(footer) = self
                     .cache
                     .footer(object, self.reads.registration.memory())?
                 {
-                    let _ = file.footers.base.set(Arc::new(footer));
+                    let _ = file.footers.base.cached.set(Arc::new(footer));
                 } else {
                     self.block_input(file, &input, false).await?;
                 }

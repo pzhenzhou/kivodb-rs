@@ -202,6 +202,10 @@ pub(in crate::write) struct CheckpointTimings {
     pub(in crate::write) data_encode_us: AtomicU64,
     pub(in crate::write) upload_files_us: AtomicU64,
     pub(in crate::write) freeze_us: AtomicU64,
+    pub(in crate::write) compaction_queue_us: AtomicU64,
+    pub(in crate::write) physical_remap_us: AtomicU64,
+    pub(in crate::write) current_cas_us: AtomicU64,
+    pub(in crate::write) local_switch_us: AtomicU64,
     pub(in crate::write) overlay_rebase_us: AtomicU64,
     pub(in crate::write) exact_prepare_us: AtomicU64,
     pub(in crate::write) exact_shard_upload_us: AtomicU64,
@@ -213,6 +217,15 @@ pub(in crate::write) struct CheckpointTimings {
 }
 
 impl CheckpointTimings {
+    pub(in crate::write) fn publication_times(&self) -> [u64; 3] {
+        [
+            &self.physical_remap_us,
+            &self.current_cas_us,
+            &self.local_switch_us,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
+    }
+
     pub(in crate::write) fn apply(&self, sample: &mut super::checkpoint_state::CheckpointSample) {
         sample.cut_endpoint = Duration::from_micros(self.cut_endpoint_us.load(Ordering::Relaxed));
         sample.prepare_columns =
@@ -221,6 +234,12 @@ impl CheckpointTimings {
         sample.data_encode = Duration::from_micros(self.data_encode_us.load(Ordering::Relaxed));
         sample.upload_files = Duration::from_micros(self.upload_files_us.load(Ordering::Relaxed));
         sample.freeze = Duration::from_micros(self.freeze_us.load(Ordering::Relaxed));
+        sample.compaction_queue =
+            Duration::from_micros(self.compaction_queue_us.load(Ordering::Relaxed));
+        sample.physical_remap =
+            Duration::from_micros(self.physical_remap_us.load(Ordering::Relaxed));
+        sample.current_cas = Duration::from_micros(self.current_cas_us.load(Ordering::Relaxed));
+        sample.local_switch = Duration::from_micros(self.local_switch_us.load(Ordering::Relaxed));
         sample.overlay_rebase =
             Duration::from_micros(self.overlay_rebase_us.load(Ordering::Relaxed));
         sample.exact_prepare = Duration::from_micros(self.exact_prepare_us.load(Ordering::Relaxed));
@@ -575,6 +594,7 @@ pub(in crate::write) struct Accepted {
     pub(in crate::write) lease: Mutex<Lease>,
     pub(in crate::write) bytes: AtomicU64,
     pub(in crate::write) q_workspace: AtomicU64,
+    pub(in crate::write) remap: u64,
     pub(in crate::write) accepted: Instant,
     pub(in crate::write) wal_started: Arc<AtomicBool>,
 }
@@ -660,6 +680,7 @@ impl Drop for Accepted {
             gate.pending.remove(operation);
         }
         gate.accepted -= 1;
+        gate.pending_remap -= self.remap;
         gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
         drop(gate);
         #[cfg(test)]
@@ -780,7 +801,7 @@ pub(in crate::write) fn request_maintenance(
         csn: p.runs.committed_csn(),
     };
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    m.request_drive(point.csn, Instant::now());
+    m.request_drain(p.index.view.checkpoint_csn(), point.csn, Instant::now());
     drop(m);
     drop(p);
     table.service.maintenance_lane.request(table);

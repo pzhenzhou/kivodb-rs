@@ -80,6 +80,8 @@ impl WriteTable {
                 pending: HashMap::new(),
                 accepted: 0,
                 pending_bytes: 0,
+                pending_remap: 0,
+                suffix: Default::default(),
             }),
             publication: Mutex::new(PublicationState {
                 runs,

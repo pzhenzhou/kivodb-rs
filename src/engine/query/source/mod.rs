@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -111,18 +111,25 @@ pub(super) struct FileScan {
 }
 
 #[derive(Default)]
+struct ObjectInput {
+    cached: OnceCell<Arc<CachedFooter>>,
+    opened: OnceLock<()>,
+}
+
+#[derive(Default)]
 struct PatchInput {
-    footer: OnceCell<Arc<CachedFooter>>,
+    footer: ObjectInput,
     input: OnceCell<VortexFile>,
 }
 
 #[derive(Default)]
 struct FileFooters {
+    executed: OnceLock<()>,
     packs: std::sync::OnceLock<Box<[PatchInput]>>,
-    base: OnceCell<Arc<CachedFooter>>,
-    fixed: OnceCell<Arc<CachedFooter>>,
+    base: ObjectInput,
+    fixed: ObjectInput,
     fixed_input: OnceCell<VortexFile>,
-    dynamic: OnceCell<Arc<CachedFooter>>,
+    dynamic: ObjectInput,
     sparse: OnceCell<Arc<columns::SparseInput>>,
 }
 
@@ -135,6 +142,12 @@ struct PreparedRows {
 }
 
 impl FileScan {
+    pub(super) fn start(&self, reads: &QueryReads) {
+        reads
+            .registration
+            .record_base_task(self.footers.executed.set(()).is_ok());
+    }
+
     pub(super) fn new(visibility: FileVisibility) -> Self {
         Self {
             visibility,
@@ -449,11 +462,12 @@ impl BaseScan {
     async fn open_object(
         &self,
         object: &Arc<crate::format::ObjectRef>,
-        footer: &OnceCell<Arc<CachedFooter>>,
+        input: &ObjectInput,
         charge: Arc<MemoryReservation>,
     ) -> Result<VortexFile, EngineError> {
         self.reads.registration.record_scan_open();
-        let footer = footer
+        let footer = input
+            .cached
             .get_or_try_init(|| async {
                 let cached = self
                     .cache
@@ -478,7 +492,7 @@ impl BaseScan {
                         })
                     })
                     .await?;
-                self.reads.registration.record_scan_file();
+                self.reads.registration.record_footer_init();
                 Ok::<_, EngineError>(Arc::new(cached))
             })
             .await?;
@@ -492,6 +506,9 @@ impl BaseScan {
             .open_read(direct.clone())
             .await
             .map_err(from_vortex)?;
+        if input.opened.set(()).is_ok() {
+            self.reads.registration.record_scan_file(object);
+        }
         let segments = FileSegments::for_footer(
             self.cache.file(object.clone()),
             opened.segment_source(),

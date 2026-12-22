@@ -102,14 +102,18 @@ async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
         .unwrap();
     let id = events(&db).await;
     let w = db.writer(&id).unwrap();
-    let keys = (0..65).collect::<Vec<_>>();
-    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 65]))))
-        .await
-        .unwrap();
+    let keys = (0..128).collect::<Vec<_>>();
+    w.put(Put::new(cols(
+        &keys,
+        Some(&keys),
+        Some(&[Some("old"); 128]),
+    )))
+    .await
+    .unwrap();
     checkpoint(&w).await;
-    // Retire a sentinel so the remapping test has genuine purge debt.
+    // Retire half the input to fund relocation of the 64 live keys.
     w.delete(Delete {
-        keys: cols(&[64], None, None),
+        keys: cols(&keys[64..], None, None),
         timeout: None,
     })
     .await
@@ -575,6 +579,8 @@ async fn multi_split_reversed_assignment_reads_only_the_missing_sibling() {
 async fn compaction_streams_and_remaps_multi_column_assignments() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
+    // Exercise streaming a large live set for a small dead fraction.
+    c.compaction.reference_ranges = 4096;
     c.compaction.deleted_percent = 1;
     c.checkpoint.rows_per_file = 16384;
     c.checkpoint.memory_bytes = 64 << 20;
@@ -843,14 +849,18 @@ async fn queued_build_yields_when_a_second_batch_arrives() {
         .unwrap();
     let id = events(&db).await;
     let w = db.writer(&id).unwrap();
-    let keys = (0..65).collect::<Vec<_>>();
-    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 65]))))
-        .await
-        .unwrap();
+    let keys = (0..128).collect::<Vec<_>>();
+    w.put(Put::new(cols(
+        &keys,
+        Some(&keys),
+        Some(&[Some("old"); 128]),
+    )))
+    .await
+    .unwrap();
     checkpoint(&w).await;
-    // Retire a sentinel so the remapping test has genuine purge debt.
+    // Retire half the input to fund relocation of the 64 live keys.
     w.delete(Delete {
-        keys: cols(&[64], None, None),
+        keys: cols(&keys[64..], None, None),
         timeout: None,
     })
     .await

@@ -155,6 +155,7 @@ struct FileDigest {
 /// A completed local artifact. The last source or transport owner removes the file.
 #[must_use]
 pub struct EncodedFile {
+    pub(crate) closing: Option<ClosingReason>,
     pub(crate) dynamic_stats: Option<Vec<u8>>,
     pub(crate) dynamic_layout: Option<arrow_schema::DataType>,
     path: PathBuf,
@@ -163,6 +164,18 @@ pub struct EncodedFile {
     lease: Arc<Lease>,
     registry: Arc<Registry>,
 }
+/// Local writer evidence. A recovered descriptor cannot prove an early flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosingReason {
+    EarlyFlush,
+    RowLimit,
+    MaterializeLimit,
+    CanonicalByteLimit,
+    EncodedByteLimit,
+    SplitConstraint,
+    Unknown,
+}
+
 impl EncodedFile {
     /// Local path of the file. The file stays until the last owner drops this value.
     pub fn path(&self) -> &Path {
@@ -286,6 +299,8 @@ pub(crate) struct UploadStats {
     pub bytes: u64,
     pub read_bytes: u64,
     pub attempt_bytes: u64,
+    // Base, patch, PK delta, PK shard, other metadata.
+    pub attempts_by_class: [u64; 5],
     pub admission_wait_us: u64,
     pub data_files: u64,
     pub shredded_data_files: u64,
@@ -690,3 +705,9 @@ mod tests;
 mod encode;
 pub(crate) use encode::{RewritePolicy, admits};
 mod upload;
+
+#[derive(Clone, Copy)]
+pub(crate) enum DataRole {
+    Base,
+    Patch,
+}

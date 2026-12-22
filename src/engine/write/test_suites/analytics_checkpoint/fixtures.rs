@@ -463,7 +463,14 @@ pub(super) fn three_file_plan(table: &WriteTable, files: &[FileState]) -> Candid
     assert_eq!(files.len(), 3);
     let entries: Vec<_> = files
         .iter()
-        .map(|f| catalog::entry(f.clone(), None).unwrap())
+        .map(|f| {
+            let entry = catalog::entry(f.clone(), None).unwrap();
+            entry
+                .closing
+                .set(crate::storage::analytics::file_write::ClosingReason::EarlyFlush)
+                .unwrap();
+            entry
+        })
         .collect();
     let cfg = table.compaction_config();
     select::evaluate(entries.clone(), &entries, &cfg, cfg.fan_in, false)

@@ -487,6 +487,8 @@ pub(super) async fn staged<O: MetadataObjects + DataObjects>(
 ) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut c = config(&dir, profile);
+    // Price repeated scans of the partially deleted files at the first rewrite.
+    c.compaction.reference_ranges = 128;
     if name == Table::Telemetry {
         c.query.operator_min_bytes = 1 << 20;
     }

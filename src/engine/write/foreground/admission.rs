@@ -71,6 +71,7 @@ struct PreparedSubmit {
     raw_bytes: u64,
     bytes: u64,
     q_work: u64,
+    remap: u64,
     claims: Vec<Claim>,
 }
 
@@ -233,7 +234,19 @@ impl WriteTable {
             global,
             history,
         ];
+        // Assignments use only submitted columns. A materialized update
+        // becomes a Put and can add only one mask bit per input row.
+        let remap = if kind == Some(crate::write::mutation::Kind::Update) {
+            crate::index::snapshot::FileOverlay::suffix_reservation(
+                records.num_rows() as u64,
+                records.num_columns() as u64,
+                shape.expanded.saturating_add(retained),
+            )
+        } else {
+            crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64)
+        };
         Ok(PreparedSubmit {
+            remap,
             columns,
             raw_bytes: retained,
             bytes,
@@ -258,7 +271,15 @@ impl WriteTable {
                 .service
                 .resources
                 .reserve(&mut resources, prepared.claims, "submit")?;
+        drop(resources);
         let (completion, receiver) = watch::channel(None);
+        match reserve_suffix(&mut gate, prepared.remap) {
+            Ok(None) => {}
+            blocked => {
+                drop(gate);
+                return Err(blocked.err().unwrap_or_else(suffix_backlog));
+            }
+        }
         gate.accepted += 1;
         gate.pending_bytes += prepared.bytes;
         let accepted = Arc::new(Accepted {
@@ -267,12 +288,12 @@ impl WriteTable {
             completion,
             lease: Mutex::new(lease),
             bytes: AtomicU64::new(prepared.bytes),
+            remap: prepared.remap,
             q_workspace: AtomicU64::new(prepared.q_work),
             accepted: Instant::now(),
             wal_started: Arc::new(AtomicBool::new(false)),
         });
         drop(gate);
-        drop(resources);
         self.finish_submit(
             accepted,
             receiver,
@@ -289,6 +310,7 @@ impl WriteTable {
         kind: Option<crate::write::mutation::Kind>,
         timeout: Option<Duration>,
     ) -> Result<PendingWrite, EngineError> {
+        let started = Instant::now();
         let effective_timeout =
             timeout.unwrap_or(self.inner.service.config.write.admission_timeout);
         if effective_timeout.is_zero() {
@@ -320,25 +342,41 @@ impl WriteTable {
                 waiter.acquire().await?
             }
         };
-        let (accepted, receiver) = {
-            let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
-            check_available(&self.inner, &gate)?;
-            self.inner.service.admission.check()?;
-            self.admit_backlog(&gate, prepared.bytes)?;
-            let (completion, receiver) = watch::channel(None);
-            gate.accepted += 1;
-            gate.pending_bytes += prepared.bytes;
-            let accepted = Arc::new(Accepted {
-                table: self.inner.clone(),
-                operation: OnceLock::new(),
-                completion,
-                lease: Mutex::new(lease),
-                bytes: AtomicU64::new(prepared.bytes),
-                q_workspace: AtomicU64::new(prepared.q_work),
-                accepted: Instant::now(),
-                wal_started: Arc::new(AtomicBool::new(false)),
-            });
-            (accepted, receiver)
+        let (accepted, receiver) = loop {
+            let mut retired = {
+                let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+                check_available(&self.inner, &gate)?;
+                self.inner.service.admission.check()?;
+                self.admit_backlog(&gate, prepared.bytes)?;
+                if let Some(retired) = reserve_suffix(&mut gate, prepared.remap)? {
+                    retired
+                } else {
+                    let (completion, receiver) = watch::channel(None);
+                    gate.accepted += 1;
+                    gate.pending_bytes += prepared.bytes;
+                    let accepted = Arc::new(Accepted {
+                        table: self.inner.clone(),
+                        operation: OnceLock::new(),
+                        completion,
+                        lease: Mutex::new(lease),
+                        bytes: AtomicU64::new(prepared.bytes),
+                        remap: prepared.remap,
+                        q_workspace: AtomicU64::new(prepared.q_work),
+                        accepted: Instant::now(),
+                        wal_started: Arc::new(AtomicBool::new(false)),
+                    });
+                    break (accepted, receiver);
+                }
+            };
+            // The write-credit lease bounds waiters. No table lock or
+            // operation ID is held while accepted indexing drains.
+            let remaining = effective_timeout.saturating_sub(started.elapsed());
+            if tokio::time::timeout(remaining, retired.changed())
+                .await
+                .is_err()
+            {
+                return Err(suffix_backlog());
+            }
         };
         self.finish_submit(
             accepted,
@@ -412,4 +450,30 @@ impl WriteTable {
             completion: receiver,
         })
     }
+}
+
+fn suffix_backlog() -> EngineError {
+    EngineError::Backlog {
+        reason: "physical install suffix",
+    }
+}
+
+fn reserve_suffix(
+    gate: &mut super::table_core::Gate,
+    bytes: u64,
+) -> Result<Option<watch::Receiver<()>>, EngineError> {
+    use std::sync::atomic::Ordering;
+    let next = gate.pending_remap.checked_add(bytes).ok_or_else(failed)?;
+    if let Some(suffix) = gate.suffix.upgrade()
+        && suffix
+            .remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_sub(bytes)
+            })
+            .is_err()
+    {
+        return Ok(Some(suffix.retired.subscribe()));
+    }
+    gate.pending_remap = next;
+    Ok(None)
 }
