@@ -144,11 +144,14 @@ impl QueryCpuSlots {
             });
             receiver
         };
+        let start = Instant::now();
         let permit = tokio::select! {
             biased;
-            () = registration.cancelled() => return Err(registration.stop_reason()),
-            granted = receiver => granted.map_err(|_| poisoned())?,
+            () = registration.cancelled() => Err(registration.stop_reason()),
+            granted = receiver => granted.map_err(|_| poisoned()),
         };
+        registration.record_slot_wait(start.elapsed());
+        let permit = permit?;
         Ok(CpuTurn {
             registration: registration.clone(),
             started: Instant::now(),

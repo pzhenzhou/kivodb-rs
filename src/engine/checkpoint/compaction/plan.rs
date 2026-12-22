@@ -90,11 +90,10 @@ impl Eq for PlanIdentity {}
 impl PlanIdentity {
     fn matches(&self, layout: &[Arc<Entry>]) -> bool {
         self.layout.len() == layout.len()
-            && self
-                .layout
-                .iter()
-                .zip(layout)
-                .all(|(a, b)| a.same_layout(b))
+            && self.layout.iter().zip(layout).all(|(a, b)| {
+                a.same_layout(b)
+                    && (!self.inputs.contains(&a.key) || a.state.patches() == b.state.patches())
+            })
     }
 
     pub(crate) fn bytes(&self) -> u64 {

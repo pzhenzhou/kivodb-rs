@@ -53,7 +53,7 @@ mod sizing;
 pub(super) use pushdown::Pushdown;
 
 use super::access::{FileProjection, ProjectionSlot};
-use super::cache::{CachedFooter, FileDeletions, FileSegments, ReadCache};
+use super::cache::{CachedFooter, FileDeletions, FileSegments, InitialSegments, ReadCache};
 use super::dynamic::extract::{self as dynamic_extract, ColumnExtraction, VirtualDynamicColumn};
 use super::error::{from_datafusion, from_vortex, to_datafusion};
 mod executor;
@@ -68,17 +68,22 @@ use crate::storage::segment_checksum;
 /// at multiples of 8192 rows, and a default file has at most 16384 rows.
 const TASK_SPLITS: usize = 2;
 
-/// Schema inference retains only the default Arrow plugins. The temporary
-/// Vortex session, including its runtime, never escapes initialization.
+/// The metadata reader needs array kernels and codecs only. It cannot spawn
+/// work, open files or retain a query's executor across requests.
 pub(super) struct SchemaInference {
     arrow: ArrowSession,
+    metadata: VortexSession,
 }
 
 impl Default for SchemaInference {
     fn default() -> Self {
         let defaults = VortexSession::default();
+        let metadata = vortex::array::array_session();
+        vortex::arrow::initialize(&metadata);
+        vortex::file::register_default_encodings(&metadata);
         Self {
             arrow: defaults.arrow().clone(),
+            metadata,
         }
     }
 }
@@ -472,17 +477,28 @@ impl BaseScan {
                 let cached = self
                     .cache
                     .open_footer(object, &self.reads.registration, || async {
+                        let initial = Arc::new(InitialSegments::new(charge.new_empty()));
                         let opened = self
                             .executor
                             .session()
                             .open_options()
                             .with_file_size(object.length())
+                            .with_segment_cache(initial.clone())
                             .open_read(FileReader::new(object.clone(), self.reads.clone()))
                             .await
                             .map_err(from_vortex)?;
                         let checksums = segment_checksum::checksums(&opened).map_err(|error| {
                             failure::corrupt(format!("data object {}: {error}", object.key()))
                         })?;
+                        self.cache
+                            .admit_initial(
+                                &initial,
+                                object,
+                                opened.footer(),
+                                &checksums,
+                                &self.reads,
+                            )
+                            .map_err(from_vortex)?;
                         Ok(CachedFooter {
                             bytes: 0,
                             pins: None,

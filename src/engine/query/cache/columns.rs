@@ -72,16 +72,24 @@ impl ColumnCache {
         })
     }
 
-    /// Callers deduplicate aliases, then complete their own fills before joining waiters.
+    #[cfg(test)]
     pub(in crate::query) fn acquire(
         self: &Arc<Self>,
         key: &ColumnKey,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<Option<ColumnRead>, EngineError> {
+        self.acquire_shared(Arc::new(key.clone()), pool)
+    }
+
+    /// Callers deduplicate aliases and complete owned fills before joining waiters.
+    pub(in crate::query) fn acquire_shared(
+        self: &Arc<Self>,
+        key: Arc<ColumnKey>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<ColumnRead>, EngineError> {
         if self.entry_limit == 0 || self.store.tiers().is_none() {
             return Ok(None);
         }
-        let key = Arc::new(key.clone());
         let stored = CacheKey::Column(key.clone());
         if stored.weight() >= self.entry_limit {
             return Ok(None);

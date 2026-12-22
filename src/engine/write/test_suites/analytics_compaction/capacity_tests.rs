@@ -380,6 +380,23 @@ async fn m9_drain_advances_during_construction_and_revalidates_parked_work() {
         table.request_maintenance().unwrap();
         maintenance::turn(&table.inner).await;
         assert_eq!(table.maintenance_sample().compaction.checks, sample.checks);
+        if patch {
+            // The patch invalidated the parked rewrite. The same four files
+            // must still be eligible when the next build reads the new patch.
+            rows.release.add_permits(4);
+            let retry = table.request_compaction().unwrap().wait().await.unwrap();
+            assert!(
+                retry.compaction.is_some(),
+                "patch-only checkpoint suppressed retry: {:?}",
+                table.maintenance_sample().compaction
+            );
+            assert_eq!(sample.no_benefit_entries, 0);
+            table.publish_checkpoint().unwrap().wait().await.unwrap();
+            assert_eq!(
+                table.maintenance_sample().compaction.lifecycle.publications,
+                1
+            );
+        }
         table.inner.release_maintenance();
         table.close().await.unwrap();
     }

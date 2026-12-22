@@ -269,17 +269,45 @@ impl BaseScan {
         target: &DataType,
         work: &MemoryReservation,
     ) -> Result<ArrayRef, EngineError> {
+        let mut fields = self
+            .stream_fields(
+                opened,
+                &[(read, target)],
+                ids,
+                work,
+                #[cfg(test)]
+                None,
+            )
+            .await?;
+        fields
+            .pop()
+            .ok_or_else(|| failure::corrupt("missing selected column"))
+    }
+
+    pub(super) async fn stream_fields(
+        &self,
+        opened: &VortexFile,
+        fields: &[(&FieldRead, &DataType)],
+        ids: Vec<u64>,
+        work: &MemoryReservation,
+        #[cfg(test)] history: Option<&crate::common::identity::TableHistory>,
+    ) -> Result<Vec<ArrayRef>, EngineError> {
         let expected = ids.len();
+        let projection = pack(
+            fields
+                .iter()
+                .map(|(f, _)| (f.field.name().as_str(), f.expr.clone())),
+            Nullability::NonNullable,
+        );
+        #[cfg(test)]
+        if let Some(history) = history {
+            crate::query::dynamic::probe::physical_projection(history, &projection);
+        }
         let selection = StrictSortedBuffer::try_new(Buffer::from(ids)).map_err(failure::corrupt)?;
         let mut stream = opened
             .scan()
             .map_err(from_vortex)?
-            .with_projection(
-                read.expr
-                    .clone()
-                    .bind(opened.dtype())
-                    .map_err(from_vortex)?,
-            )
+            .with_projection(projection.bind(opened.dtype()).map_err(from_vortex)?)
             .with_row_indices(selection)
             .with_ordered(true)
             .with_concurrency(1)
@@ -288,12 +316,15 @@ impl BaseScan {
             })
             .into_array_stream()
             .map_err(from_vortex)?;
-        let mut chunks = Vec::new();
+        let mut parts = vec![Vec::new(); fields.len()];
         let mut rows = 0;
         let provenance = memory::provenance(self.reads.registration.memory());
         while let Some(chunk) = stream.next().await {
-            let input = chunk.map_err(from_vortex)?;
-            let count = input.len();
+            if self.reads.registration.is_cancelled() {
+                return Err(self.reads.registration.stop_reason());
+            }
+            let chunk = chunk.map_err(from_vortex)?;
+            let count = chunk.len();
             if count == 0 {
                 continue;
             }
@@ -301,35 +332,59 @@ impl BaseScan {
             if rows > expected {
                 return Err(failure::corrupt("long selected read"));
             }
-            let stage = work.new_empty();
-            stage
-                .try_grow(metadata_space(read.field.data_type(), count))
-                .map_err(from_datafusion)?;
             let mut ctx = self.executor.session().create_execution_ctx();
-            let session = self.executor.session();
-            let bytes = sizing::exact_payload(&input, read.field.data_type(), session, &mut ctx)?
-                .ok_or(EngineError::ResourceExhausted {
-                resource: "selected column conversion",
-            })?;
-            stage
-                .try_grow(bytes.saturating_mul(4))
-                .map_err(from_datafusion)?;
-            let array = session
-                .arrow()
-                .execute_arrow(input, Some(&read.field), &mut ctx)
+            let record = chunk
+                .execute::<StructArray>(&mut ctx)
                 .map_err(from_vortex)?;
-            chunks.push(super::materialize::exported(
-                array,
-                read,
-                target,
-                work,
-                &self.cache,
-                provenance.as_ref(),
-            )?);
+            if record.iter_unmasked_fields().count() != fields.len() {
+                return Err(failure::corrupt("selected projection width"));
+            }
+            for (((read, target), input), chunks) in fields
+                .iter()
+                .zip(record.iter_unmasked_fields())
+                .zip(&mut parts)
+            {
+                let stage = work.new_empty();
+                stage
+                    .try_grow(metadata_space(read.field.data_type(), count))
+                    .map_err(from_datafusion)?;
+                let session = self.executor.session();
+                let bytes =
+                    sizing::exact_payload(input, read.field.data_type(), session, &mut ctx)?
+                        .ok_or(EngineError::ResourceExhausted {
+                            resource: "selected column conversion",
+                        })?;
+                stage
+                    .try_grow(bytes.saturating_mul(4))
+                    .map_err(from_datafusion)?;
+                let array = session
+                    .arrow()
+                    .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
+                    .map_err(from_vortex)?;
+                chunks.push(super::materialize::exported(
+                    array,
+                    read,
+                    target,
+                    work,
+                    &self.cache,
+                    provenance.as_ref(),
+                )?);
+            }
         }
         if rows != expected {
             return Err(failure::corrupt("short selected read"));
         }
+        parts
+            .into_iter()
+            .map(|chunks| Self::combine(chunks, work, provenance.as_ref()))
+            .collect()
+    }
+
+    fn combine(
+        mut chunks: Vec<ArrayRef>,
+        work: &MemoryReservation,
+        provenance: Option<&Arc<crate::storage::Provenance>>,
+    ) -> Result<ArrayRef, EngineError> {
         if chunks.len() == 1 {
             return Ok(chunks.pop().unwrap());
         }
@@ -342,7 +397,7 @@ impl BaseScan {
             .map_err(from_datafusion)?;
         let arrays = chunks.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
         let output = arrow_select::concat::concat(&arrays).map_err(failure::corrupt)?;
-        super::selection::own(output, charge, provenance.as_ref())
+        super::selection::own(output, charge, provenance)
     }
 }
 

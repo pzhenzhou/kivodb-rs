@@ -35,8 +35,10 @@ mod exact_tests;
 mod fill;
 mod load;
 mod materialize;
+mod narrow;
 mod resolved;
 mod selection;
+mod zones;
 #[derive(Clone)]
 struct FieldRead {
     expr: Expression,
@@ -374,7 +376,7 @@ impl BaseScan {
             return Ok(None);
         }
         let inputs = filter.inputs();
-        let predicate = slots.iter().map(|slot| inputs.contains(slot)).collect();
+        let predicate: Vec<bool> = slots.iter().map(|slot| inputs.contains(slot)).collect();
         if let Some((ids, charge)) = &exact {
             Self::validate_exact(&visible, ids.as_ref(), charge)?;
         }
@@ -394,7 +396,18 @@ impl BaseScan {
             );
         }
 
+        let excluded = if exact.is_none()
+            && filter.has_row_filter()
+            && rows.end - rows.start > WINDOW as u64
+        {
+            self.excluded_blocks(file, filter, options, &plan).await
+        } else {
+            Vec::new()
+        };
         let cursor = Cursor {
+            phases: load::PhasePlan::build(&reads, &predicate),
+            clean_block: false,
+            excluded,
             sparse_blocks: Default::default(),
             resolved: vec![None; reads.len()],
             file: file.clone(),
@@ -466,6 +479,9 @@ impl BaseScan {
 
 /// A cursor owns only the current block's leases and the file-scoped input state.
 struct Cursor {
+    phases: [load::PhasePlan; 2],
+    clean_block: bool,
+    excluded: Vec<bool>,
     resolved: Vec<Option<FieldRead>>,
     sparse_blocks: std::collections::BTreeMap<u64, Arc<super::columns::SparseInput>>,
     file: FileScan,
@@ -584,7 +600,6 @@ impl BaseScan {
         cursor: &Cursor,
         i: usize,
         range: &Range<usize>,
-        selected: Option<&selection::Selection>,
         work: &MemoryReservation,
     ) -> Result<ArrayRef, EngineError> {
         #[cfg(test)]
@@ -611,22 +626,12 @@ impl BaseScan {
         };
         let scratch = work.new_empty();
         scratch.try_grow(range.len() * 8).map_err(from_datafusion)?;
-        let (ids, target) = match selected {
-            Some(sel) => (
-                sel.ordinals(range.start).collect(),
-                cursor.output.field(i).data_type(),
-            ),
-            None => (
-                (range.start as u64..range.end as u64).collect(),
-                read.predicate_type(),
-            ),
-        };
-        let ids: Vec<u64> = ids;
-        let ids = ids
-            .into_iter()
-            .map(|id| origin + id % WINDOW as u64)
+        let ids = range
+            .clone()
+            .map(|id| origin + (id % WINDOW) as u64)
             .collect();
-        self.stream_field(opened, read, ids, target, &scratch).await
+        self.stream_field(opened, read, ids, read.predicate_type(), &scratch)
+            .await
     }
 
     async fn next_block(&self, cursor: &mut Cursor) -> Result<Option<OutputBlock>, EngineError> {
@@ -636,6 +641,10 @@ impl BaseScan {
         let end = (origin + WINDOW).min(cursor.rows.end as usize);
         let range = start..end;
         cursor.rows.start = end as u64;
+        if cursor.excluded.get(block) == Some(&true) {
+            self.cache.observations().record_skipped_block();
+            return Ok(None);
+        }
         let work = cursor.plan.new_empty();
         work.try_grow(cursor.filter.mask_bytes(range.len()) + WINDOW / 2 + 512)
             .map_err(from_datafusion)?;
@@ -661,6 +670,14 @@ impl BaseScan {
         for read in &mut cursor.reads {
             read.key.block = block as u64;
         }
+        let patches = cursor.file.visibility.file().patches();
+        cursor.clean_block = patches
+            .legacy(crate::format::LegacyPatch::Dynamic)
+            .is_none()
+            && !cursor
+                .reads
+                .iter()
+                .any(|read| patches.block(read.key.field, block as u64).is_some());
         let mut ready = vec![None; cursor.reads.len()];
         self.phase(cursor, &mut ready, ColumnPhase::Predicate)
             .await?;
@@ -734,6 +751,12 @@ impl BaseScan {
         let provenance = cursor.provenance.as_ref();
         let selected =
             selection::Selection::output(keep, cursor.remaining, work, cursor.output.fields())?;
+        let mut streamed = if windows.columns.iter().any(Option::is_none) {
+            self.stream_output(cursor, block, r.start, &selected)
+                .await?
+        } else {
+            Vec::new()
+        };
         let mut arrays = Vec::with_capacity(cursor.output.fields().len());
         for (i, field) in cursor.output.fields().iter().enumerate() {
             let array = if let Some(column) = &windows.columns[i] {
@@ -747,7 +770,9 @@ impl BaseScan {
                     provenance,
                 )?
             } else {
-                self.unresolved(cursor, i, r, Some(&selected), work).await?
+                streamed[i]
+                    .take()
+                    .ok_or_else(|| failure::corrupt("missing streamed output column"))?
             };
             arrays.push(cursor.overlay(i, array, r, Some(&selected), work)?);
         }
@@ -779,7 +804,7 @@ impl BaseScan {
                     ColumnPhase::Predicate,
                 )?
             } else {
-                self.unresolved(cursor, i, rows, None, charge).await?
+                self.unresolved(cursor, i, rows, charge).await?
             };
             arrays[i] = Some(cursor.overlay(i, value, rows, None, charge)?);
         }

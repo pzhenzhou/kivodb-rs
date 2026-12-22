@@ -955,3 +955,6 @@ async fn projected_row_index_survives_selection_ranges_splits_and_filters() {
     assert_eq!(actual.len(), expected.len());
     assert_eq!(actual, expected);
 }
+
+#[path = "decoded/zoned_tests.rs"]
+mod zoned_tests;

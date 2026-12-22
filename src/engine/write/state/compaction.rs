@@ -597,17 +597,19 @@ impl State {
         }
         match catalog {
             Some(Ok(catalog)) => {
+                let retired = !self.invalidate(catalog, config).is_empty();
                 if self
                     .catalog
                     .as_ref()
                     .is_none_or(|old| old.layout != catalog.layout)
                 {
-                    self.invalidate(catalog, config);
                     if flushed {
                         self.last_flush = Instant::now();
                     }
                     self.dirty = catalog.due(config, self.threshold(config, Instant::now()));
                     self.exhausted = None;
+                } else if retired {
+                    self.dirty = true;
                 }
                 self.ordinal_retry = None;
                 self.dirty |= catalog.ordinal_due;

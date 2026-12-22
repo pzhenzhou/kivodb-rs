@@ -10,6 +10,7 @@ mod entry;
 mod flight;
 mod metadata;
 pub(in crate::query) mod observation;
+pub(in crate::query) use delivery::{InitialSegments, ResidentSegments};
 mod verified;
 pub use crate::query::sample::CacheWorkSample;
 use crate::query::sample::ReadOwner;

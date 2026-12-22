@@ -12,7 +12,7 @@ struct State {
     refuse_resolution: bool,
     sparse_work: Vec<&'static str>,
     column_work: (Vec<usize>, usize),
-    unknown_exact_size: bool,
+    unknown_exact_sizes: usize,
     physical_projections: Vec<String>,
     output_gate: Option<Arc<OutputGate>>,
     view_routes: Vec<bool>,
@@ -75,13 +75,13 @@ impl Trace {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().sparse_work)
     }
 
-    pub(crate) fn unknown_exact_size_once(&self) {
+    pub(crate) fn refuse_column_sizes(&self, count: usize) {
         TRACES
             .lock()
             .unwrap()
             .get_mut(&self.0)
             .unwrap()
-            .unknown_exact_size = true;
+            .unknown_exact_sizes = count;
     }
 
     pub(crate) fn physical_projections(&self) -> Vec<String> {
@@ -169,7 +169,14 @@ pub(in crate::query) fn unknown_exact_size(history: &TableHistory) -> bool {
         .lock()
         .unwrap()
         .get_mut(&history.history_id)
-        .is_some_and(|state| std::mem::take(&mut state.unknown_exact_size))
+        .is_some_and(|state| {
+            let remaining = &mut state.unknown_exact_sizes;
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+            true
+        })
 }
 
 pub(in crate::query) fn fixed_projection(history: &TableHistory, rows: usize) {

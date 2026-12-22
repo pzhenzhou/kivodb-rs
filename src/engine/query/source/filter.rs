@@ -10,6 +10,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
 use datafusion::physical_expr::{PhysicalExpr, utils};
+use vortex::array::expr::{self, Expression, transform};
+use vortex::session::VortexSession;
+use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 
 use super::predicate::Backend;
 use crate::domain::error::EngineError;
@@ -85,6 +88,7 @@ pub(in crate::query) struct ScanFilter {
     pub(in crate::query) has_residual: bool,
     real_stage: Option<FilterStage>,
     virtual_stage: Option<FilterStage>,
+    zones: std::sync::OnceLock<Vec<(usize, Expression)>>,
 }
 
 impl ScanFilter {
@@ -166,7 +170,43 @@ impl ScanFilter {
             has_residual,
             real_stage,
             virtual_stage,
+            zones: Default::default(),
         }
+    }
+
+    /// Group only single-column conjuncts. StructReader leaves multi-field
+    /// expressions unchanged. Keep OR and NOT intact inside each conjunct.
+    pub(super) fn zone_filters(&self, session: &VortexSession) -> &[(usize, Expression)] {
+        self.zones.get_or_init(|| {
+            let Some(stage) = &self.real_stage else {
+                return Vec::new();
+            };
+            let converter = DefaultExpressionConverter::new(session.clone());
+            let mut filters = std::collections::BTreeMap::new();
+            for part in utils::split_conjunction(&stage.expr) {
+                if !predicate::eligible(part, &stage.schema, &stage.schema, Backend::Vortex) {
+                    continue;
+                }
+                let columns = utils::collect_columns(part);
+                if columns.len() != 1 {
+                    continue;
+                }
+                let Some(column) = columns.iter().next() else {
+                    continue;
+                };
+                let Ok(Some(filter)) = converter.try_convert(part, &stage.schema) else {
+                    continue;
+                };
+                let scalar = transform::replace(filter, &expr::col(column.name()), expr::root());
+                let index = stage.real_cols[column.index()];
+                let merged = match filters.remove(&index) {
+                    Some(other) => expr::and(other, scalar),
+                    None => scalar,
+                };
+                filters.insert(index, merged);
+            }
+            filters.into_iter().collect()
+        })
     }
 
     pub(in crate::query) fn base_mask(

@@ -870,10 +870,9 @@ async fn exact_rows_decode_only_missing_physical_fields() {
         let projections = trace.physical_projections();
         assert_eq!(rows_matrix(&actual), expected);
         assert_eq!(table.read_sample().scan_opens - before.scan_opens, 1);
-        assert_eq!(
-            db.cache_sample().work.fill_rows[2] - cache.fill_rows[2],
-            8704
-        );
+        let after = db.cache_sample().work;
+        assert_eq!(after.fill_rows[2] - cache.fill_rows[2], 8704);
+        assert_eq!(after.packed_scans, cache.packed_scans);
         assert!(!projections.is_empty());
         let physical = |name: &str| {
             let field = table
@@ -898,7 +897,7 @@ async fn exact_rows_decode_only_missing_physical_fields() {
         run(&table, &format!("SELECT {warm} FROM samples"))
             .await
             .unwrap();
-        trace.unknown_exact_size_once();
+        trace.refuse_column_sizes(1);
         let before = table.read_sample();
         let retried = run(&table, sql).await.unwrap();
         assert_eq!(rows_matrix(&retried), expected);
@@ -907,6 +906,8 @@ async fn exact_rows_decode_only_missing_physical_fields() {
         assert_eq!(table.inner.service.queries.memory().reserved(), 0);
         if warm == "id" {
             crate::query::cache_tests::clear_columns(&table.inner.service.queries).await;
+            // Populate id explicitly because pruning now skips the first block.
+            run(&table, "SELECT id FROM samples").await.unwrap();
             // Only the second block has a surviving row for the output fill.
             for _ in 0..3 {
                 run(&table, "SELECT value FROM samples WHERE id >= 8192")

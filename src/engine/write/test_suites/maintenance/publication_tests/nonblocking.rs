@@ -906,6 +906,7 @@ async fn completion_credit_survives_pool_saturation_and_retires_with_the_reader(
     ));
     assert!(second.attempts.lock().unwrap().is_empty());
     indexed(a, vec![1, 3]).await;
+    until(|| *a.inner.index_idle.borrow()).await;
     hooks.arm(Hold::Switch);
     hooks.release.notify_one();
     until(|| hooks.entered.load(Ordering::Acquire)).await;

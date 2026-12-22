@@ -44,6 +44,12 @@ impl ErrorClass {
 pub(crate) struct QueryMetrics {
     pub(in crate::query) owner: ReadOwner,
     queries: AtomicU64,
+    cpu_turn_ns: AtomicU64,
+    cpu_slot_wait_ns: AtomicU64,
+    scan_polls: AtomicU64,
+    scan_service_ns: AtomicU64,
+    scan_partition_max_ns: AtomicU64,
+    scan_poll_max_ns: AtomicU64,
     scan_selected_files: AtomicU64,
     scan_executed_files: AtomicU64,
     scan_tasks: AtomicU64,
@@ -70,6 +76,25 @@ impl QueryMetrics {
             owner: ReadOwner::Mutation,
             ..Self::default()
         }
+    }
+
+    pub(super) fn partition(&self, polls: u64, active: u64, longest: u64) {
+        self.scan_polls.fetch_add(polls, Ordering::Relaxed);
+        self.scan_service_ns.fetch_add(active, Ordering::Relaxed);
+        self.scan_partition_max_ns
+            .fetch_max(active, Ordering::Relaxed);
+        self.scan_poll_max_ns.fetch_max(longest, Ordering::Relaxed);
+    }
+
+    pub(super) fn cpu_turns(&self, ns: u64) {
+        self.cpu_turn_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    pub(super) fn slot_wait(&self, wait: Duration) {
+        self.cpu_slot_wait_ns.fetch_add(
+            u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     pub(super) fn record_selected(&self, files: usize) {
@@ -152,6 +177,12 @@ impl QueryMetrics {
         let errors: [u64; ErrorClass::COUNT] =
             array::from_fn(|class| self.errors[class].load(Ordering::Relaxed));
         ReadSample {
+            cpu_turn_ns: self.cpu_turn_ns.load(Ordering::Relaxed),
+            cpu_slot_wait_ns: self.cpu_slot_wait_ns.load(Ordering::Relaxed),
+            scan_polls: self.scan_polls.load(Ordering::Relaxed),
+            scan_service_ns: self.scan_service_ns.load(Ordering::Relaxed),
+            scan_partition_max_ns: self.scan_partition_max_ns.load(Ordering::Relaxed),
+            scan_poll_max_ns: self.scan_poll_max_ns.load(Ordering::Relaxed),
             scan_selected_files: self.scan_selected_files.load(Ordering::Relaxed),
             scan_executed_files: self.scan_executed_files.load(Ordering::Relaxed),
             scan_tasks: self.scan_tasks.load(Ordering::Relaxed),
@@ -185,6 +216,18 @@ impl QueryMetrics {
 /// Cumulative read metrics of one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadSample {
+    /// Cumulative LAS turn time, measured as elapsed synchronous work.
+    pub cpu_turn_ns: u64,
+    /// Cumulative time queued for CPU slots through wake or cancellation.
+    pub cpu_slot_wait_ns: u64,
+    /// Synchronous scan partition polls.
+    pub scan_polls: u64,
+    /// Sum of scan partition poll time, excluding suspension.
+    pub scan_service_ns: u64,
+    /// Largest accumulated poll time for one scan partition since startup.
+    pub scan_partition_max_ns: u64,
+    /// Longest scan partition poll since startup.
+    pub scan_poll_max_ns: u64,
     /// Base files selected before LIMIT scheduling.
     pub scan_selected_files: u64,
     /// Base inputs started, once across all ranges.
@@ -288,6 +331,13 @@ pub(in crate::query) enum ReadOwner {
 /// is RAM, shared-flight/keeper, disk, origin. Unavailable gauges are None.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheWorkSample {
+    pub predicate_acquisitions: u64,
+    pub skipped_blocks: u64,
+    pub block_regroups: u64,
+    pub packed_scans: u64,
+    pub packed_rows: u64,
+    pub column_fills: u64,
+    pub column_joins: u64,
     pub fill_rows: [u64; 3],
     pub fill_us: [u64; 3],
     pub conversion_rows: [u64; 3],
@@ -300,6 +350,8 @@ pub struct CacheWorkSample {
     pub object_decode_bytes: [u64; 3],
     /// Whole-object digest bytes at untrusted delivery boundaries, by owner.
     pub hash_bytes: [u64; 3],
+    /// Decoded backing in the live cache charge, including pinned evictions.
+    pub decoded_charged_bytes: u64,
     pub resident_charged_bytes: u64,
     pub resident_capacity_bytes: u64,
     pub resident_indexed_bytes: Option<u64>,

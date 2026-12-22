@@ -1008,7 +1008,19 @@ async fn disk_disabled_verified_ram_hits_skip_crc_until_eviction() {
 
 /// Preserve immutable metadata while cooling Arrow blocks.
 pub(crate) async fn clear_columns(service: &QueryService) {
-    service.cache.store.clear_columns().await;
+    service
+        .cache
+        .store
+        .remove_if(|value| matches!(value, super::store::CacheValue::Column(_)))
+        .await;
+}
+
+pub(crate) async fn clear_verified(service: &QueryService) {
+    service
+        .cache
+        .store
+        .remove_if(|value| matches!(value, super::store::CacheValue::Verified(_)))
+        .await;
 }
 
 #[path = "lease_tests.rs"]

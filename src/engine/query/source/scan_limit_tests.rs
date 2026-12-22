@@ -422,6 +422,7 @@ async fn m9_incremental_fetch() {
         [0]
     );
     assert_eq!(context.base.cache.sample().work.fill_rows[2], 8192);
+    assert_eq!(context.base.cache.sample().work.packed_scans, 0);
     for (limit, filled) in [(0, 8192), (8192, 8192), (8193, 16384)] {
         let result = ids(&sql(
             context.clone(),
@@ -449,7 +450,7 @@ async fn m9_empty_mask_cold_predicate() {
     );
     let work = context.base.cache.sample().work;
     assert_eq!(work.fill_rows[2], 0);
-    assert_eq!(work.fill_rows[1], 16384);
+    assert_eq!(work.fill_rows[1], 8192);
     fixture.db.close().await.unwrap();
 }
 
@@ -473,7 +474,7 @@ async fn m9_refused_second_block_preserves_emitted_prefix() {
         actual.extend(values.values().iter().copied());
         if actual.len() == 8192 {
             assert_eq!(context.base.cache.sample().work.fill_rows[2], 8192);
-            trace.unknown_exact_size_once();
+            trace.refuse_column_sizes(1);
         }
     }
     assert_eq!(actual, (0..8704).collect::<Vec<_>>());
@@ -508,17 +509,31 @@ async fn m9_hot_cold_hot_skips_rejected_output_and_reuses_aliases() {
         assert_eq!(batch.column(0).as_ref(), batch.column(1).as_ref());
     }
     let first = context.base.cache.sample().work;
-    assert_eq!(first.fill_rows[1], 16896);
+    assert_eq!(first.skipped_blocks, 1);
+    assert_eq!(first.fill_rows[1], 8192 + 512);
     assert_eq!(first.fill_rows[2], 8192 + 512);
     let all = sql(context.clone(), "SELECT id,v FROM scan_model").await;
     assert_eq!(ids(&all), (0..16896).collect::<Vec<_>>());
     let second = context.base.cache.sample().work;
-    assert_eq!(second.fill_rows[2] - first.fill_rows[2], 8192);
+    assert_eq!(second.fill_rows[2] - first.fill_rows[2], 2 * 8192);
     let before = fixture.reads(&context);
     assert_eq!(
         ids(&sql(context.clone(), "SELECT id,v FROM scan_model").await),
         ids(&all)
     );
     assert_eq!(fixture.reads(&context).1, before.1);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_fetch_across_files_stops_at_last_required_block() {
+    let mut fixture = Fixture::new(8192).await;
+    fixture.append(16384, true).await;
+    let context = fixture.context(1).await;
+    let rows = sql(context.clone(), "SELECT id FROM scan_model LIMIT 8193").await;
+    assert_eq!(ids(&rows).len(), 8193);
+    let work = context.base.cache.sample().work;
+    assert_eq!(work.packed_scans, 0);
+    assert_eq!(work.fill_rows[2], 16384);
     fixture.db.close().await.unwrap();
 }

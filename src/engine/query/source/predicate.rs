@@ -137,6 +137,6 @@ fn scalar(data_type: &DataType, backend: Backend) -> bool {
             | DataType::Utf8
             | DataType::Binary
             | DataType::Decimal128(_, _)
-    ) || (backend == Backend::Exact && data_type == &DataType::Utf8View)
+    ) || (backend != Backend::Tail && data_type == &DataType::Utf8View)
         || matches!(data_type, DataType::Timestamp(TimeUnit::Microsecond, Some(zone)) if zone.as_ref() == "UTC")
 }

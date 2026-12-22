@@ -12,13 +12,27 @@ struct Fixture {
 
 impl Fixture {
     async fn new(rows: i64, cache: u64) -> Self {
+        Self::with_file_rows(rows, cache, 16384).await
+    }
+
+    async fn with_file_rows(rows: i64, cache: u64, file_rows: usize) -> Self {
+        Self::with_docs(rows, cache, file_rows, |i| json!({"a":i,"b":"old"})).await
+    }
+
+    async fn with_docs(rows: i64, cache: u64, file_rows: usize, doc: fn(i64) -> Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::write::publication_tests::configured(&dir);
         cfg.compaction.enabled = false;
         cfg.checkpoint.interval = std::time::Duration::ZERO;
         cfg.checkpoint.trigger_bytes = u64::MAX;
-        cfg.checkpoint.rows_per_file = 16384;
-        cfg.checkpoint.max_rows = 32768;
+        cfg.checkpoint.rows_per_file = file_rows;
+        cfg.checkpoint.max_rows = file_rows * 2;
+        if file_rows > 16384 {
+            cfg.write.index_retained_bytes = 64 << 30;
+            cfg.write.index_retained_global_bytes = 128 << 30;
+            cfg.write.index_handoff_bytes = (64 << 30) + (64 << 10);
+            cfg.write.index_handoff_pool_bytes = 256 << 30;
+        }
         cfg.checkpoint.memory_bytes = 128 << 20;
         cfg.checkpoint.temp_bytes = 256 << 20;
         cfg.write.maintenance_bytes = 1 << 30;
@@ -49,10 +63,7 @@ impl Fixture {
         let table = db.writer(&id).unwrap();
         for start in (0..rows).step_by(512) {
             let ids = start..(start + 512).min(rows);
-            let docs = ids
-                .clone()
-                .map(|i| Some(json!({"a":i,"b":"old"})))
-                .collect::<Vec<_>>();
+            let docs = ids.clone().map(|i| Some(doc(i))).collect::<Vec<_>>();
             table.put(Put::new(records(ids, 0, &docs))).await.unwrap();
         }
         table
@@ -318,3 +329,188 @@ async fn m9_resolved_warm_exact() {
 
 #[path = "ordinal_block_tests.rs"]
 mod ordinal;
+
+#[tokio::test]
+async fn m9_zoned_interior() {
+    for n in [65536, 131072] {
+        let f = Fixture::with_file_rows(n, 128 << 20, n as usize).await;
+        crate::query::cache_tests::clear(&f.table.inner.service.queries).await;
+        for cold in [true, false] {
+            let before = f.db.cache_sample().work;
+            let reads = f.table.read_sample();
+            let sessions = &f.table.inner.service.queries.hooks.vortex_sessions;
+            let opened = sessions.load(std::sync::atomic::Ordering::Relaxed);
+            let rows = run(
+                &f.table,
+                "SELECT id FROM samples WHERE id > 9000 AND id < 9101",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                cells(&rows, 0),
+                (9001..9101)
+                    .map(|i| ScalarValue::Int64(Some(i)))
+                    .collect::<Vec<_>>()
+            );
+            let after = f.db.cache_sample().work;
+            assert_eq!(
+                after.predicate_acquisitions - before.predicate_acquisitions,
+                1
+            );
+            assert_eq!(
+                after.skipped_blocks - before.skipped_blocks,
+                n as u64 / 8192 - 1
+            );
+            assert_eq!(
+                after.fill_rows[1] - before.fill_rows[1],
+                if cold { 8192 } else { 0 }
+            );
+            let end = f.table.read_sample();
+            assert_eq!(
+                end.scan_segment_requests - reads.scan_segment_requests,
+                u64::from(cold)
+            );
+            assert_eq!(end.scan_opens - reads.scan_opens, u64::from(cold));
+            assert_eq!(
+                sessions.load(std::sync::atomic::Ordering::Relaxed) - opened,
+                usize::from(cold)
+            );
+        }
+        let full = run(&f.table, "SELECT id FROM samples").await.unwrap();
+        assert_eq!(
+            cells(&full, 0),
+            (0..n)
+                .map(|i| ScalarValue::Int64(Some(i)))
+                .collect::<Vec<_>>()
+        );
+        // Simulate loss of the pruning hint with all predicate columns still hot.
+        crate::query::cache_tests::clear_verified(&f.table.inner.service.queries).await;
+        let reads = f.table.read_sample();
+        let before = f.db.cache_sample().work;
+        let fallback = run(
+            &f.table,
+            "SELECT id FROM samples WHERE id > 9000 AND id < 9101",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cells(&fallback, 0), cells(&full, 0)[9001..9101]);
+        let after = f.db.cache_sample().work;
+        assert_eq!(
+            after.predicate_acquisitions - before.predicate_acquisitions,
+            n as u64 / 8192
+        );
+        assert_eq!(after.skipped_blocks, before.skipped_blocks);
+        assert_eq!(reads.scan_opens, f.table.read_sample().scan_opens);
+        assert_eq!(
+            reads.scan_segment_requests,
+            f.table.read_sample().scan_segment_requests
+        );
+        f.db.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn m9_zoned_differential() {
+    // Force a complete Int64 leaf. JSON stores small integers in narrower types.
+    let f = Fixture::with_docs(
+        16384,
+        128 << 20,
+        16384,
+        |i| json!({"a":i,"big":i+4_000_000_000i64}),
+    )
+    .await;
+    for predicate in [
+        "id >= 8192",
+        "id <= 8192",
+        "id > 5 AND id < 6",
+        "id >= 5 AND score = 0 AND id < 7",
+        "NOT (id > 11 OR id < 9)",
+        "id IN (10, 8192, 16383)",
+        "try_variant_get(value, '$.a','INT') > 9000",
+        "try_variant_get(value, '$.big','BIGINT') > 4000009000",
+    ] {
+        let sql = format!("SELECT id FROM samples WHERE {predicate} ORDER BY id");
+        f.trace.reference(true);
+        let expected = run(&f.table, &sql).await.unwrap();
+        f.trace.reference(false);
+        let before = f.db.cache_sample().work;
+        let actual = run(&f.table, &sql).await.unwrap();
+        assert_eq!(cells(&actual, 0), cells(&expected, 0), "{predicate}");
+        if predicate.contains("'INT'") {
+            assert_eq!(
+                f.db.cache_sample().work.skipped_blocks,
+                before.skipped_blocks
+            );
+        }
+        if predicate == "id >= 8192" || predicate.contains("BIGINT") {
+            assert_eq!(
+                f.db.cache_sample().work.skipped_blocks - before.skipped_blocks,
+                1
+            );
+        }
+    }
+    f.patch(7, 42).await;
+    assert_eq!(
+        cells(
+            &run(&f.table, "SELECT id FROM samples WHERE score=42")
+                .await
+                .unwrap(),
+            0
+        ),
+        vec![ScalarValue::Int64(Some(7))]
+    );
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_clean_phase_reuse() {
+    let f = Fixture::new(16384, 128 << 20).await;
+    let sql = "SELECT id,score FROM samples";
+    let expected = run(&f.table, sql).await.unwrap();
+    let before = f.db.cache_sample().work;
+    assert_eq!(run(&f.table, sql).await.unwrap(), expected);
+    let after = f.db.cache_sample().work;
+    assert_eq!(after.fill_rows, before.fill_rows);
+    assert_eq!(after.block_regroups, before.block_regroups);
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_packed_repeat() {
+    let f = Fixture::new(16384, 128 << 20).await;
+    for sql in [
+        "SELECT id,score FROM samples WHERE id=9001",
+        "SELECT id,score FROM samples LIMIT 100",
+        "SELECT id,score FROM samples LIMIT 512",
+    ] {
+        crate::query::cache_tests::clear(&f.table.inner.service.queries).await;
+        let before = f.db.cache_sample().work;
+        let reads = f.table.read_sample();
+        f.repeat(sql).await;
+        let after = f.db.cache_sample().work;
+        assert_eq!(after.fill_rows[2] - before.fill_rows[2], 2 * 8192);
+        assert_eq!(after.column_fills - before.column_fills, 2);
+        assert_eq!(after.packed_scans, before.packed_scans);
+        assert_eq!(f.table.read_sample().scan_opens - reads.scan_opens, 1);
+    }
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_packed_refusal() {
+    let f = Fixture::new(16384, 128 << 20).await;
+    let sql = "SELECT id,score FROM samples LIMIT 8192";
+    let reads = f.table.read_sample();
+    let before = f.db.cache_sample().work;
+    f.trace.refuse_column_sizes(2);
+    let streamed = run(&f.table, sql).await.unwrap();
+    let after = f.db.cache_sample().work;
+    assert_eq!(after.fill_rows, before.fill_rows);
+    assert_eq!(after.packed_scans - before.packed_scans, 1);
+    assert_eq!(after.packed_rows - before.packed_rows, 8192);
+    assert_eq!(f.table.read_sample().scan_opens - reads.scan_opens, 1);
+    assert_eq!(streamed, run(&f.table, sql).await.unwrap());
+    drop(streamed);
+    released(&f.db, &f.table).await;
+    f.db.close().await.unwrap();
+}

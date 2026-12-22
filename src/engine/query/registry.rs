@@ -359,6 +359,14 @@ impl Registration {
         &self.entry.memory
     }
 
+    pub(in crate::query) fn record_partition(&self, polls: u64, active: u64, longest: u64) {
+        self.metrics.partition(polls, active, longest);
+    }
+
+    pub(in crate::query) fn record_slot_wait(&self, wait: Duration) {
+        self.metrics.slot_wait(wait);
+    }
+
     pub(in crate::query) fn attained_cpu_ns(&self) -> u64 {
         self.entry.attained_cpu_ns.load(Ordering::Relaxed)
     }
@@ -542,6 +550,7 @@ impl Drop for Registration {
         self.registry
             .active
             .send_modify(|active| *active = active.saturating_sub(1));
+        self.metrics.cpu_turns(self.attained_cpu_ns());
         self.metrics.finished(self.entry.started.elapsed(), error);
     }
 }

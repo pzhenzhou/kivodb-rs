@@ -225,6 +225,27 @@ pub fn diagnostics(
     }
     Ok(json!({
         "resident_cache_bytes": cache.resident_charged_bytes,
+        "decoded_charged_bytes": cache.decoded_charged_bytes,
+        "column_work": {
+            "predicate_acquisitions": cache.predicate_acquisitions,
+            "skipped_blocks": cache.skipped_blocks,
+            "block_regroups": cache.block_regroups,
+            "packed_scans": cache.packed_scans,
+            "packed_rows": cache.packed_rows,
+            "column_fills": cache.column_fills,
+            "column_joins": cache.column_joins,
+            "fill_rows": cache.fill_rows,
+            "fill_us": cache.fill_us,
+            "wait_us": cache.wait_us
+        },
+        "scan_service": {
+            "cpu_turn_ns": read.cpu_turn_ns,
+            "cpu_slot_wait_ns": read.cpu_slot_wait_ns,
+            "scan_polls": read.scan_polls,
+            "scan_service_ns": read.scan_service_ns,
+            "scan_partition_max_ns": read.scan_partition_max_ns,
+            "scan_poll_max_ns": read.scan_poll_max_ns,
+        },
         "resident_indexed_bytes": cache.resident_indexed_bytes,
         "query_retained_bytes": cache.query_retained_bytes,
         "scan_selected_files": read.scan_selected_files,

@@ -377,6 +377,12 @@ impl ExecutionPlan for ScanExec {
         let completed = queue.clone();
         let reads = context.base.reads.registration.clone();
         let registration = reads.clone();
+        let mut service = PartitionService {
+            registration: reads.clone(),
+            polls: 0,
+            active: 0,
+            longest: 0,
+        };
         let batches = stream::iter(std::iter::from_fn(move || {
             if reads.is_cancelled() {
                 None
@@ -411,10 +417,42 @@ impl ExecutionPlan for ScanExec {
             }
             batch
         });
+        let mut inner = Box::pin(batches);
+        let batches = stream::poll_fn(move |cx| {
+            let start = std::time::Instant::now();
+            let result = inner.as_mut().poll_next_unpin(cx);
+            service.record(start.elapsed());
+            result
+        });
         Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             self.schema.clone(),
             batches,
         ))))
+    }
+}
+
+/// Aggregate locally so even a cancelled partition reports its completed
+/// polls once, without a shared counter update per batch.
+struct PartitionService {
+    registration: Arc<crate::query::registry::Registration>,
+    polls: u64,
+    active: u64,
+    longest: u64,
+}
+
+impl PartitionService {
+    fn record(&mut self, elapsed: std::time::Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.polls += 1;
+        self.active = self.active.saturating_add(ns);
+        self.longest = self.longest.max(ns);
+    }
+}
+
+impl Drop for PartitionService {
+    fn drop(&mut self) {
+        self.registration
+            .record_partition(self.polls, self.active, self.longest);
     }
 }
 
