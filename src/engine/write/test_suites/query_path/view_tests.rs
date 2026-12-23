@@ -9,7 +9,7 @@ use datafusion::common::ScalarValue;
 use serde_json::json;
 
 use super::dynamic_query_tests::{checkpoint, encoded_json};
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility};
 use crate::catalog::CreateOptions;
 use crate::write::analytics_checkpoint_tests::database::Database;
 use crate::write::publication_tests::{self, Memory};
@@ -97,7 +97,7 @@ async fn view_routes_match_canonical_base_tail_and_parameter_binding() {
             ))
             .await
             .unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         if start == 4096 {
             checkpoint(&table).await;
         }
@@ -282,7 +282,7 @@ async fn view_group_sort_respects_bounded_query_memory() {
             ))
             .await
             .unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         checkpoint(&table).await;
     }
     let trace = crate::query::path_probe::Trace::new(table.identity());
@@ -349,7 +349,7 @@ mod output_retention {
     };
 
     use crate::api::{
-        Delete, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer,
+        Delete, IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility, Writer,
     };
     use crate::catalog::{CreateOptions, TableSpec};
     use crate::storage::relation;
@@ -406,7 +406,7 @@ mod output_retention {
                 ))
                 .await
                 .unwrap();
-            table.await_queryable(receipt.revision()).await.unwrap();
+            table.await_indexed(receipt.commit_point()).await.unwrap();
         }
         checkpoint(&table).await;
         let cases = [
@@ -457,7 +457,7 @@ mod output_retention {
         )
         .unwrap();
         let deleted = table.delete(Delete::new(keys)).await.unwrap();
-        table.await_queryable(deleted.revision()).await.unwrap();
+        table.await_indexed(deleted.commit_point()).await.unwrap();
         let mut request = QueryRequest::new(
             "SELECT arrow_cast(label, 'Utf8View') FROM retention WHERE id >= 0 LIMIT 1",
         );

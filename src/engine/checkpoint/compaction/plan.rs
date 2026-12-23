@@ -9,9 +9,9 @@ use crate::format::page::FileKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
-    OpenFiles,
+    Overlap,
     DeadRows,
-    Overrides,
+    SmallFiles,
 }
 /// The first selection check that one evaluated input set failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub enum Rejection {
     /// The estimated outputs exceed the output capacity.
     OutputCapacity,
     MoreOutputs,
-    /// Input fanout is below the threshold and the file count does not drop.
+    /// No qualifying overlap or small-file reduction.
     NoOverlap,
     ReadGain,
     /// A failure record excludes this exact plan.
@@ -62,7 +62,6 @@ impl Rejections {
         self.counts[rejection as usize] += 1;
     }
 
-    #[cfg(test)]
     pub(crate) fn absorb(&mut self, other: &Rejections) {
         for (sum, count) in self.counts.iter_mut().zip(other.counts) {
             *sum += count;
@@ -73,21 +72,30 @@ impl Rejections {
         self.counts[rejection as usize]
     }
 }
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ReferenceRange {
-    pub bounds: Bounds,
-    pub weight: f64,
-    pub open: bool,
-}
 /// Exact input, split and neighborhood identity of one attempt. The policy
 /// configuration is fixed for the process, so it is not part of the identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct PlanIdentity {
     pub inputs: Vec<FileKey>,
     pub cuts: Vec<Vec<u8>>,
     pub(crate) layout: Vec<Arc<Entry>>,
 }
+impl PartialEq for PlanIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.inputs == other.inputs && self.cuts == other.cuts && self.matches(&other.layout)
+    }
+}
+impl Eq for PlanIdentity {}
+
 impl PlanIdentity {
+    fn matches(&self, layout: &[Arc<Entry>]) -> bool {
+        self.layout.len() == layout.len()
+            && self.layout.iter().zip(layout).all(|(a, b)| {
+                a.same_layout(b)
+                    && (!self.inputs.contains(&a.key) || a.state.patches() == b.state.patches())
+            })
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         // Layout entries retain their existing catalog leases. Charge only
         // the plan-owned keys, pointers and record/map storage here.
@@ -107,7 +115,7 @@ pub(crate) fn matches_layout(identity: &PlanIdentity, files: &[Arc<Entry>]) -> b
         .filter(|f| identity.inputs.contains(&f.key))
         .cloned()
         .collect();
-    inputs.len() == identity.inputs.len() && neighborhood(&inputs, files) == identity.layout
+    inputs.len() == identity.inputs.len() && identity.matches(&neighborhood(&inputs, files))
 }
 pub(crate) enum Evaluation {
     Candidate(Candidate),
@@ -127,13 +135,19 @@ pub(crate) struct Candidate {
     pub inputs: Vec<Arc<Entry>>,
     pub cuts: Vec<Vec<u8>>,
     pub protected: Vec<Bounds>,
-    pub reference: Vec<ReferenceRange>,
+    pub gain: f64,
+    pub threshold: usize,
+    pub quiet: bool,
+    pub(super) benefit_bytes: f64,
+    pub(super) roi: f64,
+    pub urgent: bool,
     pub reason: Reason,
     pub identity: Arc<PlanIdentity>,
     pub estimated: Vec<Bounds>,
     pub score: f64,
-    pub high_fanout: bool,
     pub input_bytes: u64,
+    pub relocation_bytes: u64,
+    pub metadata_bytes: u64,
     pub allocation: Option<Arc<crate::resources::Lease>>,
 }
 /// An ordinal in the captured immutable input file.
@@ -265,39 +279,24 @@ pub(crate) fn estimate(
     Ok(outputs)
 }
 
-pub(crate) fn commit_bytes(rows: u64, inputs: usize) -> u64 {
-    rows.saturating_mul(256)
-        .saturating_add(inputs as u64 * 24 * 1024)
+pub(super) fn homogeneous(inputs: &[Arc<Entry>], config: &CompactionConfig) -> bool {
+    let small = inputs[0].small(config);
+    inputs.iter().all(|file| file.small(config) == small)
 }
 
-pub(crate) fn gain(inputs: &[Bounds], outputs: &[Bounds], reference: &[ReferenceRange]) -> f64 {
-    reference
-        .iter()
-        .map(|r| {
-            r.weight
-                * (inputs
-                    .iter()
-                    .filter(|f| {
-                        if r.open {
-                            f.min < r.bounds.max && f.max > r.bounds.min
-                        } else {
-                            f.intersects(&r.bounds)
-                        }
-                    })
-                    .count() as f64
-                    - outputs
-                        .iter()
-                        .filter(|f| {
-                            if r.open {
-                                f.min < r.bounds.max && f.max > r.bounds.min
-                            } else {
-                                f.intersects(&r.bounds)
-                            }
-                        })
-                        .count() as f64)
-        })
-        .sum()
+pub(super) fn packing_gain(
+    inputs: &[Arc<Entry>],
+    outputs: usize,
+    threshold: usize,
+    config: &CompactionConfig,
+) -> Option<f64> {
+    (inputs.len() >= threshold
+        && outputs > 0
+        && outputs <= inputs.len() / config.merge_base
+        && inputs.iter().all(|file| file.packable(config)))
+    .then(|| 1.0 - outputs as f64 / inputs.len() as f64)
 }
+
 impl Candidate {
     pub fn verify(
         &self,
@@ -339,26 +338,18 @@ impl Candidate {
             return Err(reject());
         }
         let dead = self.inputs.iter().map(|f| f.deleted()).sum();
-        if dead == 0
-            && outputs.len() == self.inputs.len()
-            && overlap.is_none()
-            && !self
-                .inputs
-                .iter()
-                .any(|i| i.state.overrides().objects().next().is_some())
-        {
-            return Err(reject());
-        }
-        let inputs: Vec<_> = self
-            .inputs
-            .iter()
-            .filter(|f| f.live() > 0)
-            .map(|f| Bounds::of(f))
-            .collect();
-        let read_gain = gain(&inputs, outputs, &self.reference);
-        if self.reason == Reason::OpenFiles && read_gain < config.min_read_gain {
-            return Err(reject());
-        }
+        let read_gain = match self.reason {
+            Reason::DeadRows if dead > 0 => self.gain,
+            Reason::SmallFiles => packing_gain(&self.inputs, outputs.len(), self.threshold, config)
+                .ok_or_else(reject)?,
+            Reason::Overlap
+                if overlap.is_some()
+                    && (self.quiet || self.urgent || homogeneous(&self.inputs, config)) =>
+            {
+                self.gain
+            }
+            _ => return Err(reject()),
+        };
         Ok(Evidence {
             input_files: self.inputs.len(),
             output_files: outputs.len(),

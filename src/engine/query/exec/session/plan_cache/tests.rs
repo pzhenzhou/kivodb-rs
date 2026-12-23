@@ -8,7 +8,7 @@ use datafusion::prelude::SessionContext;
 use super::{ENTRIES, Lookup, Miss, PlanCache, PlanningWork, SQL_BYTES, Template};
 use crate::catalog::TableSpec;
 use crate::common::config::SchemaLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::query::exec::KivoTable;
@@ -26,9 +26,9 @@ fn history(kind: &str, epoch: &str) -> TableDef {
     }))
     .unwrap();
     spec.compile(
-        LogIdentity {
+        TableHistory {
             table_id: "events".into(),
-            history_epoch: epoch.into(),
+            history_id: epoch.into(),
         },
         &SchemaLimits::default(),
     )
@@ -386,7 +386,7 @@ async fn m9_same_name_misses_isolate_catalog_grant_and_spill() {
     writer.finish().unwrap();
     drop(writer);
     for entry in registry.list().unwrap() {
-        if entry.table.history_epoch == "one" {
+        if entry.table.history_id == "one" {
             assert_eq!(entry.memory_bytes, 1536);
             assert_eq!(entry.spill_bytes, 0);
         } else {

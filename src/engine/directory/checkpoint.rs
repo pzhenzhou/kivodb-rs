@@ -13,6 +13,51 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::ObjectRef;
 
+/// Ranking only. A rollover may also result from memory pressure at freeze.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RelocationCost {
+    recovery: u64,
+    snapshot: u64,
+    requested: bool,
+}
+
+impl RelocationCost {
+    pub(crate) fn capture(previous: &DirectorySnapshot, requested: bool) -> Self {
+        let Some(base) = previous
+            .exact
+            .as_ref()
+            .and_then(|base| (base.as_ref() as &dyn Any).downcast_ref::<BbtreeDirectory>())
+        else {
+            return Self::default();
+        };
+        let remote = base.remote_metadata();
+        Self {
+            recovery: base.recovery_bytes(),
+            snapshot: remote
+                .shards
+                .iter()
+                .map(|s| s.object.length())
+                .sum::<u64>()
+                .saturating_add(remote.snapshot.as_ref().map_or(0, |index| index.length())),
+            requested,
+        }
+    }
+
+    pub(crate) fn bytes(self, delta: f64) -> f64 {
+        if self.requested || self.recovery as f64 + delta > persist::RECOVERY_BYTES as f64 {
+            // Before the first snapshot, retained deltas are the only size sample.
+            delta
+                + if self.snapshot == 0 {
+                    self.recovery
+                } else {
+                    self.snapshot
+                } as f64
+        } else {
+            delta
+        }
+    }
+}
+
 pub(crate) struct Build {
     base: BbtreeDirectory,
     generation: Generation,
@@ -183,6 +228,20 @@ pub(crate) struct Completed {
     directory: BbtreeDirectory,
 }
 impl Completed {
+    pub(crate) fn carry(previous: &DirectorySnapshot) -> Result<Self, EngineError> {
+        previous.validate_pk_coverage()?;
+        let base = previous
+            .exact
+            .as_deref()
+            .and_then(|base| (base as &dyn Any).downcast_ref::<BbtreeDirectory>())
+            .ok_or(EngineError::Unsupported {
+                operation: "carry exact directory",
+            })?;
+        Ok(Self {
+            directory: base.carried()?,
+        })
+    }
+
     pub(crate) fn metadata(&self) -> &persist::Remote {
         self.directory.remote_metadata()
     }

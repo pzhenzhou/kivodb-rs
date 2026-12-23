@@ -6,7 +6,7 @@ use super::handoff_tests::check_rows;
 use super::publication_tests::{Memory, configured, create_table};
 use super::query_tests::indexed;
 use super::tests::{batch, until};
-use crate::api::{CheckpointPhase, QueryableTracker, Reader, Writer};
+use crate::api::{CheckpointPhase, IndexTracker, Reader, Writer};
 use crate::database::Database;
 
 async fn compete(explicit: bool) {
@@ -31,34 +31,34 @@ async fn compete(explicit: bool) {
     let mut observed = false;
     for turn in 1..=8 {
         until(|| hooks.entered.load(Ordering::Acquire)).await;
-        let p = table.progress().unwrap();
+        let p = table.watermarks().unwrap();
         let sample = table.maintenance_sample();
         let generation = table.read_view().unwrap().directories().unwrap().generation;
-        let target = table.checkpoint_sample().target.unwrap().revision;
+        let target = table.checkpoint_sample().target.unwrap().csn;
         eprintln!(
             "upload {turn} C={} target={target} generation={generation} files={} checks={}",
-            p.checkpoint().revision,
+            p.checkpointed().csn,
             sample.base_files,
             sample.compaction.checks
         );
         if let Some((old_c, old_gen)) = rewrite {
-            assert_eq!((p.checkpoint().revision, generation), (old_c, old_gen + 1));
+            assert_eq!((p.checkpointed().csn, generation), (old_c, old_gen + 1));
             assert!(target > old_c);
-            let next = p.queryable();
+            let next = p.indexed();
             hooks.release.notify_one();
-            crate::api::CheckpointTracker::await_checkpoint(&table, next)
+            crate::api::CheckpointTracker::await_checkpointed(&table, next)
                 .await
                 .unwrap();
             observed = true;
             break;
         }
         if turn == 2 && explicit {
-            assert!(target > p.checkpoint().revision && sample.compaction.checks == 0);
+            assert!(target > p.checkpointed().csn && sample.compaction.checks == 0);
             hooks.release.notify_one();
             observed = true;
             break;
         }
-        if target == p.checkpoint().revision {
+        if target == p.checkpointed().csn {
             assert!(sample.compaction.checks > 0);
             check_rows(table.query(query.clone()).await.unwrap(), &keys).await;
             let (selection, end) = table.finish_install_window();
@@ -71,8 +71,12 @@ async fn compete(explicit: bool) {
             rewrite = Some((target, generation));
         } else {
             let n = i64::from(turn + 1);
-            let r = table.put(batch(vec![n, 100 + n])).await.unwrap().revision();
-            table.await_queryable(r).await.unwrap();
+            let r = table
+                .put(batch(vec![n, 100 + n]))
+                .await
+                .unwrap()
+                .commit_point();
+            table.await_indexed(r).await.unwrap();
             keys.extend([n, 100 + n]);
             keys.sort();
             if explicit {
@@ -126,7 +130,7 @@ async fn single_file_rewrite_counts_only_inside_install_window() {
     let table = create_table(&db, "events").await;
     table.start_install_window();
     let put = table.put(batch(vec![1, 2, 3])).await.unwrap();
-    crate::api::CheckpointTracker::await_checkpoint(&table, put.revision())
+    crate::api::CheckpointTracker::await_checkpointed(&table, put.commit_point())
         .await
         .unwrap();
     let keys = batch(vec![2]).records.project(&[0]).unwrap();
@@ -139,7 +143,7 @@ async fn single_file_rewrite_counts_only_inside_install_window() {
         .wait()
         .await
         .unwrap();
-    crate::api::CheckpointTracker::await_checkpoint(&table, deleted.revision())
+    crate::api::CheckpointTracker::await_checkpointed(&table, deleted.commit_point())
         .await
         .unwrap();
     let hooks = &table.inner.publication_hooks;
@@ -178,15 +182,15 @@ async fn install_window_excludes_outside_checkpoints_and_checks() {
         .unwrap();
     let table = create_table(&db, "events").await;
 
-    let first = table.put(batch(vec![1])).await.unwrap().revision();
-    table.await_queryable(first.clone()).await.unwrap();
+    let first = table.put(batch(vec![1])).await.unwrap().commit_point();
+    table.await_indexed(first.clone()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     let pre = table.request_compaction().unwrap().wait().await.unwrap();
     assert!(pre.publication.is_none());
     assert!(table.maintenance_sample().compaction.checks >= 1);
-    assert!(table.progress().unwrap().checkpoint().revision >= first.revision);
+    assert!(table.watermarks().unwrap().checkpointed().csn >= first.csn);
     assert!(table.maintenance_sample().base_files >= 1);
 
     let (idle_start, idle_start_checks) = table.start_install_window();
@@ -198,8 +202,12 @@ async fn install_window_excludes_outside_checkpoints_and_checks() {
     assert_eq!((idle.checks(), idle.rewrites, idle.merges), (0, 0, 0));
 
     let (start, start_checks) = table.start_install_window();
-    let second = table.put(batch(vec![2, 3, 4])).await.unwrap().revision();
-    table.await_queryable(second.clone()).await.unwrap();
+    let second = table
+        .put(batch(vec![2, 3, 4]))
+        .await
+        .unwrap()
+        .commit_point();
+    table.await_indexed(second.clone()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -207,7 +215,7 @@ async fn install_window_excludes_outside_checkpoints_and_checks() {
     assert!(during.publication.is_none());
     assert!(table.maintenance_sample().compaction.checks > start_checks);
     assert!(
-        CheckpointTracker::await_checkpoint(&table, second)
+        CheckpointTracker::await_checkpointed(&table, second)
             .await
             .is_ok()
     );
@@ -225,15 +233,15 @@ async fn install_window_excludes_outside_checkpoints_and_checks() {
         .put(batch(vec![5, 6, 7, 8, 9, 10]))
         .await
         .unwrap()
-        .revision();
-    table.await_queryable(third.clone()).await.unwrap();
+        .commit_point();
+    table.await_indexed(third.clone()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     let post = table.request_compaction().unwrap().wait().await.unwrap();
     assert!(post.publication.is_none());
     assert!(table.maintenance_sample().compaction.checks > in_window.end_checks);
-    assert!(table.progress().unwrap().checkpoint().revision >= third.revision);
+    assert!(table.watermarks().unwrap().checkpointed().csn >= third.csn);
     assert_eq!(in_window.checks(), recorded_checks);
 
     assert!(db.close().await.unwrap().unresolved_operation.is_none());

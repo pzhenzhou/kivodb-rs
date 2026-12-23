@@ -62,6 +62,25 @@ impl Default for KivoConfig {
 }
 
 impl KivoConfig {
+    /// Canonical bytes per rewrite block. The encoded cap stays on the file
+    /// sink. Admission still checks retained input, scratch and temporary disk.
+    pub(crate) fn compaction_canonical_target(&self) -> u64 {
+        let writer = &self.analytics_write;
+        writer
+            .target_bytes
+            .min(writer.input_bytes)
+            .min(writer.file_bytes)
+            .min(writer.scratch_bytes / 2)
+            .max(self.compaction.target_bytes)
+    }
+
+    pub(crate) fn exact_limits(&self) -> super::exact::ExactLimits {
+        super::exact::ExactLimits::derive(
+            self.objects.max_object_bytes,
+            self.write.maintenance_bytes,
+        )
+    }
+
     pub(crate) fn lookup_key_limit(&self, result_bytes: u64) -> usize {
         let capacity = self.write.lookup_result_capacity(result_bytes);
         self.analytics_tree.keys_per_chunk.min(capacity)
@@ -459,6 +478,7 @@ impl KivoConfig {
         self.threads.groups()?;
         self.s3.validate()?;
         self.objects.validate()?;
+        self.exact_limits().validate()?;
         self.catalog.validate()?;
         ensure(
             self.objects.max_object_bytes >= super::CURRENT_POINTER_BYTES
@@ -608,7 +628,6 @@ impl KivoConfig {
         let available = memory
             .saturating_sub(index + staging)
             .saturating_sub(plan_bytes);
-        let available = available.saturating_sub((available / 1024).min(8192) * size_of::<u64>());
         let read = self
             .threads
             .groups()
@@ -989,6 +1008,44 @@ memory_bytes = 402653184
         assert_eq!(
             derived[3], derived[2],
             "maintenance stops growing at its 1 GiB cap"
+        );
+    }
+
+    #[test]
+    fn m9_exact_recovery_r8_managed_caps_and_floors() {
+        let mut config = KivoConfig::default();
+        config.s3.bucket = "test".into();
+        config.resources.memory_limit = Some(512 << 20);
+        config.objects.max_object_bytes = 256 << 20;
+        config.objects.io_bytes = 256 << 20;
+        config.resolve_resources().unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.write.maintenance_bytes, 128 << 20);
+        assert_eq!(config.exact_limits().shard, 128 << 20);
+        assert_eq!(
+            config.exact_limits().write_ipc,
+            crate::common::config::ArtifactCaps {
+                encoded: 32 << 20,
+                decoded: 96 << 20
+            }
+        );
+        config.write.maintenance_bytes = 1 << 30;
+        config.objects.max_object_bytes = 512 << 20;
+        assert_eq!(config.exact_limits().shard, 256 << 20);
+        config.write.maintenance_bytes = 4 * (64 << 10);
+        config.objects.max_object_bytes = 64 << 10;
+        config.exact_limits().validate().unwrap();
+        config.objects.max_object_bytes -= 1;
+        assert!(config.exact_limits().validate().is_err());
+        assert!(config.validate().is_err());
+        config.objects.max_object_bytes = 64 << 20;
+        config.write.maintenance_bytes -= 1;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("exact PK recovery")
         );
     }
 }

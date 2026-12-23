@@ -22,11 +22,11 @@ use super::super::WriteTable;
 use super::super::compaction_layout_tests::cluster_id;
 use super::super::publication_tests::configured;
 use super::{FilesStreamFixture, Reader, batch, fixture_files};
-use crate::api::{QueryableTracker, Writer};
+use crate::api::{IndexTracker, Writer};
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::compaction::plan::Rejection;
-use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers, plan, sim};
+use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers, sim};
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
@@ -502,7 +502,10 @@ impl<S: DataObjects + 'static> Harness<S> {
             .map(|key| i64::try_from(*key).unwrap())
             .collect();
         let result = self.table.put(batch(values)).await.unwrap();
-        self.table.await_queryable(result.revision()).await.unwrap();
+        self.table
+            .await_indexed(result.commit_point())
+            .await
+            .unwrap();
         self.table
             .request_checkpoint()
             .unwrap()
@@ -614,7 +617,7 @@ impl<S: DataObjects + 'static> Harness<S> {
         jobs.published += 1;
         jobs.estimated_outputs += candidate.estimated.len() as u64;
         jobs.actual_outputs += evidence.output_files as u64;
-        jobs.predicted_gain += plan::gain(&inputs, &candidate.estimated, &candidate.reference);
+        jobs.predicted_gain += candidate.gain;
         jobs.actual_gain += evidence.read_gain;
         jobs.estimated_input_bytes += candidate.input_bytes;
         jobs.rewritten_rows += candidate
@@ -786,9 +789,9 @@ async fn workload<S: DataObjects + 'static>(
             mean,
         );
     }
-    let ingested: usize = batches.iter().map(Vec::len).sum();
+    let committed: usize = batches.iter().map(Vec::len).sum();
     let fields = [
-        ("ingested_puts", ingested as f64),
+        ("ingested_puts", committed as f64),
         ("published_jobs", jobs.published as f64),
         ("rejected_jobs", jobs.rejected as f64),
         ("budget_rejected", jobs.budget_rejected as f64),

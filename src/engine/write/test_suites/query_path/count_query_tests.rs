@@ -13,12 +13,12 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, Visibility, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, Visibility, Writer};
 use crate::checkpoint::compaction::Readers;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::domain::record::{
-    DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+    CommitBody, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
 };
 use crate::index::KeyCodec;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
@@ -54,21 +54,21 @@ async fn put(table: &WriteTable, model: &mut BTreeSet<i64>, keys: Vec<i64>) {
 // Delete has no public write API. Replay a decided WAL record with Q paused.
 async fn delete(table: &WriteTable, model: &mut BTreeSet<i64>, keys: Vec<i64>) {
     table.inner.publication.lock().unwrap().index.pause = Some("count delete fixture".into());
-    let revision = table.progress().unwrap().ingested().revision + 1;
+    let csn = table.watermarks().unwrap().committed().csn + 1;
     let payload = tests::batch(keys.clone()).records;
     let codec = KeyCodec::new(table.inner.definition.limits());
     let bound = codec.bind(&table.inner.definition, &payload).unwrap();
-    let record = DecidedRecord {
-        revision,
+    let record = CommitRecord {
+        csn,
         schema_version: table.inner.definition.schema_version(),
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             effect_digest: None,
-            operation_id: format!("delete-{revision}"),
+            operation_id: format!("delete-{csn}"),
             request_digest: [0; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,
-                revision,
-                observed_checkpoint: table.progress().unwrap().checkpoint().revision,
+                csn,
+                observed_checkpoint: table.watermarks().unwrap().checkpointed().csn,
                 affected_rows: keys.len() as u64,
             },
             mutations: (0..keys.len())
@@ -97,9 +97,9 @@ async fn delete(table: &WriteTable, model: &mut BTreeSet<i64>, keys: Vec<i64>) {
     table.inner.publication.lock().unwrap().index.pause = None;
     table.inner.service.index_lane.request(&table.inner);
     table
-        .await_queryable(RevisionToken {
-            identity: table.identity().clone(),
-            revision,
+        .await_indexed(CommitPoint {
+            history: table.identity().clone(),
+            csn,
         })
         .await
         .unwrap();
@@ -227,16 +227,32 @@ async fn t16_visible_counts_follow_model_through_storage_transitions() {
     );
     check(&table, &model, "Tail only").await;
     checkpoint(&table).await;
-    assert!(table.read_view().unwrap().roots().live().is_empty());
+    assert!(
+        table
+            .read_view()
+            .unwrap()
+            .roots()
+            .live_pages()
+            .next()
+            .is_none()
+    );
     check(&table, &model, "base only").await;
     delete(&table, &mut model, vec![2, 7]).await;
     check(&table, &model, "deletes").await;
     put(&table, &mut model, vec![1, 3, 15]).await;
-    assert!(!table.read_view().unwrap().roots().base_overlay().is_empty());
+    assert!(
+        !table
+            .read_view()
+            .unwrap()
+            .roots()
+            .overlays()
+            .next()
+            .is_none()
+    );
     check(&table, &model, "FileOverlay updates").await;
     checkpoint(&table).await;
     let view = table.read_view().unwrap();
-    assert!(view.roots().base_overlay().is_empty());
+    assert!(view.roots().overlays().next().is_none());
     assert!(
         view.directories()
             .unwrap()
@@ -323,15 +339,15 @@ async fn t16_one_tail_revision_crosses_page_boundary() {
         })
         .await
         .unwrap();
-    table.await_queryable(token.revision()).await.unwrap();
-    assert_eq!(token.revision().revision, 1);
+    table.await_indexed(token.commit_point()).await.unwrap();
+    assert_eq!(token.commit_point().csn, 1);
     let view = table.read_view().unwrap();
-    assert!(view.roots().live().len() > 1);
+    assert!(view.roots().live_pages().len() > 1);
     assert!(
         view.roots()
-            .live()
-            .keys()
-            .all(|id| id.revision == token.revision().revision)
+            .live_pages()
+            .map(|(key, _)| key)
+            .all(|id| id.csn == token.commit_point().csn)
     );
     drop(view);
     check(&table, &model, "one revision, 65,537 rows").await;
@@ -454,7 +470,7 @@ async fn t18_increment_filters_limit_and_nullable_count_use_rows() {
     table.inner.publication.lock().unwrap().index.pause = None;
     table.inner.service.index_lane.request(&table.inner);
     table
-        .await_queryable(table.progress().unwrap().ingested())
+        .await_indexed(table.watermarks().unwrap().committed())
         .await
         .unwrap();
     let expected = model.iter().filter(|&&id| id > 5).count();
@@ -494,7 +510,7 @@ async fn t18_increment_filters_limit_and_nullable_count_use_rows() {
         })
         .await
         .unwrap();
-    table.await_queryable(token.revision()).await.unwrap();
+    table.await_indexed(token.commit_point()).await.unwrap();
     let non_null: Vec<_> = model.iter().filter(|&&id| id != 2).collect();
     assert_eq!(
         scalar(
@@ -555,12 +571,7 @@ async fn t16_count_pins_its_snapshot_and_rejects_overlay_underflow() {
     // than the physical file contains; the published index remains unchanged.
     let mut view = (*table.read_view().unwrap()).clone();
     let roots = Arc::make_mut(&mut view.roots);
-    let key = roots.overlay.keys().next().unwrap().clone();
-    let overlay = roots.overlay.get_mut(&key).unwrap();
-    for i in 0..3 {
-        overlay.insert(i).unwrap();
-    }
-    overlay.duplicate_page_for_corruption_test();
+    roots.corrupt_overlay_count();
     let invalid = QuerySnapshot::new(Arc::new(view), None);
     assert!(matches!(
         invalid.visible_rows().count(),
@@ -612,12 +623,12 @@ async fn historical_cut_projects_only_cluster_and_primary() {
     for i in 0..33 {
         let ids: Vec<_> = (i * 4096..(i + 1) * 4096).collect();
         model.extend(ids.iter().copied());
-        let rev = table.put(tests::batch(ids)).await.unwrap().revision();
-        table.await_queryable(rev).await.unwrap();
+        let rev = table.put(tests::batch(ids)).await.unwrap().commit_point();
+        table.await_indexed(rev).await.unwrap();
     }
-    assert_eq!(table.read_view().unwrap().queryable(), 33);
+    assert_eq!(table.read_view().unwrap().indexed_csn(), 33);
     let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(ready.target.revision, 32);
+    assert_eq!(ready.target.csn, 32);
     assert_eq!(ready.utilization.winners, 131072);
     assert_eq!(
         table
@@ -626,7 +637,7 @@ async fn historical_cut_projects_only_cluster_and_primary() {
             .wait()
             .await
             .unwrap()
-            .revision,
+            .csn,
         32
     );
     table.discard_local_checkpoint().await.unwrap();
@@ -659,9 +670,8 @@ async fn scattered_storage_masks_retain_the_pinned_generation() {
         let pinned = table.read_view().unwrap();
         let count = pinned
             .roots()
-            .base_overlay()
-            .values()
-            .map(|file| file.cardinality())
+            .overlays()
+            .map(|(_, file)| file.cardinality())
             .sum::<u64>();
         let keys = tests::batch(group.clone()).records.project(&[0]).unwrap();
         let receipt = table
@@ -671,21 +681,20 @@ async fn scattered_storage_masks_retain_the_pinned_generation() {
             })
             .await
             .unwrap();
-        table.await_queryable(receipt.revision()).await.unwrap();
+        table.await_indexed(receipt.commit_point()).await.unwrap();
         for key in group {
             assert!(model.remove(&key));
         }
         assert_eq!(
             pinned
                 .roots()
-                .base_overlay()
-                .values()
-                .map(|file| file.cardinality())
+                .overlays()
+                .map(|(_, file)| file.cardinality())
                 .sum::<u64>(),
             count
         );
         let view = table.read_view().unwrap();
-        assert_eq!(view.roots().base_overlay().len(), 100);
+        assert_eq!(view.roots().overlays().len(), 100);
         assert!(view.roots().generations().iter().all(|owner| {
             owner
                 .get()

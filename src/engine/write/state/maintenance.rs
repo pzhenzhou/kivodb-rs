@@ -10,6 +10,7 @@ use super::input;
 use super::retry::{Retry, RetrySample};
 use super::runs::RawRecord;
 use crate::common::config::CheckpointConfig;
+use crate::common::identity::CommitSeq;
 use crate::domain::error::EngineError;
 use crate::visibility::ReadView;
 use crate::wal::PurgeReport;
@@ -22,7 +23,7 @@ pub struct MaintenanceSample {
     pub base_files: u64,
     pub compaction_active: bool,
     pub compaction: CompactionSample,
-    pub queryable_lag: u64,
+    pub index_lag: u64,
     pub checkpoint_lag: u64,
     pub uncheckpointed_bytes: u64,
     pub oldest_uncheckpointed_age: Duration,
@@ -66,7 +67,10 @@ pub(in crate::write) struct MaintenanceState {
     #[cfg(test)]
     fail_reclaims: usize,
     requested: u64,
+    eligible_since: Option<Instant>,
+    drain: Option<u64>,
     driving: bool,
+    authority_retry: Retry,
     checkpoint_retry: Retry,
     reclaim_retry: Retry,
     last_checkpoint: Instant,
@@ -87,7 +91,10 @@ impl Default for MaintenanceState {
             fail_reclaims: 0,
             selection_turn: SelectionTurn::Checkpoint,
             requested: 0,
+            eligible_since: None,
+            drain: None,
             driving: false,
+            authority_retry: Retry::default(),
             checkpoint_retry: Retry::default(),
             reclaim_retry: Retry::default(),
             last_checkpoint: Instant::now(),
@@ -108,7 +115,7 @@ impl MaintenanceState {
         for raw in removed {
             raw.retention
                 .retire(&self.retired_raw_bytes, raw.logical_bytes());
-            self.retired.entry(raw.record.revision).or_insert_with(|| {
+            self.retired.entry(raw.record.csn).or_insert_with(|| {
                 (
                     Arc::downgrade(&raw.retention),
                     raw.logical_bytes(),
@@ -119,7 +126,10 @@ impl MaintenanceState {
     }
 
     pub(in crate::write) fn record_installed(&mut self, old: &ReadView, c: u64) {
-        if c > old.checkpoint() && self.selection_turn == SelectionTurn::AwaitingInstall {
+        if c <= old.checkpoint_csn() {
+            return;
+        }
+        if self.selection_turn == SelectionTurn::AwaitingInstall {
             self.selection_turn = SelectionTurn::Available;
         }
         self.last_checkpoint = Instant::now();
@@ -142,13 +152,33 @@ impl MaintenanceState {
         };
     }
 
-    pub(in crate::write) fn record_compaction_queued(&mut self) {
+    pub(in crate::write) fn request_drain(&mut self, c: u64, i: u64, now: Instant) {
+        self.drain = Some(i);
+        if c < i {
+            self.request_drive(i, now);
+        }
+    }
+
+    pub(in crate::write) fn record_compaction_queued(&mut self) -> Instant {
         self.last_compaction = Instant::now();
         self.selection_turn = SelectionTurn::Checkpoint;
+        *self.eligible_since.get_or_insert(self.last_compaction)
+    }
+
+    pub(in crate::write) fn serviced(&mut self) {
+        self.eligible_since = None;
     }
 
     pub(in crate::write) fn compaction_interval_due(&self, interval: Duration) -> bool {
         self.last_compaction.elapsed() >= interval
+    }
+
+    pub(in crate::write) fn authority_ready(&self, now: Instant) -> bool {
+        self.authority_retry.ready(now)
+    }
+
+    pub(in crate::write) fn authority_resolved(&mut self) {
+        self.authority_retry.success();
     }
 
     pub(in crate::write) fn checkpoint_retry_ready(&self, now: Instant) -> bool {
@@ -183,11 +213,12 @@ impl MaintenanceState {
         config: &CheckpointConfig,
     ) {
         if matches!(error, EngineError::PublicationExcluded { .. }) {
+            self.authority_resolved();
             self.driving = true;
             self.checkpoint_retry
                 .retry_after(config.retry_interval, Instant::now());
         } else if pending {
-            self.checkpoint_retry
+            self.authority_retry
                 .fail(error, attempts, config, Instant::now());
         }
     }
@@ -197,8 +228,9 @@ impl MaintenanceState {
     }
 
     pub(in crate::write) fn active_failure(&self) -> Option<EngineError> {
-        self.checkpoint_retry
+        self.authority_retry
             .active_failure()
+            .or_else(|| self.checkpoint_retry.active_failure())
             .or_else(|| self.reclaim_retry.active_failure())
     }
 
@@ -207,6 +239,7 @@ impl MaintenanceState {
     pub(in crate::write) fn close_failure(&self) -> Option<EngineError> {
         self.reclaim_retry
             .active_failure()
+            .or_else(|| self.authority_retry.non_capacity_failure())
             .or_else(|| self.checkpoint_retry.non_capacity_failure())
     }
 
@@ -215,24 +248,26 @@ impl MaintenanceState {
     }
 
     pub(in crate::write) fn resume_interrupted(&mut self) {
+        self.authority_retry.resume_interrupted();
         self.checkpoint_retry.resume_interrupted();
     }
 
-    pub(in crate::write) fn request_drive(&mut self, ingested: u64, now: Instant) {
-        self.requested = self.requested.max(ingested);
+    pub(in crate::write) fn request_drive(&mut self, committed: u64, now: Instant) {
+        self.requested = self.requested.max(committed);
         self.driving = true;
         // Expedite only a completed recoverable round; never reset active work.
+        self.authority_retry.expedite(now);
         self.checkpoint_retry.expedite(now);
         self.reclaim_retry.expedite(now);
     }
 
     pub(in crate::write) fn retain_consumer(
         &mut self,
-        safe_revision: u64,
-        ingested: u64,
+        safe_csn: CommitSeq,
+        committed: u64,
         pending_capacity: usize,
     ) -> Result<u64, EngineError> {
-        if safe_revision < self.authorized || safe_revision > ingested {
+        if safe_csn < self.authorized || safe_csn > committed {
             return Err(input::invalid("consumer starts outside retained WAL"));
         }
         if self.consumers.len() >= pending_capacity {
@@ -245,20 +280,20 @@ impl MaintenanceState {
             .checked_add(1)
             .ok_or_else(|| input::invalid("consumer ID exhausted"))?;
         let id = self.next_consumer;
-        self.consumers.insert(id, safe_revision);
+        self.consumers.insert(id, safe_csn);
         Ok(id)
     }
 
     pub(in crate::write) fn advance_consumer(
         &mut self,
         id: u64,
-        safe_revision: u64,
+        safe_csn: CommitSeq,
     ) -> Result<(), EngineError> {
         let old = self.consumers.get_mut(&id).ok_or(EngineError::Closed)?;
-        if safe_revision < *old {
+        if safe_csn < *old {
             return Err(input::invalid("consumer boundary regressed"));
         }
-        *old = safe_revision;
+        *old = safe_csn;
         Ok(())
     }
 
@@ -349,36 +384,49 @@ impl MaintenanceState {
         rows: u64,
         cfg: &CheckpointConfig,
     ) -> (bool, bool, bool) {
+        let due =
+            c < q && !cfg.interval.is_zero() && self.last_checkpoint.elapsed() >= cfg.interval;
+        let ordinary =
+            !self.checkpoint_priority(c, backlog_driving, uncheckpointed_bytes, rows, cfg);
         if c < q
+            // Crossing a batch boundary chooses a priority and a cut.
+            // The configured trigger still owns automatic publication.
             && (backlog_driving
                 || (cfg.trigger_bytes > 0
                     && (uncheckpointed_bytes >= cfg.trigger_bytes
                         || cfg.trigger_bytes <= cfg.batch_bytes && rows >= cfg.batch_rows))
-                || (!cfg.interval.is_zero() && self.last_checkpoint.elapsed() >= cfg.interval))
+                || due)
         {
             self.driving = true;
         }
-        let ordinary =
-            !self.checkpoint_priority(c, backlog_driving, uncheckpointed_bytes, rows, cfg);
-        (
-            self.driving,
-            ordinary,
-            c == q
-                || ordinary && (!self.driving || self.selection_turn == SelectionTurn::Available),
-        )
+        // One advancing cut earns at most one selection turn. A full batch,
+        // explicit drive or pressure always takes priority over that credit.
+        let drained = self.drain.is_some_and(|target| c >= target && c == q);
+        if self.drain.is_some_and(|target| c >= target) {
+            self.drain = None;
+        }
+        let select = !drained
+            && ordinary
+            && (self.selection_turn == SelectionTurn::Available
+                || (!due && (c == q || !self.driving)));
+        (self.driving, ordinary, select)
     }
 
     pub(in crate::write) fn snapshot_base(&self) -> (RetiredMap, MaintenanceSample) {
         (self.retired.clone(), self.sample.clone())
     }
 
-    pub(in crate::write) fn remove_retired(&mut self, revision: u64) {
-        let removed = self.retired.remove(&revision);
+    pub(in crate::write) fn remove_retired(&mut self, csn: CommitSeq) {
+        let removed = self.retired.remove(&csn);
         drop(removed);
     }
 
     pub(in crate::write) fn populate_retry_sample(&self, sample: &mut MaintenanceSample) {
-        sample.checkpoint_retry = self.checkpoint_retry.snapshot();
+        sample.checkpoint_retry = if self.authority_retry.active_failure().is_some() {
+            self.authority_retry.snapshot()
+        } else {
+            self.checkpoint_retry.snapshot()
+        };
         sample.reclaim_retry = self.reclaim_retry.snapshot();
         sample.failure = sample
             .checkpoint_retry
@@ -386,13 +434,69 @@ impl MaintenanceState {
             .clone()
             .or_else(|| sample.reclaim_retry.failure.clone());
         sample.retry_exhausted =
-            Retry::is_any_exhausted(&self.checkpoint_retry, &self.reclaim_retry);
+            Retry::is_any_exhausted(&self.checkpoint_retry, &self.reclaim_retry)
+                || Retry::is_any_exhausted(&self.authority_retry, &self.reclaim_retry);
     }
 }
 
 #[cfg(test)]
 mod pressure_tests {
     use super::*;
+
+    #[test]
+    fn m9_drain_does_not_start_maintenance() {
+        let cfg = CheckpointConfig::default();
+        let mut state = MaintenanceState::default();
+        let now = state.last_checkpoint;
+        state.request_drain(7, 7, now);
+        assert_eq!(
+            state.evaluate_driving(7, 7, false, 0, 0, &cfg),
+            (false, true, false)
+        );
+        state.request_drain(7, 10, now);
+        assert_eq!(
+            state.evaluate_driving(7, 7, false, 5, 1, &cfg),
+            (true, false, false)
+        );
+        let age = state.record_compaction_queued();
+        assert_eq!(age, state.record_compaction_queued());
+        state.serviced();
+        assert!(state.eligible_since.is_none());
+    }
+
+    #[test]
+    fn m9_batch_limit_does_not_publish_an_explicit_cut() {
+        let cfg = CheckpointConfig {
+            trigger_bytes: u64::MAX,
+            interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let mut state = MaintenanceState::default();
+        assert_eq!(
+            state.evaluate_driving(1, 10, false, 1, cfg.batch_rows + 1, &cfg),
+            (false, false, false)
+        );
+        assert_eq!(
+            state.evaluate_driving(1, 10, true, 1, cfg.batch_rows + 1, &cfg),
+            (true, false, false)
+        );
+    }
+
+    #[test]
+    fn m9_due_checkpoint_preserves_one_earned_selection() {
+        let cfg = CheckpointConfig {
+            interval: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let mut state = MaintenanceState::default();
+        state.last_checkpoint -= cfg.interval;
+        assert!(!state.evaluate_driving(1, 2, false, 1, 1, &cfg).2);
+        state.selection_turn = SelectionTurn::Available;
+        assert!(!state.evaluate_driving(1, 2, true, 1, 1, &cfg).2);
+        assert!(state.evaluate_driving(1, 2, false, 1, 1, &cfg).2);
+        state.record_compaction_queued();
+        assert!(!state.evaluate_driving(1, 2, false, 1, 1, &cfg).2);
+    }
 
     #[test]
     fn full_backlog_preempts_available_selection() {

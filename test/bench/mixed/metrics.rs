@@ -5,10 +5,27 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
+use kivodb::api::IndexTracker;
+use kivodb::write::CompactionSample;
 use serde_json::{Value, json};
 
 use crate::Result;
 use crate::operation::Completion;
+
+#[test]
+fn compaction_report_separates_pause_high_water_from_deltas() {
+    let mut before = CompactionSample::default();
+    before.lifecycle.index_pause_max_us = 50;
+    before.lifecycle.index_pause_total_us = 70;
+    let mut after = before.clone();
+    after.lifecycle.index_pause_total_us += 10;
+    after.lifecycle.publications += 1;
+    let report = compaction(&before, &after);
+    assert_eq!(report["through_drain"]["publications"], 1);
+    assert_eq!(report["through_drain"]["index_pause_total_us"], 10);
+    assert_eq!(report["index_pause_lifetime_max_us"], 50);
+    assert!(report["through_drain"].get("index_pause_max_us").is_none());
+}
 
 #[derive(Default)]
 pub struct Distribution {
@@ -125,6 +142,131 @@ fn group_seconds(value: &Value) -> String {
         .unwrap_or_else(|| "n/a".into())
 }
 
+/// The caller samples outside the locked load window and before correctness probes.
+pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value {
+    fn counters(sample: &CompactionSample) -> BTreeMap<String, u64> {
+        let c = &sample.lifecycle;
+        let mut totals = BTreeMap::from([
+            ("checks".to_owned(), sample.checks),
+            ("selected".to_owned(), c.selected),
+            ("selected_overlap".to_owned(), c.selected_by_reason[0]),
+            ("selected_dead_rows".to_owned(), c.selected_by_reason[1]),
+            ("selected_small_files".to_owned(), c.selected_by_reason[2]),
+            (
+                "ordinal_builds_completed".to_owned(),
+                c.ordinal_builds_completed,
+            ),
+            ("ordinal_encoded_bytes".to_owned(), c.ordinal_encoded_bytes),
+            ("ordinal_publications".to_owned(), c.ordinal_publications),
+            ("no_candidate".to_owned(), c.no_candidate),
+            ("builds".to_owned(), c.builds),
+            ("builds_completed".to_owned(), c.builds_completed),
+            ("publications".to_owned(), c.publications),
+            ("input_files".to_owned(), c.input_files),
+            ("output_files".to_owned(), c.output_files),
+            ("moved_rows".to_owned(), c.moved_rows),
+            ("encoded_bytes".to_owned(), c.encoded_bytes),
+            ("index_pause_count".to_owned(), c.index_pause_count),
+            ("index_pause_total_us".to_owned(), c.index_pause_total_us),
+        ]);
+        for (cause, count) in c.selection_rejections() {
+            totals.insert(format!("selection_rejections_{cause}"), count);
+        }
+        for (stage, reason, count) in c.terminal_rejections() {
+            totals.insert(format!("terminal_rejections_{stage}_{reason}"), count);
+        }
+        totals
+    }
+    let jobs = after
+        .lifecycle
+        .jobs()
+        .filter(|job| {
+            !before.lifecycle.jobs().any(|old| {
+                old.publication == job.publication
+                    && old.installed == job.installed
+                    && old.upload_attempt_bytes == job.upload_attempt_bytes
+            })
+        })
+        .collect::<Vec<_>>();
+    let start = counters(before);
+    let end = counters(after);
+    let delta: BTreeMap<_, _> = end
+        .iter()
+        .map(|(name, n)| {
+            (
+                name,
+                n.saturating_sub(start.get(name).copied().unwrap_or_default()),
+            )
+        })
+        .collect();
+    json!({
+        "jobs": jobs,
+        "jobs_evicted": after.lifecycle.jobs_evicted()-before.lifecycle.jobs_evicted(),
+        "start": start,
+        "after_drain": end,
+        "through_drain": delta,
+        "index_pause_lifetime_max_us": after.lifecycle.index_pause_max_us,
+    })
+}
+
+/// Cumulative counters and gauges outside the measured window. The locked
+/// interval stream supplies I, Q and C at each sample.
+pub fn diagnostics(
+    table: &kivodb::write::WriteTable,
+    db: &kivodb::database::Database<kivodb::object_store::S3Store>,
+) -> Result<Value> {
+    let cache = db.cache_sample().work;
+    let read = table.read_sample();
+    let checkpoint = table.checkpoint_sample();
+    let progress = table.watermarks()?;
+    let [base, patch, delta, shard, metadata, manifest] = checkpoint.attempts_by_class;
+    if checkpoint.attempts_by_class.iter().sum::<u64>() != checkpoint.upload_attempt_bytes {
+        return Err("inconsistent checkpoint upload totals".into());
+    }
+    Ok(json!({
+        "resident_cache_bytes": cache.resident_charged_bytes,
+        "decoded_charged_bytes": cache.decoded_charged_bytes,
+        "column_work": {
+            "predicate_acquisitions": cache.predicate_acquisitions,
+            "skipped_blocks": cache.skipped_blocks,
+            "block_regroups": cache.block_regroups,
+            "packed_scans": cache.packed_scans,
+            "packed_rows": cache.packed_rows,
+            "column_fills": cache.column_fills,
+            "column_joins": cache.column_joins,
+            "fill_rows": cache.fill_rows,
+            "fill_us": cache.fill_us,
+            "wait_us": cache.wait_us
+        },
+        "scan_service": {
+            "cpu_turn_ns": read.cpu_turn_ns,
+            "cpu_slot_wait_ns": read.cpu_slot_wait_ns,
+            "scan_polls": read.scan_polls,
+            "scan_service_ns": read.scan_service_ns,
+            "scan_partition_max_ns": read.scan_partition_max_ns,
+            "scan_poll_max_ns": read.scan_poll_max_ns,
+        },
+        "resident_indexed_bytes": cache.resident_indexed_bytes,
+        "query_retained_bytes": cache.query_retained_bytes,
+        "scan_selected_files": read.scan_selected_files,
+        "scan_executed_files": read.scan_executed_files,
+        "scan_tasks": read.scan_tasks,
+        "scan_tail_tasks": read.scan_tail_tasks,
+        "scan_footer_inits": read.scan_footer_inits,
+        "scan_files": read.scan_files,
+        "scan_opens": read.scan_opens,
+        "i_minus_q": progress.committed().csn - progress.indexed().csn,
+        "q_minus_c": progress.indexed().csn - progress.checkpointed().csn,
+        "upload_attempt_bytes": {"base":base,"patch":patch,"pk_delta":delta,"pk_shard":shard,"metadata":metadata,"manifest":manifest},
+        "queue_us": {"build":checkpoint.build_queue.as_micros(),"upload":checkpoint.upload_cpu_queue.as_micros(),"install":checkpoint.prepare_install_cpu_queue.as_micros()},
+        "compaction_queue_us": checkpoint.compaction_queue.as_micros(),
+        "physical_remap_us": checkpoint.physical_remap.as_micros(),
+        "current_cas_us": checkpoint.current_cas.as_micros(),
+        "local_switch_us": checkpoint.local_switch.as_micros(),
+        "overlay_rebase_us": checkpoint.overlay_rebase.as_micros(),
+    }))
+}
+
 pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     let temp_file = dir.join("report.json.tmp");
     serde_json::to_writer_pretty(File::create(&temp_file)?, report)?;
@@ -170,6 +312,24 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     )?;
     if let Some(failure) = report["failure"].as_str() {
         writeln!(summary, "Run failed: {failure}\n")?;
+    }
+    for round in report["rounds"].as_array().into_iter().flatten() {
+        if let Some(c) = round["compaction"]["through_drain"].as_object() {
+            writeln!(
+                summary,
+                "### Round {} compaction through drain\n",
+                round["round_id"]
+            )?;
+            writeln!(summary, "| Counter | Change |\n|---|---:|")?;
+            for (name, value) in c {
+                writeln!(summary, "| {name} | {value} |")?;
+            }
+            writeln!(
+                summary,
+                "\nLifetime maximum physical index pause was {} µs.\n",
+                round["compaction"]["index_pause_lifetime_max_us"]
+            )?;
+        }
     }
     writeln!(
         summary,

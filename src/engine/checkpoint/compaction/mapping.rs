@@ -23,6 +23,9 @@ pub(crate) struct Mapping {
     pub inputs: Vec<FileState>,
     pub paths: Vec<PathBuf>,
     pub counts: Vec<u64>,
+    /// Exclusive merged ordinal and selected fanout. Runs change only at
+    /// selected endpoints, so there are at most 4 * max_inputs - 1 runs.
+    pub coverage: Vec<(u64, usize)>,
 }
 impl Mapping {
     pub fn append(
@@ -121,6 +124,7 @@ impl<R: Read + Seek> MappingReader<R> {
         Ok(record)
     }
 
+    #[cfg(test)]
     pub fn lookup(&mut self, ordinal: u64) -> Result<Position, EngineError> {
         // Both remap passes visit ascending ordinals. Only a new pass or
         // an arbitrary directory lookup needs a backwards seek.

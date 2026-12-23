@@ -1,4 +1,4 @@
-//! History identities and revision domains shared by storage and the engine.
+//! History identities and commit sequences shared by storage and the engine.
 
 use serde::{Deserialize, Serialize};
 
@@ -35,43 +35,50 @@ impl std::fmt::Display for OperationId {
     }
 }
 
+/// Commit sequence number within a table history. Zero denotes the empty prefix.
+pub type CommitSeq = u64;
+
+/// Generation of a published table manifest, independent of the checkpoint CSN.
+pub type ManifestGeneration = u64;
+
 /// A table history that must never be reused.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LogIdentity {
+pub struct TableHistory {
     /// Nonempty table identity assigned by the caller.
     pub table_id: String,
     /// Nonempty history identity. This is not an ordering counter.
-    pub history_epoch: String,
+    #[serde(rename = "history_epoch")]
+    pub history_id: String,
 }
 
-/// A revision bound to one history. Cross-history ordering is undefined.
+/// An inclusive commit prefix in one table history.
 ///
-/// Check the complete identity before comparing revision numbers. Zero denotes
-/// the empty prefix. Tokens deliberately do not implement ordering.
+/// Check the complete identity before comparing CSNs. Zero denotes
+/// the empty prefix. Commit points have no cross-history ordering.
 ///
 /// ```compile_fail
-/// use kivodb::common::identity::RevisionToken;
-/// fn compare(a: RevisionToken, b: RevisionToken) -> bool { a < b }
+/// use kivodb::common::identity::CommitPoint;
+/// fn compare(a: CommitPoint, b: CommitPoint) -> bool { a < b }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RevisionToken {
-    /// Table and history that own the revision.
-    pub identity: LogIdentity,
-    /// Last revision in the prefix, including this revision.
-    pub revision: u64,
+pub struct CommitPoint {
+    /// Table and history that own the CSN.
+    pub history: TableHistory,
+    /// Inclusive upper bound of the committed prefix.
+    pub csn: CommitSeq,
 }
 
 /// The position of a row mutation within one history.
 ///
-/// Compare stamps only after checking the containing history. Revision ordering
+/// Compare stamps only after checking the containing history. CSN ordering
 /// takes precedence over mutation ordering. The ordinal is the zero-based WAL
 /// mutation-vector position, not an Arrow payload row or checkpoint file row.
 /// Schema and result-only records have no row stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct VersionStamp {
-    /// Nonzero revision of the complete atomic operation.
-    pub revision: u64,
+pub struct MutationStamp {
+    /// Nonzero CSN of the complete atomic operation.
+    pub csn: CommitSeq,
     /// Zero-based mutation position within that operation.
     pub mutation_ordinal: u64,
 }
@@ -82,7 +89,7 @@ pub(crate) fn fresh_id() -> String {
 }
 
 /// Identity of one in-memory raw run. Recovery creates fresh identities.
-/// This value is never a persisted FileID or a business revision.
+/// This value is never a persisted FileID or a business CSN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RunId(u128);
 impl RunId {

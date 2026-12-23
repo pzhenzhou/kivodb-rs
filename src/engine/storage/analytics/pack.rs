@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::file_write::{ArtifactBytes, DataObjects, EncodedArtifact, FileTicket, FileWriter};
+use super::file_write::{
+    ArtifactBytes, DataObjects, EncodedArtifact, FileWriter, PendingFileWrite,
+};
 use super::page::Page;
 use super::tree::{Candidate, Link, LocalRef, Node};
 use super::*;
@@ -35,12 +37,12 @@ struct Metadata {
 struct Pending {
     key: ObjectKey,
     count: usize,
-    encoding: Option<FileTicket<EncodedArtifact<Metadata>>>,
+    encoding: Option<PendingFileWrite<EncodedArtifact<Metadata>>>,
     encoded: Option<EncodedArtifact<Metadata>>,
-    upload: Option<FileTicket<Arc<ObjectRef>>>,
+    upload: Option<PendingFileWrite<Arc<ObjectRef>>>,
 }
 /// A complete local dependency graph and its original upload identities. Keep
-/// this owner across errors. A canceled finish future leaves the active ticket
+/// this owner across errors. A canceled finish future leaves the active observer
 /// here; a subsequent finish joins that same task before starting new work.
 pub struct PackProposal {
     candidate: Candidate,
@@ -237,8 +239,8 @@ impl PackProposal {
                 });
             }
             let pending = self.pending.as_mut().unwrap();
-            if let Some(ticket) = &mut pending.encoding {
-                let result = ticket.wait_mut().await;
+            if let Some(observer) = &mut pending.encoding {
+                let result = observer.wait_mut().await;
                 pending.encoding = None;
                 match result {
                     Ok(encoded) => pending.encoded = Some(encoded),

@@ -21,7 +21,14 @@ pub(in crate::query) enum Delivery {
 }
 
 #[derive(Default)]
-pub(super) struct CacheWork {
+pub(in crate::query) struct CacheWork {
+    predicate_acquisitions: AtomicU64,
+    skipped_blocks: AtomicU64,
+    block_regroups: AtomicU64,
+    packed_scans: AtomicU64,
+    packed_rows: AtomicU64,
+    column_fills: AtomicU64,
+    column_joins: AtomicU64,
     fill_rows: [AtomicU64; 3],
     fill_us: [AtomicU64; 3],
     conversion_rows: [AtomicU64; 3],
@@ -49,7 +56,45 @@ impl Drop for WorkTimer<'_> {
     }
 }
 
+impl super::ReadCache {
+    pub(in crate::query) fn observations(&self) -> &CacheWork {
+        &self.work
+    }
+}
+
 impl CacheWork {
+    pub(in crate::query) fn record_phase(
+        &self,
+        phase: ColumnPhase,
+        keys: usize,
+        fills: usize,
+        joins: usize,
+    ) {
+        if matches!(phase, ColumnPhase::Predicate) {
+            self.predicate_acquisitions
+                .fetch_add(keys as u64, Ordering::Relaxed);
+        }
+        if fills != 0 {
+            self.column_fills.fetch_add(fills as u64, Ordering::Relaxed);
+        }
+        if joins != 0 {
+            self.column_joins.fetch_add(joins as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(in crate::query) fn record_packed(&self, rows: usize) {
+        self.packed_scans.fetch_add(1, Ordering::Relaxed);
+        self.packed_rows.fetch_add(rows as u64, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn record_skipped_block(&self) {
+        self.skipped_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn record_regroup(&self) {
+        self.block_regroups.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(in crate::query) fn fill(&self, phase: ColumnPhase) -> WorkTimer<'_> {
         WorkTimer {
             counter: &self.fill_us[phase as usize],
@@ -96,6 +141,13 @@ impl CacheWork {
     pub(in crate::query) fn sample(&self) -> CacheWorkSample {
         let load = |values: &[AtomicU64; 3]| array::from_fn(|i| values[i].load(Ordering::Relaxed));
         CacheWorkSample {
+            predicate_acquisitions: self.predicate_acquisitions.load(Ordering::Relaxed),
+            skipped_blocks: self.skipped_blocks.load(Ordering::Relaxed),
+            block_regroups: self.block_regroups.load(Ordering::Relaxed),
+            packed_scans: self.packed_scans.load(Ordering::Relaxed),
+            packed_rows: self.packed_rows.load(Ordering::Relaxed),
+            column_fills: self.column_fills.load(Ordering::Relaxed),
+            column_joins: self.column_joins.load(Ordering::Relaxed),
             fill_rows: load(&self.fill_rows),
             fill_us: load(&self.fill_us),
             conversion_rows: load(&self.conversion_rows),

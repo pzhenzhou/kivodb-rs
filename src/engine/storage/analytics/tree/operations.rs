@@ -265,7 +265,7 @@ impl Tree {
         reservation: &mut NodeReservation,
     ) -> Result<Candidate, BuildError> {
         if reservation.identity.table_id != self.binding.table
-            || reservation.identity.history_epoch != self.binding.history
+            || reservation.identity.history_id != self.binding.history
         {
             return Err(FormatError::Conflict("node reservation history").into());
         }

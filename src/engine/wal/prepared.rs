@@ -3,15 +3,16 @@ use super::backend::KivoWalEntry;
 use super::codec::{DataInput, PreparedData, invalid, limit};
 use super::{codec, *};
 use crate::common::config::WalConfig;
+use crate::common::identity::CommitSeq;
 use crate::storage::ValidatedBatch;
 
 pub(crate) struct PutPayload {
     data: PreparedData,
 }
 pub(crate) struct EncodedPut {
-    identity: LogIdentity,
+    identity: TableHistory,
     schema_version: u64,
-    revision: u64,
+    csn: CommitSeq,
     bytes: Vec<u8>,
 }
 impl EncodedPut {
@@ -22,7 +23,7 @@ impl EncodedPut {
 impl PutPayload {
     #[cfg(test)]
     pub(crate) fn new(
-        identity: LogIdentity,
+        identity: TableHistory,
         schema_version: u64,
         operation: String,
         digest: [u8; 32],
@@ -58,7 +59,7 @@ impl PutPayload {
         Ok(Self { data })
     }
 
-    pub(crate) fn assignment(
+    pub(crate) fn patch(
         input: DataInput<ValidatedBatch>,
         config: &WalConfig,
     ) -> Result<Self, WalError> {
@@ -76,12 +77,12 @@ impl PutPayload {
 
     /// Only a selected envelope transfers its checked effects to the run.
     /// A deferred suffix still owns the input for revision reassignment.
-    pub(crate) fn into_record(self, result: OperationResult) -> DecidedRecord {
+    pub(crate) fn into_record(self, result: OperationResult) -> CommitRecord {
         let input = self.data.into_input();
-        DecidedRecord {
-            revision: result.revision,
+        CommitRecord {
+            csn: result.csn,
             schema_version: input.schema_version,
-            body: RecordBody::Data {
+            body: CommitBody::Data {
                 operation_id: input.operation_id,
                 request_digest: input.request_digest,
                 effect_digest: input.effect_digest,
@@ -106,7 +107,7 @@ impl PutPayload {
         Ok(EncodedPut {
             identity,
             schema_version,
-            revision: result.revision,
+            csn: result.csn,
             bytes: self.data.finalize(result)?,
         })
     }
@@ -142,12 +143,12 @@ pub(super) fn group(
             i32::MAX as u64,
         )?;
         bindings.push(RecordBinding {
-            revision: record.revision,
+            csn: record.csn,
             schema_version: record.schema_version,
             definition: None,
         });
         let mut entry = KivoWalEntry::new();
-        entry.index = record.revision;
+        entry.index = record.csn;
         entry.record = record.bytes;
         entries.push(entry);
     }
@@ -161,7 +162,7 @@ pub(super) fn group(
 
 /// State-dependent checks retained after the original rows have been encoded.
 pub(super) struct RecordBinding {
-    pub(super) revision: u64,
+    pub(super) csn: CommitSeq,
     pub(super) schema_version: u64,
     pub(super) definition: Option<SchemaDefinition>,
 }
@@ -169,7 +170,7 @@ pub(super) struct RecordBinding {
 /// Checked envelopes retain schema bindings, but do not retain raw input rows.
 /// Construction depends only on immutable input and the store's fixed limits.
 pub(super) struct PreparedAppend {
-    pub(super) identity: LogIdentity,
+    pub(super) identity: TableHistory,
     pub(super) bindings: Vec<RecordBinding>,
     pub(super) entries: Vec<KivoWalEntry>,
     pub(super) encoded_bytes: u64,
@@ -177,11 +178,11 @@ pub(super) struct PreparedAppend {
 
 enum PendingEncoding {
     Data(codec::PreparedData, OperationResult),
-    Schema(DecidedRecord),
+    Schema(CommitRecord),
 }
 /// Payload preparation and decision finalization have independent CPU capacity.
 pub(super) struct PreparedGroup {
-    identity: LogIdentity,
+    identity: TableHistory,
     records: Vec<(RecordBinding, PendingEncoding)>,
     config: WalConfig,
 }
@@ -200,15 +201,15 @@ impl PreparedGroup {
         let mut ipc_bytes = 0_u64;
         for record in input.records {
             let binding = RecordBinding {
-                revision: record.revision,
+                csn: record.csn,
                 schema_version: record.schema_version,
                 definition: match &record.body {
-                    RecordBody::Schema { definition } => Some(definition.clone()),
+                    CommitBody::Schema { definition } => Some(definition.clone()),
                     _ => None,
                 },
             };
             let body = match record.body {
-                RecordBody::Data {
+                CommitBody::Data {
                     operation_id,
                     request_digest,
                     effect_digest,
@@ -216,7 +217,7 @@ impl PreparedGroup {
                     mutations,
                     payload,
                 } => {
-                    if result.revision != record.revision {
+                    if result.csn != record.csn {
                         return Err(invalid("record/result revision mismatch"));
                     }
                     PendingEncoding::Data(
@@ -235,7 +236,7 @@ impl PreparedGroup {
                         result,
                     )
                 }
-                body => PendingEncoding::Schema(DecidedRecord { body, ..record }),
+                body => PendingEncoding::Schema(CommitRecord { body, ..record }),
             };
             if let PendingEncoding::Data(data, _) = &body {
                 ipc_bytes = ipc_bytes.saturating_add(data.ipc_bytes() as u64);
@@ -277,7 +278,7 @@ impl PreparedGroup {
                 .ok_or_else(|| invalid("backend byte overflow"))?;
             limit("backend entry bytes", wrapped_bytes, i32::MAX as u64)?;
             let mut entry = KivoWalEntry::new();
-            entry.index = binding.revision;
+            entry.index = binding.csn;
             entry.record = bytes;
             entries.push(entry);
             bindings.push(binding);
@@ -308,11 +309,11 @@ impl PreparedAppend {
         let mut bindings = Vec::with_capacity(input.records.len());
         for record in input.records {
             let binding = RecordBinding {
-                revision: record.revision,
+                csn: record.csn,
                 schema_version: record.schema_version,
                 definition: match &record.body {
-                    RecordBody::Schema { definition } => Some(definition.clone()),
-                    RecordBody::Data { .. } => None,
+                    CommitBody::Schema { definition } => Some(definition.clone()),
+                    CommitBody::Data { .. } => None,
                 },
             };
             let bytes = codec::encode_owned(input.identity.clone(), record, config)?;
@@ -326,7 +327,7 @@ impl PreparedAppend {
                 .ok_or_else(|| invalid("backend byte overflow"))?;
             limit("backend entry bytes", wrapped_bytes, i32::MAX as u64)?;
             let mut entry = KivoWalEntry::new();
-            entry.index = binding.revision;
+            entry.index = binding.csn;
             entry.record = bytes;
             entries.push(entry);
             bindings.push(binding);

@@ -22,19 +22,19 @@ use crate::query::snapshot::{FileVisibility, Hidden};
 use crate::storage::pk_columns;
 
 #[cfg(test)]
-fn calls_map() -> &'static Mutex<HashMap<crate::common::identity::LogIdentity, u64>> {
-    static CALLS: OnceLock<Mutex<HashMap<crate::common::identity::LogIdentity, u64>>> =
+fn calls_map() -> &'static Mutex<HashMap<crate::common::identity::TableHistory, u64>> {
+    static CALLS: OnceLock<Mutex<HashMap<crate::common::identity::TableHistory, u64>>> =
         OnceLock::new();
     CALLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[cfg(test)]
-pub(crate) fn reset_test_calls(identity: &crate::common::identity::LogIdentity) {
+pub(crate) fn reset_test_calls(identity: &crate::common::identity::TableHistory) {
     calls_map().lock().unwrap().remove(identity);
 }
 
 #[cfg(test)]
-pub(crate) fn test_calls(identity: &crate::common::identity::LogIdentity) -> u64 {
+pub(crate) fn test_calls(identity: &crate::common::identity::TableHistory) -> u64 {
     calls_map()
         .lock()
         .unwrap()

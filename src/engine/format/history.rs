@@ -173,7 +173,7 @@ impl HistoryFormat {
             version: "1".into(),
             kind: "history_format".into(),
             table_id: table.identity().table_id.clone(),
-            history: table.identity().history_epoch.clone(),
+            history: table.identity().history_id.clone(),
             payload,
         };
         struct Bounded(Vec<u8>);
@@ -241,7 +241,7 @@ impl HistoryFormat {
         let wire: Envelope =
             decode_json(bytes, &limits).map_err(|_| FormatError::Corruption("history metadata"))?;
         if wire.table_id != table.identity().table_id
-            || wire.history != table.identity().history_epoch
+            || wire.history != table.identity().history_id
             || wire.payload.schema != hex(table.fingerprint())
             || wire.payload.layout_version != "1"
         {
@@ -370,9 +370,9 @@ mod tests {
         .unwrap();
         let table = spec
             .compile(
-                crate::common::identity::LogIdentity {
+                crate::common::identity::TableHistory {
                     table_id: "t".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &schema_limits,
             )

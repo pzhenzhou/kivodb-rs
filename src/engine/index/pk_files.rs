@@ -12,7 +12,7 @@ use super::base::{
     BaseLocation, DeletionRequest, DeletionSource, PkRequest, PkResults, PkSnapshot,
 };
 use crate::common::config::FileWriteConfig;
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::object_store::{MetadataObjects, ObjectIdentity, ObjectKey, ObjectVersion, ReadTarget};
@@ -136,7 +136,7 @@ async fn scan<S: MetadataObjects>(
             let data = state.data();
             let domain = state.deleted().domain();
             if domain.0 != schema.identity().table_id
-                || domain.1 != schema.identity().history_epoch
+                || domain.1 != schema.identity().history_id
                 || data.schema() != schema.fingerprint()
                 || data.comparator() != &comparator
             {
@@ -225,11 +225,11 @@ async fn scan<S: MetadataObjects>(
                             .await?,
                     );
                 }
-                let stamp = VersionStamp {
-                    revision: revisions.value(ordinal),
+                let stamp = MutationStamp {
+                    csn: revisions.value(ordinal),
                     mutation_ordinal: mutations.value(ordinal),
                 };
-                if stamp.revision == 0 || stamp.revision > request.snapshot.checkpoint {
+                if stamp.csn == 0 || stamp.csn > request.snapshot.checkpoint {
                     return Err(corrupt("PK stamp outside checkpoint"));
                 }
                 if selection

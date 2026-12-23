@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use super::retry::{Retry, RetrySample};
 use super::runs::RunPin;
 use crate::api::CommitResult;
-use crate::common::identity::{LogIdentity, OperationId};
+use crate::common::identity::{CommitSeq, OperationId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
@@ -52,6 +52,14 @@ impl ServiceHealth {
     }
 }
 
+/// One monotone suffix allowance. Waiting submitters retain only a
+/// receiver, so retiring the physical owner wakes all of them.
+#[derive(Default)]
+pub(in crate::write) struct PhysicalSuffix {
+    pub remaining: std::sync::atomic::AtomicU64,
+    pub retired: watch::Sender<()>,
+}
+
 /// Foreground admission and close gate, parameterized over the worker item type.
 pub(in crate::write) struct Gate<W> {
     pub(in crate::write) active: bool,
@@ -63,6 +71,9 @@ pub(in crate::write) struct Gate<W> {
         HashMap<OperationId, watch::Sender<Option<Result<CommitResult, EngineError>>>>,
     pub(in crate::write) accepted: usize,
     pub(in crate::write) pending_bytes: u64,
+    pub(in crate::write) pending_remap: u64,
+    /// The physical proposal owns the strong reference until it is resolved.
+    pub(in crate::write) suffix: Weak<PhysicalSuffix>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,12 +103,13 @@ pub struct IndexSample {
 /// Zero-copy incremental checkpoint boundary captured at `batch_bytes` / `batch_rows`.
 #[derive(Clone)]
 pub(in crate::write) struct CheckpointAnchor {
-    pub queryable: u64,
+    pub indexed_csn: CommitSeq,
 }
 
 /// A paused view fixes the cut sequence through the remote outcome.
 #[derive(Clone)]
 pub(in crate::write) struct IndexPause {
+    pub physical_rewrite: bool,
     pub started_at: Instant,
     pub id: String,
 }
@@ -105,6 +117,7 @@ pub(in crate::write) struct IndexPause {
 impl From<&str> for IndexPause {
     fn from(id: &str) -> Self {
         Self {
+            physical_rewrite: false,
             started_at: Instant::now(),
             id: id.to_owned(),
         }
@@ -112,7 +125,7 @@ impl From<&str> for IndexPause {
 }
 
 pub(in crate::write) struct IndexState {
-    pub queryable_raw_bytes: u64,
+    pub indexed_raw_bytes: u64,
     pub checkpoint_raw_bytes: u64,
     pub view: Arc<ReadView>,
     pub anchor_epoch: u64,
@@ -128,6 +141,14 @@ pub(in crate::write) struct IndexState {
 }
 
 impl IndexState {
+    /// Consume the pause once, including after an uncertain publication resumes.
+    pub(in crate::write) fn release_pause(&mut self) -> Option<Duration> {
+        self.pause
+            .take()
+            .filter(|p| p.physical_rewrite)
+            .map(|p| p.started_at.elapsed())
+    }
+
     pub fn new(
         schema: Arc<TableDef>,
         tail: RunPin,
@@ -135,7 +156,7 @@ impl IndexState {
     ) -> Self {
         let roots = Arc::new(IndexSnapshot::empty(&schema));
         Self {
-            queryable_raw_bytes: 0,
+            indexed_raw_bytes: 0,
             checkpoint_raw_bytes: 0,
             view: Arc::new(ReadView {
                 protection: None,
@@ -157,8 +178,8 @@ impl IndexState {
                 history_format,
                 schema,
                 base: None,
-                epoch: 0,
-                queryable: 0,
+                view_generation: 0,
+                indexed_csn: 0,
                 roots,
                 tail,
             }),
@@ -191,8 +212,8 @@ pub(in crate::write) struct GarbageState {
 }
 
 struct ExactRegistryState<T> {
-    tables: HashMap<LogIdentity, Weak<T>>,
-    requested: HashSet<LogIdentity>,
+    tables: HashMap<TableHistory, Weak<T>>,
+    requested: HashSet<TableHistory>,
 }
 
 impl<T> Default for ExactRegistryState<T> {
@@ -213,7 +234,7 @@ impl<T> Default for ExactCoordinator<T> {
 }
 
 impl<T> ExactCoordinator<T> {
-    pub fn register(&self, identity: LogIdentity, table: &Arc<T>) -> Result<(), EngineError> {
+    pub fn register(&self, identity: TableHistory, table: &Arc<T>) -> Result<(), EngineError> {
         let mut state = self.0.lock().map_err(|_| EngineError::ComponentFailed {
             component: "write",
             reason: "service requires recovery".into(),
@@ -223,7 +244,7 @@ impl<T> ExactCoordinator<T> {
         Ok(())
     }
 
-    pub fn requested(&self, identity: &LogIdentity) -> Result<bool, EngineError> {
+    pub fn requested(&self, identity: &TableHistory) -> Result<bool, EngineError> {
         Ok(self
             .0
             .lock()
@@ -235,7 +256,7 @@ impl<T> ExactCoordinator<T> {
             .contains(identity))
     }
 
-    pub fn mark_requested(&self, identity: &LogIdentity) -> Result<Arc<T>, EngineError> {
+    pub fn mark_requested(&self, identity: &TableHistory) -> Result<Arc<T>, EngineError> {
         let mut state = self.0.lock().map_err(|_| EngineError::ComponentFailed {
             component: "write",
             reason: "service requires recovery".into(),

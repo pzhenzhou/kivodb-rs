@@ -32,7 +32,7 @@ pub(super) fn bytes(key: &[u8], value: &LeafValue) -> Result<u64, EngineError> {
                     + 8
             });
             48 + record.history.table_id.len() as u64
-                + record.history.history_epoch.len() as u64
+                + record.history.history_id.len() as u64
                 + record.completed_through.as_ref().map_or(0, identity)
                 + traversal
         }

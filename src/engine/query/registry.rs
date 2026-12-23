@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,7 +20,7 @@ use super::request::Visibility;
 #[cfg(test)]
 use super::sample::ReadSample;
 use super::sample::{ErrorClass, QueryMetrics};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::read::ReadCancellation;
 
@@ -48,7 +50,7 @@ pub enum QueryState {
 #[derive(Clone, Debug)]
 pub struct QueryInfo {
     pub id: QueryId,
-    pub table: LogIdentity,
+    pub table: TableHistory,
     pub visibility: Visibility,
     pub state: QueryState,
     pub elapsed: Duration,
@@ -60,7 +62,7 @@ pub struct QueryInfo {
 
 struct Entry {
     id: QueryId,
-    table: LogIdentity,
+    table: TableHistory,
     visibility: Visibility,
     started: Instant,
     memory: Arc<dyn MemoryPool>,
@@ -151,9 +153,9 @@ pub(crate) struct Registry {
     entries: Mutex<Entries>,
     next: AtomicU64,
     active: watch::Sender<usize>,
-    // Only executing SQL contributes load. Queued work and retained cursors
-    // still participate in the independent Close counter above.
+    #[cfg(test)]
     executing: AtomicUsize,
+    #[cfg(test)]
     idle: tokio::sync::Notify,
     sealed: watch::Sender<bool>,
 }
@@ -166,7 +168,9 @@ impl Default for Registry {
             }),
             next: AtomicU64::new(1),
             active: watch::Sender::new(0),
+            #[cfg(test)]
             executing: AtomicUsize::new(0),
+            #[cfg(test)]
             idle: tokio::sync::Notify::new(),
             sealed: watch::Sender::new(false),
         }
@@ -175,17 +179,19 @@ impl Default for Registry {
 
 /// Inputs of one registration.
 pub(crate) struct Registering {
-    pub table: LogIdentity,
+    pub table: TableHistory,
     pub visibility: Visibility,
     pub memory: Arc<dyn MemoryPool>,
     pub metrics: Arc<QueryMetrics>,
 }
 
 impl Registry {
+    #[cfg(test)]
     pub(super) fn active_queries(&self) -> usize {
         self.executing.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(super) async fn foreground_idle(&self) {
         loop {
             // Register before checking to cover the last producer racing us.
@@ -236,6 +242,7 @@ impl Registry {
             self.active.send_modify(|active| *active += 1);
         }
         Ok(Arc::new(Registration {
+            opened: Default::default(),
             entry,
             registry: self.clone(),
             metrics: input.metrics,
@@ -280,7 +287,7 @@ impl Registry {
         }
     }
 
-    pub(crate) fn stop_table(&self, table: &LogIdentity, reason: &EngineError) {
+    pub(crate) fn stop_table(&self, table: &TableHistory, reason: &EngineError) {
         if let Ok(entries) = self.entries.lock() {
             for entry in entries.running.values().filter(|e| &e.table == table) {
                 entry.stop_queued(reason);
@@ -307,6 +314,7 @@ fn poisoned() -> EngineError {
 /// the entry and records the query's metrics.
 #[must_use]
 pub(crate) struct Registration {
+    opened: Mutex<std::collections::HashSet<Arc<crate::format::ObjectRef>>>,
     entry: Arc<Entry>,
     registry: Arc<Registry>,
     metrics: Arc<QueryMetrics>,
@@ -351,6 +359,14 @@ impl Registration {
         &self.entry.memory
     }
 
+    pub(in crate::query) fn record_partition(&self, polls: u64, active: u64, longest: u64) {
+        self.metrics.partition(polls, active, longest);
+    }
+
+    pub(in crate::query) fn record_slot_wait(&self, wait: Duration) {
+        self.metrics.slot_wait(wait);
+    }
+
     pub(in crate::query) fn attained_cpu_ns(&self) -> u64 {
         self.entry.attained_cpu_ns.load(Ordering::Relaxed)
     }
@@ -363,8 +379,32 @@ impl Registration {
         self.metrics.admitted(waited);
     }
 
-    pub(crate) fn record_scan_file(&self) {
-        self.metrics.scan_file();
+    pub(super) fn record_selected(&self, files: usize) {
+        self.metrics.record_selected(files);
+    }
+
+    pub(super) fn record_base_task(&self, first: bool) {
+        self.metrics.record_base_task(first);
+    }
+
+    pub(super) fn record_tail_task(&self) {
+        self.metrics.record_tail_task();
+    }
+
+    pub(super) fn record_footer_init(&self) {
+        self.metrics.record_footer_init();
+    }
+
+    pub(crate) fn record_scan_file(&self, object: &Arc<crate::format::ObjectRef>) {
+        // Aliases can own independent inputs for the same immutable object.
+        if self
+            .opened
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(object.clone())
+        {
+            self.metrics.scan_file();
+        }
     }
 
     pub(crate) fn record_scan_bytes(&self, bytes: u64) {
@@ -445,6 +485,7 @@ impl Registration {
             return Err(self.stop_reason());
         }
         if progress.state == QueryState::Queued {
+            #[cfg(test)]
             self.registry.executing.fetch_add(1, Ordering::AcqRel);
             progress.state = QueryState::Running;
         }
@@ -452,6 +493,7 @@ impl Registration {
     }
 
     fn finish_running(&self, progress: &mut Progress) {
+        #[cfg(test)]
         if progress.state == QueryState::Running
             && self.registry.executing.fetch_sub(1, Ordering::AcqRel) == 1
         {
@@ -508,6 +550,7 @@ impl Drop for Registration {
         self.registry
             .active
             .send_modify(|active| *active = active.saturating_sub(1));
+        self.metrics.cpu_turns(self.attained_cpu_ns());
         self.metrics.finished(self.entry.started.elapsed(), error);
     }
 }

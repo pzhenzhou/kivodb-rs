@@ -118,6 +118,11 @@ fn statistics_kinds_record_physical_coverage() {
     let (shredded, outcome) = shredding::encode(&batch, &config, config.scratch_bytes).unwrap();
     assert_eq!(outcome, ShredOutcome::Shredded);
     let layout = shredded.schema_ref().field(0).data_type();
+    let replacements = super::shred_replacements(&column.slice(0, 2), layout).unwrap();
+    assert_eq!(
+        replacements.as_ref(),
+        shredded.column(0).slice(0, 2).as_ref()
+    );
     let stats_bytes = statistics::collect(layout, &column, 16 * 1024).unwrap();
 
     assert_eq!(
@@ -342,4 +347,43 @@ fn repeated_fields_allocate_per_path_and_reuse_metadata() {
         statistics::packed(column, statistics::LIMIT).unwrap(),
         statistics::collect(column.data_type(), input.column(0), statistics::LIMIT).unwrap()
     );
+}
+
+#[test]
+fn m9_resolved_replacements_preserve_packed_layout() {
+    let mut base = VariantArrayBuilder::new(16);
+    for row in 0..16i64 {
+        let mut object = base.new_object();
+        let mut nested = object.new_object("nested");
+        nested.insert("x", row);
+        nested.finish();
+        object.finish();
+    }
+    let column = check_bytes(&batch(base));
+    let mut changed = VariantArrayBuilder::new(6);
+    changed.append_null();
+    changed.append_value(Variant::Null);
+    changed.new_object().finish();
+    changed.new_list().finish();
+    let mut object = changed.new_object();
+    object.new_object("nested").finish();
+    object.finish();
+    let mut object = changed.new_object();
+    let mut nested = object.new_object("nested");
+    nested.insert("x", "changed type");
+    nested.finish();
+    object.finish();
+    let input = batch(changed);
+    let packed = super::shred_replacements(input.column(0), column.data_type()).unwrap();
+    assert_eq!(packed.data_type(), column.data_type());
+    assert_eq!(packed.len(), 6);
+    let decoded = super::decode(packed, input.schema_ref().field(0)).unwrap();
+    let original = VariantArray::try_new(input.column(0).as_ref()).unwrap();
+    let result = VariantArray::try_new(decoded.as_ref()).unwrap();
+    for row in 0..original.len() {
+        assert_eq!(original.is_null(row), result.is_null(row));
+        if !original.is_null(row) {
+            assert_eq!(original.value(row), result.value(row), "row {row}");
+        }
+    }
 }

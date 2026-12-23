@@ -49,17 +49,17 @@ fn history_mappings_remain_distinct_after_restart() {
     let config = config(&directory);
     let identities = [
         identity(),
-        LogIdentity {
-            history_epoch: "history-b".into(),
+        TableHistory {
+            history_id: "history-b".into(),
             ..identity()
         },
-        LogIdentity {
+        TableHistory {
             table_id: "ab".into(),
-            history_epoch: "c".into(),
+            history_id: "c".into(),
         },
-        LogIdentity {
+        TableHistory {
             table_id: "a".into(),
-            history_epoch: "bc".into(),
+            history_id: "bc".into(),
         },
     ];
     let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
@@ -76,12 +76,12 @@ fn history_mappings_remain_distinct_after_restart() {
     }
     store.close().unwrap();
     let store = WalStore::open(config, "db".into()).unwrap();
-    let unknown = LogIdentity {
-        history_epoch: "unknown".into(),
+    let unknown = TableHistory {
+        history_id: "unknown".into(),
         ..identity()
     };
     let mut input = baseline(0);
-    input.checkpoint.identity = unknown.clone();
+    input.checkpoint.history = unknown.clone();
     assert!(matches!(
         store.recover(input),
         Err(WalError::HistoryNotFound { .. })
@@ -98,7 +98,7 @@ fn history_mappings_remain_distinct_after_restart() {
             Err(WalError::Conflict { .. })
         ));
         let mut input = baseline(0);
-        input.checkpoint.identity = id.clone();
+        input.checkpoint.history = id.clone();
         let mut reader = store.recover(input).unwrap();
         for rev in 1..=i as u64 + 1 {
             assert_eq!(reader.next().unwrap().unwrap(), result_only(rev, 1));
@@ -106,7 +106,7 @@ fn history_mappings_remain_distinct_after_restart() {
         assert!(reader.next().unwrap().is_none());
         let summary = store.finish_recovery(reader).unwrap();
         assert_eq!(summary.identity, *id);
-        assert_eq!(summary.recovered_revision, i as u64 + 1);
+        assert_eq!(summary.recovered_csn, i as u64 + 1);
         store
             .append_group(AppendGroup {
                 identity: id.clone(),
@@ -127,7 +127,7 @@ fn independent_stores_recover_their_own_original_results_on_one_caller_thread() 
         let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
         store.create_history(identity(), definition(1)).unwrap();
         let mut record = result_only(1, 1);
-        if let RecordBody::Data { request_digest, .. } = &mut record.body {
+        if let CommitBody::Data { request_digest, .. } = &mut record.body {
             *request_digest = [marker; 32];
         }
         append(&store, vec![record.clone()]).unwrap();
@@ -146,9 +146,9 @@ fn reclaimed_prefix_is_durable_empty_and_shared_history_safe() {
     let dir = tempfile::tempdir().unwrap();
     let c = config(&dir);
     let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
-    let other = LogIdentity {
+    let other = TableHistory {
         table_id: "other".into(),
-        history_epoch: "epoch".into(),
+        history_id: "epoch".into(),
     };
     store.create_history(identity(), definition(1)).unwrap();
     store.create_history(other.clone(), definition(1)).unwrap();
@@ -202,7 +202,7 @@ fn reclaimed_prefix_is_durable_empty_and_shared_history_safe() {
     store.finish_recovery(reader).unwrap();
     append(&store, vec![result_only(4, 2)]).unwrap();
     let mut b = baseline(0);
-    b.checkpoint.identity = other;
+    b.checkpoint.history = other;
     let mut reader = store.recover(b).unwrap();
     assert_eq!(reader.next().unwrap(), Some(fixtures()[0].clone()));
     assert!(reader.next().unwrap().is_none());
@@ -245,7 +245,7 @@ fn reclaim_lost_completion_recovers_atomic_metadata_without_republication() {
             })
             .unwrap()
             .reclaimed_through
-            .revision,
+            .csn,
         3
     );
     store.close().unwrap();
@@ -260,9 +260,9 @@ fn physical_purge_preserves_other_history_files_and_results() {
     c.max_group_bytes = 512 << 10;
     let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
     store.create_history(identity(), definition(1)).unwrap();
-    let other = LogIdentity {
+    let other = TableHistory {
         table_id: "other".into(),
-        history_epoch: "epoch".into(),
+        history_id: "epoch".into(),
     };
     store.create_history(other.clone(), definition(1)).unwrap();
     store
@@ -279,18 +279,18 @@ fn physical_purge_preserves_other_history_files_and_results() {
             (p.clone(), fs::read(p).unwrap())
         })
         .collect();
-    for revision in 1..=16 {
+    for csn in 1..=16 {
         let mut record = fixtures().remove(0);
-        record.revision = revision;
-        if let RecordBody::Data {
+        record.csn = csn;
+        if let CommitBody::Data {
             operation_id,
             result,
             payload,
             ..
         } = &mut record.body
         {
-            *operation_id = format!("large-{revision}");
-            result.revision = revision;
+            *operation_id = format!("large-{csn}");
+            result.csn = csn;
             *payload = Some(
                 RecordBatch::try_new(
                     Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)])),
@@ -320,7 +320,7 @@ fn physical_purge_preserves_other_history_files_and_results() {
     store.close().unwrap();
     let store = WalStore::open(c, "db".into()).unwrap();
     let mut b = baseline(0);
-    b.checkpoint.identity = other;
+    b.checkpoint.history = other;
     let mut reader = store.recover(b).unwrap();
     assert_eq!(reader.next().unwrap(), Some(fixtures()[0].clone()));
     assert!(reader.next().unwrap().is_none());
@@ -440,9 +440,9 @@ fn close_and_failed_open_release_locks_during_child_spawns() {
         }
         for round in 0..64 {
             if round == 16 || round == 48 {
-                let extra = LogIdentity {
+                let extra = TableHistory {
                     table_id: format!("extra-{round}"),
-                    history_epoch: "epoch".into(),
+                    history_id: "epoch".into(),
                 };
                 store.create_history(extra.clone(), definition(1)).unwrap();
                 store
@@ -464,12 +464,12 @@ fn close_and_failed_open_release_locks_during_child_spawns() {
             if round >= 16 {
                 let mut reader = store
                     .recover(RecoveryBaseline {
-                        checkpoint: RevisionToken {
-                            identity: LogIdentity {
+                        checkpoint: CommitPoint {
+                            history: TableHistory {
                                 table_id: "extra-16".into(),
-                                history_epoch: "epoch".into(),
+                                history_id: "epoch".into(),
                             },
-                            revision: 1,
+                            csn: 1,
                         },
                         manifest_generation: 0,
                         schemas: vec![SchemaSnapshot {
@@ -484,12 +484,12 @@ fn close_and_failed_open_release_locks_during_child_spawns() {
             if round >= 48 {
                 let mut reader = store
                     .recover(RecoveryBaseline {
-                        checkpoint: RevisionToken {
-                            identity: LogIdentity {
+                        checkpoint: CommitPoint {
+                            history: TableHistory {
                                 table_id: "extra-48".into(),
-                                history_epoch: "epoch".into(),
+                                history_id: "epoch".into(),
                             },
-                            revision: 1,
+                            csn: 1,
                         },
                         manifest_generation: 0,
                         schemas: vec![SchemaSnapshot {

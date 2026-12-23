@@ -2,34 +2,35 @@
 
 use std::future::Future;
 
-use super::{CommitResult, EngineError, LogIdentity, OperationId, RevisionToken};
+use super::{CommitPoint, CommitResult, EngineError, OperationId, TableHistory};
+use crate::common::identity::CommitSeq;
 
 /// One coherent publication snapshot. Watermarks are from one history and obey
 /// C <= Q <= I. Component health does not change an original successful result.
 #[derive(Clone, Debug)]
-pub struct Progress {
-    identity: LogIdentity,
-    ingested: u64,
-    queryable: u64,
-    checkpoint: u64,
+pub struct Watermarks {
+    identity: TableHistory,
+    committed: CommitSeq,
+    indexed: CommitSeq,
+    checkpointed: CommitSeq,
     pub health: HealthSnapshot,
     pub checkpoint_phase: CheckpointPhase,
 }
-impl Progress {
+impl Watermarks {
     /// Build a snapshot from values captured under one publication authority.
     /// Ordering validation cannot itself prove that the caller captured atomically.
     pub fn new(
-        identity: LogIdentity,
-        ingested: u64,
-        queryable: u64,
-        checkpoint: u64,
+        identity: TableHistory,
+        committed: CommitSeq,
+        indexed: CommitSeq,
+        checkpointed: CommitSeq,
         health: HealthSnapshot,
         checkpoint_phase: CheckpointPhase,
     ) -> Result<Self, EngineError> {
         if identity.table_id.is_empty()
-            || identity.history_epoch.is_empty()
-            || checkpoint > queryable
-            || queryable > ingested
+            || identity.history_id.is_empty()
+            || checkpointed > indexed
+            || indexed > committed
         {
             return Err(EngineError::InvalidInput {
                 reason: "invalid publication watermarks".into(),
@@ -37,30 +38,30 @@ impl Progress {
         }
         Ok(Self {
             identity,
-            ingested,
-            queryable,
-            checkpoint,
+            committed,
+            indexed,
+            checkpointed,
             health,
             checkpoint_phase,
         })
     }
 
-    pub fn ingested(&self) -> RevisionToken {
-        self.token(self.ingested)
+    pub fn committed(&self) -> CommitPoint {
+        self.point(self.committed)
     }
 
-    pub fn queryable(&self) -> RevisionToken {
-        self.token(self.queryable)
+    pub fn indexed(&self) -> CommitPoint {
+        self.point(self.indexed)
     }
 
-    pub fn checkpoint(&self) -> RevisionToken {
-        self.token(self.checkpoint)
+    pub fn checkpointed(&self) -> CommitPoint {
+        self.point(self.checkpointed)
     }
 
-    fn token(&self, revision: u64) -> RevisionToken {
-        RevisionToken {
-            identity: self.identity.clone(),
-            revision,
+    fn point(&self, csn: CommitSeq) -> CommitPoint {
+        CommitPoint {
+            history: self.identity.clone(),
+            csn,
         }
     }
 }
@@ -111,10 +112,10 @@ pub enum OperationState {
 /// Failure/incomplete recovery returns an error, never a negative commit verdict.
 #[derive(Clone, Debug)]
 pub struct OperationResolution {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub operation: OperationId,
-    pub retained_from: u64,
-    pub retained_through: u64,
+    pub retained_from: CommitSeq,
+    pub retained_through: CommitSeq,
     pub state: OperationState,
 }
 
@@ -125,29 +126,29 @@ pub trait OperationTracker: Send + Sync {
         id: OperationId,
     ) -> impl Future<Output = Result<OperationResolution, EngineError>> + Send;
 }
-pub trait QueryableTracker: Send + Sync {
+pub trait IndexTracker: Send + Sync {
     /// Capture one coherent snapshot, including failures while runtime exists.
-    fn progress(&self) -> Result<Progress, EngineError>;
+    fn watermarks(&self) -> Result<Watermarks, EngineError>;
     /// Require same history. Covered healthy prefixes precede later failures.
     /// Dropping the future cancels only this observation, not index work.
-    fn await_queryable(
+    fn await_indexed(
         &self,
-        target: RevisionToken,
-    ) -> impl Future<Output = Result<RevisionToken, EngineError>> + Send;
+        target: CommitPoint,
+    ) -> impl Future<Output = Result<CommitPoint, EngineError>> + Send;
 }
 pub trait CheckpointTracker: Send + Sync {
     /// Require confirmed remote publication and local installation covering target.
     /// Reject wrong history. Close fails outstanding waits; cancellation observes only.
-    fn await_checkpoint(
+    fn await_checkpointed(
         &self,
-        target: RevisionToken,
-    ) -> impl Future<Output = Result<RevisionToken, EngineError>> + Send;
+        target: CommitPoint,
+    ) -> impl Future<Output = Result<CommitPoint, EngineError>> + Send;
 }
 
 /// Exact publication identity retained after unresolved remote completion.
 #[derive(Clone, Debug)]
 pub struct UnresolvedPublication {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub publication_id: String,
 }
 #[derive(Clone, Debug, Default)]
@@ -167,12 +168,12 @@ mod tests {
     use super::*;
     #[test]
     fn publication_snapshot_rejects_inconsistent_prefixes() {
-        let id = LogIdentity {
+        let id = TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         };
         assert!(
-            Progress::new(
+            Watermarks::new(
                 id.clone(),
                 2,
                 3,
@@ -183,7 +184,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            Progress::new(
+            Watermarks::new(
                 id.clone(),
                 3,
                 1,
@@ -193,7 +194,7 @@ mod tests {
             )
             .is_err()
         );
-        let p = Progress::new(
+        let p = Watermarks::new(
             id.clone(),
             3,
             2,
@@ -203,10 +204,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            p.queryable(),
-            RevisionToken {
-                identity: id,
-                revision: 2
+            p.indexed(),
+            CommitPoint {
+                history: id,
+                csn: 2
             }
         );
     }

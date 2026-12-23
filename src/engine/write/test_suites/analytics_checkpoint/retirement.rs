@@ -134,7 +134,7 @@ async fn analytics_checkpoint_retired_objects_follow_flush_and_compaction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&dir);
+    let mut config = publication_tests::packing_config(&dir);
     config.checkpoint.max_manifest_bytes = 8_000;
     config.compaction.enabled = true;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -182,8 +182,8 @@ async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
     assert_eq!(after.directories().unwrap().generation, snapshot.generation);
     assert_eq!(after.directories().unwrap().manifest, snapshot.manifest);
     assert_eq!(after.directories().unwrap().files, snapshot.files);
-    assert_eq!(after.queryable(), before.queryable());
-    assert_eq!(after.checkpoint(), before.checkpoint());
+    assert_eq!(after.indexed_csn(), before.indexed_csn());
+    assert_eq!(after.checkpoint_csn(), before.checkpoint_csn());
     // Definite pre-CAS rejection releases the owner and leaves flush usable.
     compaction_flush_values(&table, vec![100]).await;
     table.close().await.unwrap();
@@ -193,8 +193,9 @@ async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
 async fn analytics_checkpoint_retirement_metadata_failure_prevents_cas() {
     for corrupt_bytes in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = publication_tests::configured(&dir);
+        let mut config = publication_tests::packing_config(&dir);
         config.compaction.enabled = true;
+        config.compaction.fan_in = 3;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (_service, table, memory, reader) = setup(&config).await;
         compaction_flush_values(&table, vec![1, 2]).await;

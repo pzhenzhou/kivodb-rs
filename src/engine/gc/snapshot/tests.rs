@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 
 use super::*;
 use crate::common::config::{ArtifactCaps, FileWriteConfig};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::format::page::gc_graph::{Coverage, EdgeOrdinal, GraphRecord, GraphValue, Node};
 use crate::format::page::gc_graph_job::{
     ChunkSequence, GraphJobRecord, JobOrdinal, JobPhase, TransitionId,
@@ -240,9 +240,9 @@ impl Fixture {
                 ..Default::default()
             },
             directory.path().into(),
-            LogIdentity {
+            TableHistory {
                 table_id: "database".into(),
-                history_epoch: "gc-work".into(),
+                history_id: "gc-work".into(),
             },
         )
         .unwrap();
@@ -768,9 +768,9 @@ fn source_record(ordinal: u64) -> crate::format::page::gc_source::SourceRecord {
         sha256: [1; 32],
     };
     SourceRecord {
-        history: LogIdentity {
+        history: TableHistory {
             table_id: "table".into(),
-            history_epoch: "history".into(),
+            history_id: "history".into(),
         },
         completed_through: None,
         traversal: Some(Traversal {

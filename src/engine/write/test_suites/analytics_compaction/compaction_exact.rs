@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::fixtures::{self, FilesFixture, RecoveryFixture};
 use super::reader::Reader;
-use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, IndexTracker, ServiceLifecycle, Writer};
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::Readers;
 use crate::directory::ExactLocation;
@@ -89,7 +89,7 @@ impl<S: crate::catalog::MetadataObjects + 'static> RecoverySource for RemoteRoot
             let identity = request.schema.identity().clone();
             let layout = zonemap::Layout::new(
                 &identity.table_id,
-                &identity.history_epoch,
+                &identity.history_id,
                 statistics,
                 self.0.format.layout().bloom_keys().to_vec(),
             )
@@ -167,7 +167,7 @@ async fn compaction_pk_crash_child() {
     let (_, table, objects, reader) = fixtures::setup(&config).await;
     for values in [vec![1, 2, 3], vec![2, 3]] {
         let put = table.put(tests::batch(values)).await.unwrap();
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -209,7 +209,7 @@ async fn compaction_pk_crash_child() {
     let head = authority::restore(objects.as_ref(), &table.inner.definition, &limits)
         .await
         .unwrap();
-    assert_eq!(head.current.checkpoint, old.checkpoint());
+    assert_eq!(head.current.checkpoint, old.checkpoint_csn());
     assert_eq!(head.current.generation, snapshot.generation + 1);
     assert_eq!(
         snapshot
@@ -271,7 +271,7 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
     // Supply the same durable WAL coverage to this index-only restart fixture.
     for values in [vec![1, 2, 3], vec![2, 3]] {
         let put = seed.put(tests::batch(values)).await.unwrap();
-        seed.await_queryable(put.revision()).await.unwrap();
+        seed.await_indexed(put.commit_point()).await.unwrap();
     }
     let definition = seed.inner.definition.clone();
     seed.close().await.unwrap();
@@ -416,7 +416,7 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
     );
     let view = table.read_view().unwrap();
     let covered = view.directories().unwrap();
-    assert_eq!(view.checkpoint(), checkpoint);
+    assert_eq!(view.checkpoint_csn(), checkpoint);
     assert_eq!(covered.generation, generation);
     assert!(
         !covered

@@ -105,7 +105,7 @@ impl Pushdown {
         let predicate = self.dynamic_predicate.as_ref()?;
         if visibility.schema.fields().iter().any(|f| {
             f.logical_type == crate::common::schema::LogicalType::Dynamic
-                && visibility.field_assigned(f.id)
+                && visibility.field_patched(f.id)
         }) {
             return None;
         }
@@ -164,7 +164,7 @@ impl Pushdown {
                     v.schema
                         .fields()
                         .get(column.index())
-                        .is_some_and(|f| v.field_assigned(f.id))
+                        .is_some_and(|f| v.field_patched(f.id))
                 })
             })
         };

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 
 use super::EncodedKey;
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 pub use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
@@ -13,7 +13,7 @@ use crate::storage::analytics::FileState;
 /// A live result includes the same-manifest FileState needed for domain checks.
 #[derive(Clone)]
 pub struct BaseLocation {
-    pub stamp: VersionStamp,
+    pub stamp: MutationStamp,
     pub file_key: FileKey,
     pub state: FileState,
     pub ordinal: u64,

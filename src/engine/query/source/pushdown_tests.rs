@@ -26,10 +26,10 @@ use vortex::session::VortexSession;
 use vortex_datafusion::v2::VortexDataSource;
 
 use super::Pushdown;
-use crate::api::{Put, QueryableTracker, Writer};
+use crate::api::{IndexTracker, Put, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::common::config::KivoConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 use crate::database::Database;
 use crate::query::Visibility;
@@ -493,9 +493,9 @@ fn definition(name: &str) -> TableDef {
     }))
     .unwrap();
     spec.compile(
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         &Default::default(),
     )
@@ -702,7 +702,7 @@ impl Fixture {
                 .await
                 .unwrap();
             self.table
-                .await_queryable(outcome.revision())
+                .await_indexed(outcome.commit_point())
                 .await
                 .unwrap();
             self.rows = next;
@@ -733,9 +733,9 @@ impl Fixture {
             .register(
                 registry.next_id(),
                 Registering {
-                    table: LogIdentity {
+                    table: TableHistory {
                         table_id: "probe".into(),
-                        history_epoch: "probe".into(),
+                        history_id: "probe".into(),
                     },
                     visibility: Visibility::Indexed,
                     memory: memory.view("pushdown".into(), 128 << 20),
@@ -955,3 +955,6 @@ async fn projected_row_index_survives_selection_ranges_splits_and_filters() {
     assert_eq!(actual.len(), expected.len());
     assert_eq!(actual, expected);
 }
+
+#[path = "decoded/zoned_tests.rs"]
+mod zoned_tests;

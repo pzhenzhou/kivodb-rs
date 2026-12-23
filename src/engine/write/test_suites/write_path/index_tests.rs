@@ -3,11 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
-use crate::api::{
-    OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle, Writer,
-};
+use crate::api::{IndexTracker, OperationState, OperationTracker, Put, ServiceLifecycle, Writer};
 use crate::domain::error::EngineError;
-use crate::wal::LogIdentity;
+use crate::wal::TableHistory;
 
 impl WriteTable {
     pub(crate) fn hold_index_builds(&self) {
@@ -122,7 +120,7 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     let first = a.put(batch(vec![7, 9, 7])).await.unwrap();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 1).await;
     let empty = a.read_view().unwrap();
-    assert_eq!(empty.queryable(), 0);
+    assert_eq!(empty.indexed_csn(), 0);
     let second = a.put(batch(vec![7])).await.unwrap();
     let other = b.put(batch(vec![1])).await.unwrap();
     for _ in 0..10_000 {
@@ -130,16 +128,16 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     }
     assert_eq!(service.index_lane.ready_len(), 1); // B only; A owns its running slot.
     a.inner.index_hooks.step();
-    a.await_queryable(first.revision()).await.unwrap();
-    b.await_queryable(other.revision()).await.unwrap();
+    a.await_indexed(first.commit_point()).await.unwrap();
+    b.await_indexed(other.commit_point()).await.unwrap();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 2).await;
     let old = a.read_view().unwrap();
-    assert_eq!(old.queryable(), 1);
-    assert_eq!(old.roots().primary().len(), 2);
+    assert_eq!(old.indexed_csn(), 1);
+    assert_eq!(old.roots().winners().len(), 2);
     let winner = old
         .roots()
-        .primary()
-        .values()
+        .winners()
+        .map(|(_, value)| value)
         .find(|v| v.stamp.mutation_ordinal == 2)
         .unwrap();
     let key = winner.keys.as_ref().unwrap().primary.clone();
@@ -153,13 +151,13 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     {
         let mut p = a.inner.publication.lock().unwrap();
         let mut view = (*p.index.view).clone();
-        view.epoch += 1;
+        view.view_generation += 1;
         p.index.view = Arc::new(view);
     }
     a.inner.index_hooks.step();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 3).await;
     assert_eq!(a.index_sample().stale_builds, 1);
-    assert_eq!(a.progress().unwrap().queryable().revision, 1);
+    assert_eq!(a.watermarks().unwrap().indexed().csn, 1);
     // A different manifest at the same Q and epoch is independently stale.
     {
         let mut p = a.inner.publication.lock().unwrap();
@@ -175,9 +173,9 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     a.inner.index_hooks.step();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 4).await;
     assert_eq!(a.index_sample().stale_builds, 2);
-    assert_eq!(a.progress().unwrap().queryable().revision, 1);
+    assert_eq!(a.watermarks().unwrap().indexed().csn, 1);
     a.inner.index_hooks.release();
-    a.await_queryable(second.revision()).await.unwrap();
+    a.await_indexed(second.commit_point()).await.unwrap();
     let new = a.read_view().unwrap();
     assert!(!new.contains_tail(&key, winner.stamp, winner.location.unwrap()));
     assert!(old.contains_tail(&key, winner.stamp, winner.location.unwrap()));
@@ -186,8 +184,8 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     assert_eq!(a.index_sample().publications, 2);
     close(&service, &tables).await;
     assert!(old.contains_tail(&key, winner.stamp, winner.location.unwrap()));
-    assert_eq!(empty.roots().primary().len(), 0);
-    a.await_queryable(first.revision()).await.unwrap();
+    assert_eq!(empty.roots().winners().len(), 0);
+    a.await_indexed(first.commit_point()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -200,17 +198,17 @@ async fn index_failure_keeps_successful_i_and_close_joins_actual_build() {
     a.inner.index_hooks.fail.store(true, Ordering::Release);
     let result = a.put(batch(vec![1])).await.unwrap();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 1).await;
-    let ticket = a.try_submit_put(batch(vec![2])).unwrap();
-    let id = ticket.operation_id().clone();
-    drop(ticket);
-    until(|| a.progress().unwrap().ingested().revision == 2).await;
+    let observer = a.try_submit_put(batch(vec![2])).unwrap();
+    let id = observer.operation_id().clone();
+    drop(observer);
+    until(|| a.watermarks().unwrap().committed().csn == 2).await;
     a.inner.index_hooks.release();
     assert!(matches!(
-        a.await_queryable(result.revision()).await,
+        a.await_indexed(result.commit_point()).await,
         Err(EngineError::Corruption { .. })
     ));
-    assert_eq!(a.progress().unwrap().ingested().revision, 2);
-    assert_eq!(a.progress().unwrap().queryable().revision, 0);
+    assert_eq!(a.watermarks().unwrap().committed().csn, 2);
+    assert_eq!(a.watermarks().unwrap().indexed().csn, 0);
     assert!(matches!(
         a.resolve_operation(id).await.unwrap().state,
         OperationState::Committed(_)
@@ -237,23 +235,23 @@ async fn index_failure_keeps_successful_i_and_close_joins_actual_build() {
 fn raw_store(def: &TableDef, inputs: Vec<Put>) -> runs::RunStore {
     let mut store = runs::RunStore::default();
     for (i, input) in inputs.into_iter().enumerate() {
-        let revision = i as u64 + 1;
+        let csn = i as u64 + 1;
         let (payload, mutations, digest) = input::prepare(
             def,
             input.records,
             &crate::common::config::DynamicLimits::default(),
         )
         .unwrap();
-        let record = crate::wal::DecidedRecord {
-            revision,
+        let record = crate::wal::CommitRecord {
+            csn,
             schema_version: def.schema_version(),
-            body: crate::wal::RecordBody::Data {
+            body: crate::wal::CommitBody::Data {
                 effect_digest: None,
-                operation_id: format!("op-{revision}"),
+                operation_id: format!("op-{csn}"),
                 request_digest: digest,
                 result: crate::wal::OperationResult {
                     status: crate::wal::OperationStatus::Succeeded,
-                    revision,
+                    csn,
                     observed_checkpoint: 0,
                     affected_rows: mutations.len() as u64,
                 },
@@ -267,16 +265,14 @@ fn raw_store(def: &TableDef, inputs: Vec<Put>) -> runs::RunStore {
 }
 fn roots_equal(a: &crate::index::IndexSnapshot, b: &crate::index::IndexSnapshot, def: &TableDef) {
     let versions = |root: &crate::index::IndexSnapshot| {
-        root.primary()
-            .iter()
+        root.winners()
             .map(|(k, v)| (k.clone(), v.stamp, v.kind, v.location))
             .collect::<Vec<_>>()
     };
     assert_eq!(versions(a), versions(b));
     let _ = def;
     let live = |root: &crate::index::IndexSnapshot| {
-        root.live()
-            .iter()
+        root.live_pages()
             .map(|(id, page)| {
                 (
                     *id,
@@ -304,9 +300,9 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     })).unwrap();
     let def = spec
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "events".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &SchemaLimits::default(),
         )
@@ -349,8 +345,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     assert_eq!(
         built
             .roots
-            .primary()
-            .get(&keys.primary)
+            .winner(keys.primary.as_bytes())
             .unwrap()
             .stamp
             .mutation_ordinal,
@@ -358,10 +353,9 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     );
     let retained_page = built
         .roots
-        .live()
-        .get(&crate::index::MemPageId {
+        .live_page(&crate::index::MemPageId {
             run: raw.run_at(1).unwrap().run,
-            revision: 1,
+            csn: 1,
             page: 0,
         })
         .unwrap()
@@ -371,9 +365,8 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     assert_eq!(
         built
             .roots
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         2
     );
@@ -397,26 +390,25 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     assert_eq!(
         built
             .roots
-            .primary()
-            .get(&keys.primary)
+            .winner(keys.primary.as_bytes())
             .unwrap()
             .stamp
-            .revision,
+            .csn,
         1
     );
     // A delete after ordered duplicate upserts retains a locator tombstone.
     raw.append(
         def.identity(),
-        crate::wal::DecidedRecord {
-            revision: 3,
+        crate::wal::CommitRecord {
+            csn: 3,
             schema_version: 1,
-            body: crate::wal::RecordBody::Data {
+            body: crate::wal::CommitBody::Data {
                 operation_id: "delete".into(),
                 effect_digest: None,
                 request_digest: [0; 32],
                 result: crate::wal::OperationResult {
                     status: crate::wal::OperationStatus::Succeeded,
-                    revision: 3,
+                    csn: 3,
                     observed_checkpoint: 0,
                     affected_rows: 1,
                 },
@@ -435,15 +427,14 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     let deleted =
         crate::index::snapshot::build(&sequential.roots, &def, &pin, &cfg2, || false).unwrap();
     assert_eq!(
-        deleted.roots.primary().get(&keys.primary).unwrap().kind,
+        deleted.roots.winner(keys.primary.as_bytes()).unwrap().kind,
         crate::wal::MutationKind::Delete
     );
     assert_eq!(
         deleted
             .roots
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         1
     );
@@ -491,7 +482,7 @@ async fn profile_index_publication() {
         };
         for _ in 0..8 {
             let r = t.put(make()).await.unwrap();
-            t.await_queryable(r.revision()).await.unwrap();
+            t.await_indexed(r.commit_point()).await.unwrap();
         }
         let before = t.index_sample();
         let start = Instant::now();
@@ -504,16 +495,16 @@ async fn profile_index_publication() {
             let now = Instant::now();
             let r = t.put(make()).await.unwrap();
             times.push(now.elapsed().as_nanos());
-            target = Some(r.revision());
+            target = Some(r.commit_point());
             let sample = t.index_sample();
             peak_bytes = peak_bytes.max(sample.backlog_bytes);
             peak_age = peak_age.max(sample.oldest_unindexed_age);
-            let p = t.progress().unwrap();
-            peak_lag = peak_lag.max(p.ingested().revision - p.queryable().revision);
+            let p = t.watermarks().unwrap();
+            peak_lag = peak_lag.max(p.committed().csn - p.indexed().csn);
         }
         let ingest_elapsed = start.elapsed();
         let drain = Instant::now();
-        t.await_queryable(target.unwrap()).await.unwrap();
+        t.await_indexed(target.unwrap()).await.unwrap();
         let drain = drain.elapsed();
         let total = start.elapsed();
         let after = t.index_sample();
@@ -555,7 +546,7 @@ async fn profile_index_publication() {
     let debt = t.index_sample();
     t.inner.index_hooks.release();
     let start = Instant::now();
-    t.await_queryable(last.unwrap().revision()).await.unwrap();
+    t.await_indexed(last.unwrap().commit_point()).await.unwrap();
     let sample = t.index_sample();
     eprintln!(
         "q_burst,revisions=128,notifications={},publications={},cpu_ns={},drain_ns={},held_backlog_bytes={},held_oldest_age_ns={}",

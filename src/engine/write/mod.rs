@@ -106,7 +106,7 @@ use std::time::{Duration, Instant};
 
 pub use backlog::BacklogSample;
 pub(crate) use checkpoint_state::RemoteBounds;
-pub use checkpoint_state::{CheckpointSample, CheckpointTicket, PublicationTicket};
+pub use checkpoint_state::{CheckpointSample, PendingCheckpointBuild, PublicationWaiter};
 pub use compaction_state::{PauseReason as CompactionPauseReason, Sample as CompactionSample};
 pub use indexing::ReadView;
 pub use lanes::IndexSample;

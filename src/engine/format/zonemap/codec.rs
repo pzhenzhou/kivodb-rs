@@ -163,19 +163,30 @@ pub(crate) fn stored_page(
     let legacy = if schema
         .metadata()
         .get("kivodb.format")
-        .is_some_and(|s| s == "analytics-zonemap-shard/3")
+        .is_some_and(|s| s == "analytics-zonemap-shard/4")
         && matches!(
             version,
-            Some("analytics-zonemap-shard/1" | "analytics-zonemap-shard/2")
+            Some(
+                "analytics-zonemap-shard/1"
+                    | "analytics-zonemap-shard/2"
+                    | "analytics-zonemap-shard/3"
+            )
         ) {
         let mut metadata = schema.metadata().clone();
         metadata.insert("kivodb.format".into(), version.unwrap().into());
         let fields = schema
             .fields()
             .iter()
-            .take(schema.fields().len() - 3)
+            .take(
+                schema.fields().len()
+                    - if version == Some("analytics-zonemap-shard/3") {
+                        2
+                    } else {
+                        5
+                    },
+            )
             .filter(|f| {
-                version == Some("analytics-zonemap-shard/2") || !f.name().starts_with("max_bytes_")
+                version != Some("analytics-zonemap-shard/1") || !f.name().starts_with("max_bytes_")
             })
             .cloned()
             .collect::<Vec<_>>();

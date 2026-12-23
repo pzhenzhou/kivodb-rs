@@ -33,7 +33,7 @@ pub(super) enum LeafColumns<'a> {
     Operation {
         segment: values::Objects<'a>,
         record: &'a arrow_array::UInt64Array,
-        revision: &'a arrow_array::UInt64Array,
+        csn: &'a arrow_array::UInt64Array,
     },
     Revision {
         segment: values::Objects<'a>,
@@ -72,7 +72,7 @@ impl<'a> Columns<'a> {
             DirectoryKind::Operation => LeafColumns::Operation {
                 segment: values::Objects::new(nested(1)?)?,
                 record: column(s, 2, true)?,
-                revision: column(s, 3, true)?,
+                csn: column(s, 3, true)?,
             },
             DirectoryKind::Revision => LeafColumns::Revision {
                 segment: values::Objects::new(nested(1)?)?,
@@ -119,11 +119,11 @@ impl<'a> Columns<'a> {
             LeafColumns::Operation {
                 segment,
                 record,
-                revision,
+                csn,
             } => LeafValue::Operation {
                 segment: segment.get(r)?,
                 record_index: record.value(r),
-                revision: revision.value(r),
+                csn: csn.value(r),
             },
             LeafColumns::Revision {
                 segment,

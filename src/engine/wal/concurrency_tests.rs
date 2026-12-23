@@ -4,17 +4,18 @@ use std::time::Duration;
 use super::tests::{config, definition, result_only};
 use super::*;
 use crate::common::config::WriteConfig;
+use crate::common::identity::CommitSeq;
 
-fn id(name: &str) -> LogIdentity {
-    LogIdentity {
+fn id(name: &str) -> TableHistory {
+    TableHistory {
         table_id: name.into(),
-        history_epoch: "epoch".into(),
+        history_id: "epoch".into(),
     }
 }
-fn group(name: &str, revision: u64) -> AppendGroup {
+fn group(name: &str, csn: CommitSeq) -> AppendGroup {
     AppendGroup {
         identity: id(name),
-        records: vec![result_only(revision, 1)],
+        records: vec![result_only(csn, 1)],
     }
 }
 async fn entered(fault: Arc<super::filesystem::SyncFault>) {
@@ -45,12 +46,12 @@ fn setup() -> (
     }
     (dir, store, cfg)
 }
-fn replay(store: &WalStore, name: &str) -> Vec<DecidedRecord> {
+fn replay(store: &WalStore, name: &str) -> Vec<CommitRecord> {
     let mut reader = store
         .recover(RecoveryBaseline {
-            checkpoint: RevisionToken {
-                identity: id(name),
-                revision: 0,
+            checkpoint: CommitPoint {
+                history: id(name),
+                csn: 0,
             },
             manifest_generation: 0,
             schemas: vec![],
@@ -89,7 +90,7 @@ async fn stalled_sync_does_not_block_another_history_and_close_owns_canceled_wor
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(b.receipt.last_revision, 1);
+    assert_eq!(b.receipt.last_csn, 1);
     assert!(b.timings.sync_calls > 0);
     drop(a);
     let closing = {
@@ -128,9 +129,9 @@ async fn physical_limit_and_reserved_maintenance_skip_a_busy_history() {
         let e = executor.clone();
         tokio::spawn(async move {
             e.reclaim_and_purge(ReclaimBoundary {
-                safe_through: RevisionToken {
-                    identity: id("a"),
-                    revision: 0,
+                safe_through: CommitPoint {
+                    history: id("a"),
+                    csn: 0,
                 },
             })
             .await
@@ -182,7 +183,7 @@ async fn runtime_mutations_cannot_bypass_executor_and_fatal_failure_drains_infli
     fa.release();
     assert!(a.wait().await.is_err());
     fb.release();
-    assert_eq!(b.wait().await.unwrap().receipt.last_revision, 1);
+    assert_eq!(b.wait().await.unwrap().receipt.last_csn, 1);
     assert!(c.wait().await.is_err());
     assert!(executor.close().await.is_err());
     let store = WalStore::open(cfg, "db".into()).unwrap();
@@ -231,9 +232,9 @@ fn database_failure_blocks_existing_recovery_cursors_for_other_histories() {
     store.close().unwrap();
     let store = WalStore::open(cfg, "db".into()).unwrap();
     let baseline = |name| RecoveryBaseline {
-        checkpoint: RevisionToken {
-            identity: id(name),
-            revision: 0,
+        checkpoint: CommitPoint {
+            history: id(name),
+            csn: 0,
         },
         manifest_generation: 0,
         schemas: vec![],
@@ -359,18 +360,18 @@ fn equal_file_positions_keep_reads_and_purge_rewrites_isolated_by_history() {
     for name in ["a", "b"] {
         store.create_history(id(name), definition(1)).unwrap();
         let mut records = Vec::new();
-        for revision in 1..=16 {
+        for csn in 1..=16 {
             let mut record = super::tests::fixtures().remove(0);
-            record.revision = revision;
-            if let RecordBody::Data {
+            record.csn = csn;
+            if let CommitBody::Data {
                 operation_id,
                 result,
                 payload,
                 ..
             } = &mut record.body
             {
-                *operation_id = format!("{name}-{revision}");
-                result.revision = revision;
+                *operation_id = format!("{name}-{csn}");
+                result.csn = csn;
                 *payload = Some(
                     RecordBatch::try_new(
                         Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)])),

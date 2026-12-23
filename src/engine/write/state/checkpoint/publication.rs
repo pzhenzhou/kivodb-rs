@@ -1,4 +1,4 @@
-//! Round resources, publication capabilities and observer tickets.
+//! Round resources, publication capabilities and observers.
 //! Only the checkpoint owner may move a bundle between stages.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,14 +13,14 @@ use crate::authority::{Current, Head};
 use crate::checkpoint::build::Directory;
 use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::{self, LocalReady, Utilization};
-use crate::common::identity::{LogIdentity, RevisionToken};
+use crate::common::identity::{CommitPoint, TableHistory};
 use crate::domain::error::EngineError;
 use crate::object_store::{ObjectBytes, ObjectVersion};
 use crate::visibility::ReadView;
 /// Bounded latest completed pre-CAS round; these objects are possible orphans.
 #[derive(Clone, Debug)]
 pub struct OrphanDiagnostic {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub publication_id: String,
     pub prefix: String,
     pub attempted_objects: usize,
@@ -36,15 +36,25 @@ pub(in crate::write) struct FenceAttempt {
     pub(in crate::write) version: ObjectVersion,
 }
 
+#[must_use]
+pub(in crate::write) struct PhysicalCompletionBudget {
+    pub(in crate::write) relocation: super::proposal::Relocation,
+    pub(in crate::write) lease: Arc<crate::resources::Lease>,
+    pub(in crate::write) suffix: Arc<crate::write::lanes::PhysicalSuffix>,
+    pub(in crate::write) limit: u64,
+}
+
 pub(in crate::write) enum InstallMode {
     Paused(String),
+    Physical(Box<PhysicalCompletionBudget>),
+    OrdinalMaintenance,
     Advancing(Box<Mutex<Option<CatchUp>>>),
 }
 impl InstallMode {
     pub(in crate::write) fn pause(&self) -> Option<&str> {
         match self {
             Self::Paused(token) => Some(token),
-            Self::Advancing(_) => None,
+            Self::Advancing(_) | Self::Physical(_) | Self::OrdinalMaintenance => None,
         }
     }
 }
@@ -53,6 +63,7 @@ impl InstallMode {
 /// exact CAS proposal. An empty confirmation cell means AwaitingRemote.
 /// Only CheckpointState::confirm can advance it to ConfirmedLocal.
 pub(in crate::write) struct PendingPublication {
+    pub(in crate::write) manifest_attempt_bytes: u64,
     pub(in crate::write) original: Head,
     pub(in crate::write) current: Current,
     pub(in crate::write) bytes: ObjectBytes,
@@ -81,16 +92,16 @@ async fn wait_for_completion<T: Clone>(
 /// Dropping this observer cannot stop upload, resolution, or installation.
 #[must_use]
 #[derive(Clone)]
-pub struct PublicationTicket {
-    /// Identity of the publication. Tickets that join it report the same value.
+pub struct PublicationWaiter {
+    /// Identity of the publication. Waiters that join it report the same value.
     pub publication_id: String,
-    pub(in crate::write) completion: watch::Receiver<Option<Result<RevisionToken, EngineError>>>,
+    pub(in crate::write) completion: watch::Receiver<Option<Result<CommitPoint, EngineError>>>,
 }
 
-impl PublicationTicket {
-    /// Wait for the publication result: the checkpoint revision or its error.
+impl PublicationWaiter {
+    /// Wait for the publication result: the checkpoint CSN or its error.
     /// Returns the component failure error when the owner ends without a result.
-    pub async fn wait(self) -> Result<RevisionToken, EngineError> {
+    pub async fn wait(self) -> Result<CommitPoint, EngineError> {
         wait_for_completion(self.completion).await
     }
 }
@@ -104,6 +115,9 @@ pub struct CheckpointSample {
     pub local_read_bytes: u64,
     pub cleaned_bytes: u64,
     pub upload_attempt_bytes: u64,
+    /// Attempt bytes by class in order of Base, patch, PK delta, PK shard,
+    /// other metadata and manifest. Includes repeated immutable PUTs.
+    pub attempts_by_class: [u64; 6],
     pub data_files: u64,
     pub shredded_data_files: u64,
     pub shred_workspace_skips: u64,
@@ -118,6 +132,10 @@ pub struct CheckpointSample {
     pub data_encode: Duration,
     pub upload_files: Duration,
     pub freeze: Duration,
+    pub compaction_queue: Duration,
+    pub physical_remap: Duration,
+    pub current_cas: Duration,
+    pub local_switch: Duration,
     pub overlay_rebase: Duration,
     pub exact_prepare: Duration,
     pub exact_shard_upload: Duration,
@@ -130,7 +148,7 @@ pub struct CheckpointSample {
     pub publication_age: Option<Duration>,
     pub attempts: u64,
     pub pause_age: Option<Duration>,
-    pub target: Option<RevisionToken>,
+    pub target: Option<CommitPoint>,
     pub waiting_for_workspace: bool,
     pub utilization: Utilization,
     pub failure: Option<EngineError>,
@@ -141,11 +159,11 @@ pub struct CheckpointSample {
 
 /// Cancellation drops only observation. Build and cleanup remain service-owned.
 #[derive(Clone)]
-pub struct CheckpointTicket {
+pub struct PendingCheckpointBuild {
     pub(in crate::write) completion: watch::Receiver<Option<Result<LocalReady, EngineError>>>,
 }
 
-impl CheckpointTicket {
+impl PendingCheckpointBuild {
     pub async fn wait(self) -> Result<LocalReady, EngineError> {
         wait_for_completion(self.completion).await
     }
@@ -304,7 +322,7 @@ pub(in crate::write) enum Cleanup {
 
 impl Cleanup {
     pub(in crate::write) fn compacting(&self) -> bool {
-        matches!(self,Self::Bundle{proposal,..} if proposal.physical_rewrite())
+        matches!(self,Self::Bundle{proposal,..} if proposal.compacting())
     }
 }
 
@@ -313,19 +331,19 @@ pub(in crate::write) struct PreparedPublish {
     pub(in crate::write) head: Head,
     pub(in crate::write) id: String,
     pub(in crate::write) proposal: Arc<dyn Proposal>,
-    pub(in crate::write) ticket: PublicationTicket,
+    pub(in crate::write) waiter: PublicationWaiter,
 }
 
 pub(in crate::write) enum ResolutionStart {
-    AlreadyActive(PublicationTicket),
+    AlreadyActive(PublicationWaiter),
     Local {
         pending: Arc<PendingPublication>,
-        ticket: PublicationTicket,
+        waiter: PublicationWaiter,
     },
     Remote {
         remote: Arc<Remote>,
         pending: Arc<PendingPublication>,
-        ticket: PublicationTicket,
+        waiter: PublicationWaiter,
     },
 }
 
@@ -335,14 +353,14 @@ pub(in crate::write) struct FinishPublication {
     pub(in crate::write) failure: Option<EngineError>,
     pub(in crate::write) compaction_failure: Option<EngineError>,
     pub(in crate::write) cleanup: Option<Cleanup>,
-    pub(in crate::write) published: watch::Sender<Option<Result<RevisionToken, EngineError>>>,
+    pub(in crate::write) published: watch::Sender<Option<Result<CommitPoint, EngineError>>>,
     pub(in crate::write) diagnostic: Option<(OrphanDiagnostic, bool)>,
 }
 
 pub(in crate::write) enum EnqueueBuild {
-    Existing(CheckpointTicket),
-    ImmediateNoop(CheckpointTicket),
-    Queued(CheckpointTicket),
+    Existing(PendingCheckpointBuild),
+    ImmediateNoop(PendingCheckpointBuild),
+    Queued(PendingCheckpointBuild),
 }
 
 impl Round {
@@ -351,7 +369,7 @@ impl Round {
             Round::Cleaning { compacting } => *compacting,
             round => round
                 .bundle()
-                .is_some_and(|bundle| bundle.proposal.physical_rewrite()),
+                .is_some_and(|bundle| bundle.proposal.compacting()),
         }
     }
 

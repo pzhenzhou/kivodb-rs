@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use super::install::{Attempt, Candidate, hook, switch};
 use super::{PendingPublication, Table, anchors, block, catch_up, failed};
 use crate::api::CheckpointPhase;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::write::checkpoint_local::LocalProgress;
 use crate::write::checkpoint_state::{CatchUp, InstallMode, LocalSample};
@@ -95,7 +95,7 @@ pub(super) async fn drive(
     table: &Arc<Table>,
     pending: &PendingPublication,
     started: Instant,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     let local = pending.confirmed.get().ok_or_else(failed)?;
     let mut progress = std::mem::take(&mut *local.continuation.lock().map_err(|_| failed())?);
     progress.consecutive_io_failures = 0;
@@ -107,7 +107,7 @@ pub(super) async fn drive(
                 .take()
                 .ok_or_else(failed)?,
         ),
-        InstallMode::Paused(_) => None,
+        InstallMode::Paused(_) | InstallMode::Physical(_) | InstallMode::OrdinalMaintenance => None,
     };
     table
         .checkpoint
@@ -148,7 +148,7 @@ async fn run(
     state: &mut Option<CatchUp>,
     progress: &mut LocalProgress,
     absolute: Instant,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     let config = &table.service.config.checkpoint;
     let limit = config.retry_attempts.clamp(1, 3);
     let mut before = mark(&progress.sample(state.as_ref()));
@@ -170,7 +170,7 @@ async fn run(
         }
         let result = attempt(table, pending, state.as_mut(), until, progress).await;
         match result {
-            Ok(Attempt::Done(token)) => return Ok(token),
+            Ok(Attempt::Done(point)) => return Ok(point),
             Ok(Attempt::Busy) => progress.lock_yields += 1,
             Ok(Attempt::Race) => progress.switch_races += 1,
             Err(EngineError::MaintenanceDeadline { .. }) => {}
@@ -242,7 +242,25 @@ async fn attempt(
                 std::io::Error::from(std::io::ErrorKind::Interrupted).into(),
             ));
         }
-        crate::write::exact::install_local(table, &pending.prepared).await?;
+        if matches!(pending.mode, InstallMode::Physical(_)) {
+            // The bundle already owns a bounded compaction worker. Do not
+            // borrow the advancing exact worker after authority changed.
+            if let Some(directory) = pending
+                .prepared
+                .directories()
+                .and_then(|d| d.exact.as_ref())
+            {
+                let install = crate::directory::checkpoint::installation(directory.as_ref())?;
+                let _timer = crate::common::metrics::ElapsedMicros::start(
+                    &table.checkpoint_timings.exact_install_us,
+                );
+                tokio::task::spawn_blocking(install)
+                    .await
+                    .map_err(crate::checkpoint::worker_error)??;
+            }
+        } else {
+            crate::write::exact::install_local(table, &pending.prepared).await?;
+        }
         progress.directory_staged = true;
     }
     let mut state = state;
@@ -277,7 +295,13 @@ async fn attempt(
                 if p.index.pause.is_some() {
                     return Err(crate::checkpoint::corrupt("local priority conflict"));
                 }
+                #[cfg(test)]
+                table
+                    .publication_hooks
+                    .pause_acquisitions
+                    .fetch_add(1, Ordering::Relaxed);
                 p.index.pause = Some(crate::write::lanes::IndexPause {
+                    physical_rewrite: false,
                     started_at: std::time::Instant::now(),
                     id: id.to_owned(),
                 });
@@ -302,16 +326,27 @@ async fn attempt(
             .map_err(|_| failed())?
             .index
             .view
-            .queryable();
+            .indexed_csn();
         if current_q != state.completed_h {
             return Ok(Attempt::Race);
         }
         catch_up::prepare(state, &pending.prepared, &live)?
+    } else if let InstallMode::Physical(physical) = &pending.mode {
+        let prepared =
+            super::physical::catch_up(physical, table, &pending.prepared, progress.switch_races)
+                .await?;
+        progress.slices += 1;
+        progress.physical_h = prepared.indexed_csn();
+        prepared
     } else {
         pending.prepared.clone()
     };
     let candidate = Candidate {
-        anchors: anchors::capture(table, &prepared)?,
+        anchors: if matches!(pending.mode, InstallMode::OrdinalMaintenance) {
+            None
+        } else {
+            Some(anchors::capture(table, &prepared)?)
+        },
         view: prepared,
     };
     table

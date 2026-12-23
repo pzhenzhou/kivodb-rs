@@ -4,18 +4,17 @@ use std::sync::Arc;
 
 use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidates, charge};
 use crate::checkpoint::analytics::{format_error, schedule_error};
-use crate::checkpoint::compaction::catalog::FileChange;
+use crate::checkpoint::compaction::catalog::{Catalog, FileChange};
 use crate::checkpoint::compaction::fanout::Bounds;
-use crate::checkpoint::compaction::plan::commit_bytes;
 use crate::checkpoint::{bound, corrupt};
 use crate::common::config::AnalyticsFormatLimits;
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::directory::ExactLocation;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::format::records::{OriginalResult, RevisionRecord};
 use crate::index::KeyCodec;
-use crate::index::base::{DeletionRequest, DirectorySnapshot};
+use crate::index::base::DirectorySnapshot;
 use crate::object_store::ObjectIdentity;
 use crate::object_store::control::{self, ControlError};
 use crate::resources::Retained;
@@ -25,10 +24,24 @@ use crate::storage::analytics::{
     SelectionRoot, SubtreeSummary, read, row_selection, selection_span,
 };
 use crate::visibility::ReadView;
-use crate::wal::{RecordBody, SchemaDefinition};
+use crate::wal::{CommitBody, SchemaDefinition};
 use crate::write::table_core::{
     check_compaction_enabled, compaction_lock, prepare_compaction_catalog,
 };
+
+struct Roots {
+    schema: Arc<ObjectRef>,
+    retired: RetirementCandidates,
+    manifest_limit: usize,
+    generation: u64,
+    target: u64,
+    exact: crate::directory::checkpoint::Completed,
+    files: Arc<crate::format::zonemap::Snapshot>,
+    operations: Option<Arc<PageRef>>,
+    revisions: Option<Arc<PageRef>>,
+    relocation: Option<Relocation>,
+    catalog: Option<Result<Arc<Catalog>, EngineError>>,
+}
 
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) async fn freeze_inner(
@@ -44,20 +57,40 @@ impl<S: DataObjects + 'static> Ready<S> {
             .ok_or_else(|| corrupt("missing captured directories"))?
             .clone();
         previous.validate(self.view.schema())?;
-        let target = if self.physical_rewrite() {
+        if let Some(changes) = &self.ordinal {
+            if self.view.base_manifest() != head.base_manifest()
+                || self
+                    .view
+                    .directories()
+                    .is_none_or(|v| v.generation != previous.generation)
+                || self.view.checkpoint_csn() != previous.checkpoint
+            {
+                return Err(EngineError::CompactionNoBenefit);
+            }
+            if changes.is_empty()
+                || self.mapping.is_some()
+                || self.cut.is_some()
+                || !self.removed.is_empty()
+                || self.evidence.is_some()
+                || !state.data.files.is_empty()
+                || self.view.indexed_csn() != previous.checkpoint
+                || self.view.tail().records().next().is_some()
+            {
+                return Err(corrupt("ordinal proposal changes row domain"));
+            }
+        }
+        let target = if self.compacting() {
             previous.checkpoint
         } else {
-            self.view.queryable()
+            self.view.indexed_csn()
         };
         let commit = if let Some(mapping) = &self.mapping {
             // A freeze retry must reacquire the map allowance before rebuilding.
-            let lease = state.commit_lease.as_mut().expect("commit lease");
-            let bytes = commit_bytes(mapping.counts.iter().sum(), mapping.inputs.len());
-            if lease.amount("file metadata") < bytes {
-                Arc::get_mut(lease)
-                    .ok_or_else(|| corrupt("shared commit lease on retry"))?
-                    .resize("file metadata", bytes, "compaction commit retry")?;
-            }
+            let lease = state
+                .commit_lease
+                .as_mut()
+                .expect("commit lease")
+                .prepare()?;
             let table = self.table.upgrade().ok_or(EngineError::Closed)?;
             let policy = compaction_lock(&table)?;
             let (candidate, catalog) = policy.commit_inputs()?;
@@ -89,7 +122,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     self.deletions.as_ref(),
                     &self.table()?.service.config.compaction,
                     deadline,
-                    Retained::from_arc(lease.clone()),
+                    lease,
                     state.page_work.clone().expect("compaction page allowance"),
                 )
                 .await?,
@@ -97,6 +130,34 @@ impl<S: DataObjects + 'static> Ready<S> {
         } else {
             None
         };
+        if let (Some(commit), Some(mapping), Some(evidence)) =
+            (&commit, &self.mapping, &self.evidence)
+        {
+            let survives = evidence.live_overlap.as_ref().is_some_and(|witness| {
+                crate::checkpoint::compaction::commit::live_overlap(
+                    &commit.live_inputs,
+                    &witness.cluster,
+                ) && mapping
+                    .inputs
+                    .iter()
+                    .position(|file| FileKey::from_file(file.data()) == witness.file)
+                    .is_some_and(|input| {
+                        commit.origins.values().any(|origin| {
+                            origin.input == input
+                                && origin.ordinal == witness.ordinal
+                                && !origin.deleted
+                        })
+                    })
+            });
+            if evidence.removed_dead_rows == 0
+                && state.data.files.len() == mapping.inputs.len()
+                && !survives
+            {
+                let policy =
+                    compaction_lock(self.table.upgrade().ok_or(EngineError::Closed)?.as_ref())?;
+                return Err(policy.no_benefit_error()?);
+            }
+        }
         let mut expectations = BTreeMap::new();
         let mut expected_skips = BTreeSet::new();
         let mut output_states = Vec::new();
@@ -158,6 +219,47 @@ impl<S: DataObjects + 'static> Ready<S> {
             false,
         )
         .await?;
+        if let Some(changes) = &self.ordinal {
+            let exact = crate::directory::checkpoint::Completed::carry(&previous)?;
+            self.publish_columns(
+                changes,
+                state,
+                &previous,
+                &mut zonemap_entries,
+                &mut file_changes,
+                &mut retired,
+            )
+            .await?;
+            let catalog = self.table.upgrade().and_then(|table| {
+                prepare_compaction_catalog(
+                    &table,
+                    &previous,
+                    generation,
+                    &file_changes,
+                    |key, field, block| changes.get(key)?.known(field, block),
+                )
+            });
+            let files = self
+                .file_metadata(state, &previous, zonemap_entries, &file_changes)
+                .await?;
+            return self.seal(
+                state,
+                &head,
+                Roots {
+                    schema,
+                    retired,
+                    manifest_limit,
+                    generation,
+                    target,
+                    exact,
+                    files,
+                    operations: previous.operations.clone(),
+                    revisions: previous.revisions.clone(),
+                    relocation: None,
+                    catalog,
+                },
+            );
+        }
         let mut pk_writer = crate::directory::change_run::PkChangeWriter::new(
             state.data.sorted.dir(),
             self.config.analytics_sort_chunk_bytes(),
@@ -275,7 +377,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             let deleted = Arc::new(
                 SelectionRoot::new(
                     previous.identity.table_id.clone(),
-                    previous.identity.history_epoch.clone(),
+                    previous.identity.history_id.clone(),
                     file.id,
                     file.rows,
                     0,
@@ -285,7 +387,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             );
             let file_state = FileState::new(
                 &previous.identity.table_id,
-                &previous.identity.history_epoch,
+                &previous.identity.history_id,
                 descriptor,
                 deleted,
             )
@@ -318,7 +420,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                             .ok_or_else(|| corrupt("missing Bloom reference"))
                     })
                     .collect::<Result<_, _>>()?,
-                overrides: Default::default(),
+                patches: Default::default(),
                 pk_covered: {
                     #[cfg(not(test))]
                     {
@@ -338,6 +440,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.config.memory_bytes,
             )?;
             file_changes.push(FileChange {
+                closing: Some(file.closing),
                 key: file_key.clone(),
                 value: Some(file_state),
                 floor: Some(file.floor),
@@ -359,8 +462,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                     expectations.insert(
                         row.primary.clone(),
                         ExactLocation {
-                            stamp: VersionStamp {
-                                revision: row.revision,
+                            stamp: MutationStamp {
+                                csn: row.csn,
                                 mutation_ordinal: row.mutation,
                             },
                             file: FileKey::from_file(mapping.inputs[origin.input].data()),
@@ -376,8 +479,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                     pk_writer.push(
                         row.primary,
                         Some(ExactLocation {
-                            stamp: VersionStamp {
-                                revision: row.revision,
+                            stamp: MutationStamp {
+                                csn: row.csn,
                                 mutation_ordinal: row.mutation,
                             },
                             file: file_key.clone(),
@@ -400,7 +503,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 pk_writer.push(row.primary, None)?;
             }
         } else {
-            for (key, winner) in self.view.roots().primary() {
+            for (key, winner) in self.view.roots().winners() {
                 if winner.location.is_none() {
                     let physical = codec
                         .physical_primary(self.view.schema(), format.layout(), key)
@@ -416,6 +519,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.config.memory_bytes,
             )?;
             file_changes.push(FileChange {
+                closing: None,
                 key: key.clone(),
                 value: None,
                 floor: None,
@@ -435,7 +539,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             Some(cut) => Some(cut.open(self.config.analytics_sort_chunk_bytes()).await?),
             None => None,
         };
-        let mut live = self.view.roots().base_overlay().iter();
+        let mut live = self.view.roots().overlays();
         loop {
             let entry;
             let (key, overlay) = if let Some(hits) = &mut hits {
@@ -467,28 +571,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             for number in overlay.page_numbers() {
                 let (start, end) =
                     selection_span(file.data().row_count(), number).map_err(format_error)?;
-                let prior = if matches!(file.deleted().mode(), SelectionMode::None) {
-                    row_selection::RowSelection::new(
-                        overlay.domain().clone(),
-                        row_selection::Membership::None,
-                    )
-                    .map_err(format_error)?
-                } else {
-                    self.deletions
-                        .page(DeletionRequest {
-                            snapshot: previous.clone(),
-                            file: file.clone(),
-                            number,
-                            output_bytes: format.limits().selection_page.decoded,
-                            deadline: state
-                                .deadline
-                                .ok_or_else(|| corrupt("missing publication deadline"))?,
-                            lease: Retained::from_arc(self.writer.reserve_artifact_metadata(
-                                format.limits().selection_page.decoded,
-                            )?),
-                        })
-                        .await?
-                };
+                let prior = self
+                    .prior_deletions(&previous, &file, number, deadline)
+                    .await?;
                 if !prior.belongs_to(overlay.domain()) || prior.cardinality() > end - start {
                     return Err(corrupt("deletion source domain"));
                 }
@@ -536,7 +621,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             let deleted = Arc::new(
                 SelectionRoot::new(
                     previous.identity.table_id.clone(),
-                    previous.identity.history_epoch.clone(),
+                    previous.identity.history_id.clone(),
                     key.file_id().into(),
                     file.data().row_count(),
                     cardinality,
@@ -544,30 +629,38 @@ impl<S: DataObjects + 'static> Ready<S> {
                 )
                 .map_err(format_error)?,
             );
-            let overrides = if let Some(trimmed) = self
-                .trim_sparse(state, &file, overlay, &mut retired)
+            let patches = if let Some(trimmed) = self
+                .trim_sparse(
+                    state,
+                    &file,
+                    overlay,
+                    &previous,
+                    self.cut.as_ref().map(|cut| &cut.columns),
+                    &mut retired,
+                )
                 .await?
             {
-                let refs = trimmed.overrides.clone();
+                let refs = trimmed.patches.clone();
                 zonemap_entries.push(trimmed);
                 refs
             } else {
-                file.overrides().clone()
+                file.patches().clone()
             };
             let file = FileState::new(
                 &previous.identity.table_id,
-                &previous.identity.history_epoch,
+                &previous.identity.history_id,
                 file.data().clone(),
                 deleted,
             )
             .map_err(format_error)?
-            .with_overrides(overrides);
+            .with_patches(patches);
             charge(
                 &mut mutation_bytes,
                 key.encoded().len() as u64 + 4096,
                 self.config.memory_bytes,
             )?;
             file_changes.push(FileChange {
+                closing: None,
                 key: key.clone(),
                 value: Some(file),
                 floor: None,
@@ -586,21 +679,21 @@ impl<S: DataObjects + 'static> Ready<S> {
         }
         let mut revision_changes = Vec::new();
         let mut operation_changes = Vec::new();
-        let mut covered = self.view.checkpoint();
+        let mut covered = self.view.checkpoint_csn();
         let mut records = Vec::new();
         let mut pending_result_bytes = 0_u64;
         let result_flush_bytes = (format.limits().result_segment.decoded / 2).max(1);
         for raw in self.view.tail().records() {
-            if covered.checked_add(1) != Some(raw.record.revision) {
+            if covered.checked_add(1) != Some(raw.record.csn) {
                 return Err(corrupt("checkpoint result gap"));
             }
-            covered = raw.record.revision;
+            covered = raw.record.csn;
             let body = match &raw.record.body {
-                RecordBody::Schema { definition } => {
+                CommitBody::Schema { definition } => {
                     let reference = self
                         .object(
                             state,
-                            &format!("schema-revision-{}", raw.record.revision),
+                            &format!("schema-revision-{}", raw.record.csn),
                             ObjectKind::Schema,
                             serde_json::to_vec(definition).map_err(corrupt)?,
                             format.limits().schema,
@@ -610,7 +703,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         definition: reference,
                     }
                 }
-                RecordBody::Data {
+                CommitBody::Data {
                     operation_id,
                     request_digest,
                     result,
@@ -627,7 +720,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             };
             records.push(
                 RevisionRecord::new(
-                    raw.record.revision,
+                    raw.record.csn,
                     *self.view.schema().fingerprint(),
                     body,
                     format.limits().result_segment,
@@ -647,7 +740,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 pending_result_bytes = 0;
             }
         }
-        if covered != self.view.queryable() {
+        if covered != self.view.indexed_csn() {
             return Err(corrupt("incomplete result coverage"));
         }
         if !records.is_empty() {
@@ -687,62 +780,29 @@ impl<S: DataObjects + 'static> Ready<S> {
         let primary_changes = tokio::task::spawn_blocking(move || pk_writer.finish())
             .await
             .map_err(crate::checkpoint::worker_error)??;
-        let exact = Some(
-            self.exact_directory(state, &previous, target, primary_changes, &mut retired)
-                .await?,
-        );
-        if let (Some(commit), Some(mapping), Some(evidence)) =
-            (&commit, &self.mapping, &self.evidence)
-        {
-            let survives = evidence.live_overlap.as_ref().is_some_and(|witness| {
-                crate::checkpoint::compaction::commit::live_overlap(
-                    &commit.live_inputs,
-                    &witness.cluster,
-                ) && mapping
-                    .inputs
-                    .iter()
-                    .position(|file| FileKey::from_file(file.data()) == witness.file)
-                    .is_some_and(|input| {
-                        commit.origins.values().any(|origin| {
-                            origin.input == input
-                                && origin.ordinal == witness.ordinal
-                                && !origin.deleted
-                        })
-                    })
-            });
-            if evidence.removed_dead_rows == 0
-                && state.data.files.len() == mapping.inputs.len()
-                && !mapping
-                    .inputs
-                    .iter()
-                    .any(|f| f.overrides().objects().next().is_some())
-                && !survives
-            {
-                let policy =
-                    compaction_lock(self.table.upgrade().ok_or(EngineError::Closed)?.as_ref())?;
-                return Err(policy.no_benefit_error()?);
-            }
-        }
+        let exact = self
+            .exact_directory(state, &previous, target, primary_changes, &mut retired)
+            .await?;
         // The origin and PK maps are dead before the zonemap workspace
         // opens. Keep the mapping readers and relocated deletions charged.
         drop(expectations);
         drop(expected_skips);
-        let relocated = commit.map(|verified| verified.deleted);
-        if let (Some(deleted), Some(mapping), Some(lease)) = (
-            &relocated,
-            &self.mapping,
-            state.commit_lease.as_mut().and_then(Arc::get_mut),
-        ) {
-            let rows = deleted.iter().map(|d| d.len() as u64).sum();
-            lease.shrink("file metadata", commit_bytes(rows, mapping.inputs.len()));
+        let relocated = commit.map(|verified| Arc::new(verified.positions));
+        if let (Some(mapping), Some(lease)) = (&self.mapping, state.commit_lease.as_mut()) {
+            lease.keep_mapping(mapping.counts.iter().sum(), mapping.inputs.len());
         }
         let catalog = self.table.upgrade().and_then(|table| {
-            prepare_compaction_catalog(&table, &previous, generation, &file_changes)
+            prepare_compaction_catalog(
+                &table,
+                &previous,
+                generation,
+                &file_changes,
+                |key, field, block| self.cut.as_ref()?.columns.get(key)?.known(field, block),
+            )
         });
-        let files = Some(
-            self.file_metadata(state, &previous, zonemap_entries, &file_changes)
-                .await?,
-        );
+        let files = self
+            .file_metadata(state, &previous, zonemap_entries, &file_changes)
+            .await?;
         let operations = self
             .directory(state, "operations", operation_tree, operation_changes)
             .await?;
@@ -754,6 +814,52 @@ impl<S: DataObjects + 'static> Ready<S> {
                 revision_changes,
             )
             .await?;
+        self.seal(
+            state,
+            &head,
+            Roots {
+                schema,
+                retired,
+                manifest_limit,
+                generation,
+                target,
+                exact,
+                files,
+                operations,
+                revisions,
+                catalog,
+                relocation: self.mapping.clone().map(|mapping| Relocation {
+                    positions: relocated.expect("relocation commit"),
+                    mapping,
+                    outputs: output_states,
+                }),
+            },
+        )
+    }
+
+    fn seal(
+        &self,
+        state: &FreezeState,
+        head: &ReadView,
+        roots: Roots,
+    ) -> Result<Frozen, EngineError> {
+        let Roots {
+            schema,
+            retired,
+            manifest_limit,
+            generation,
+            target,
+            exact,
+            files,
+            operations,
+            revisions,
+            catalog,
+            relocation,
+        } = roots;
+        let previous = head
+            .directories()
+            .ok_or_else(|| corrupt("missing captured directories"))?;
+        let format = previous.format.clone();
         let coverage = match revisions.as_ref().map(|p| p.summary()) {
             Some(SubtreeSummary::Revisions(c)) => *c,
             _ => return Err(corrupt("missing revision coverage")),
@@ -789,16 +895,16 @@ impl<S: DataObjects + 'static> Ready<S> {
         let manifest = Manifest {
             format: "kivodb.manifest/analytics-1",
             table: &previous.identity.table_id,
-            history: &previous.identity.history_epoch,
+            history: &previous.identity.history_id,
             generation,
             checkpoint: target,
             publication: self.output.publication(),
             parent: head.base_manifest(),
             retired: &retired,
             schema: &schema,
-            pk: exact.as_ref().map(|directory| directory.metadata()),
-            zonemap_index: &files.as_ref().expect("frozen file metadata").index,
-            deletions: &files.as_ref().expect("frozen file metadata").deletions,
+            pk: Some(exact.metadata()),
+            zonemap_index: &files.index,
+            deletions: &files.deletions,
             operations: &operations,
             revisions: &revisions,
             coverage,
@@ -822,7 +928,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .sum::<u64>()
             + (64 << 10);
         let mut inputs = Vec::new();
-        for view in [&self.view, &head] {
+        for view in [self.view.as_ref(), head] {
             let root = view
                 .protection
                 .clone()
@@ -835,20 +941,15 @@ impl<S: DataObjects + 'static> Ready<S> {
         Ok(Frozen {
             construction: sealed.construction,
             upload_work: state.upload_work.clone(),
-            relocation: self.mapping.clone().map(|mapping| Relocation {
-                page_work: state.page_work.clone().expect("compaction page allowance"),
-                mapping,
-                outputs: output_states,
-                deleted: relocated.expect("relocation commit"),
-            }),
+            relocation,
             catalog,
             snapshot: DirectorySnapshot {
                 identity: previous.identity.clone(),
                 manifest: None,
                 generation,
                 checkpoint: target,
-                exact: exact.map(|directory| directory.into_version()),
-                files,
+                exact: Some(exact.into_version()),
+                files: Some(files),
                 operations,
                 revisions,
                 format,
@@ -878,17 +979,17 @@ impl Drop for UncoveredFixture {
 
 #[cfg(test)]
 pub(in crate::write) fn register_uncovered_fixture(
-    identity: &crate::common::identity::LogIdentity,
+    identity: &crate::common::identity::TableHistory,
 ) -> UncoveredFixture {
-    let key = (identity.table_id.clone(), identity.history_epoch.clone());
+    let key = (identity.table_id.clone(), identity.history_id.clone());
     assert!(UNCOVERED_FIXTURES.lock().unwrap().insert(key.clone()));
     UncoveredFixture(key)
 }
 
 #[cfg(test)]
-fn uncovered_fixture(identity: &crate::common::identity::LogIdentity) -> bool {
+fn uncovered_fixture(identity: &crate::common::identity::TableHistory) -> bool {
     UNCOVERED_FIXTURES
         .lock()
         .unwrap()
-        .contains(&(identity.table_id.clone(), identity.history_epoch.clone()))
+        .contains(&(identity.table_id.clone(), identity.history_id.clone()))
 }

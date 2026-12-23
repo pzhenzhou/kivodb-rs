@@ -77,7 +77,7 @@ async fn legacy_manifest_sweep_preserves_shared_pack_until_last_root_release() {
                 value: Some(LeafValue::Operation {
                     segment: reference(&segment, ObjectKind::Results),
                     record_index: 0,
-                    revision: 1,
+                    csn: 1,
                 }),
             }],
             &PageSet::default(),

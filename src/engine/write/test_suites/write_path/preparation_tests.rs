@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::catalog::TableSpec;
 use crate::common::config::SchemaLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::key::{KeyCodec, work};
 use crate::write::input;
 
@@ -21,9 +21,9 @@ fn prepared_reservations_match_legacy_for_long_wide_unordered_and_duplicate_inpu
         .unwrap();
         let definition = specification
             .compile(
-                LogIdentity {
+                TableHistory {
                     table_id: "prepared".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &SchemaLimits::default(),
             )
@@ -116,9 +116,9 @@ fn prepared_physical_key_failure_keeps_checkpoint_capacity_category() {
     };
     let definition = specification
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "physical_limit".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &limits,
         )
@@ -177,7 +177,7 @@ enum UpdateOverflow {
 }
 
 async fn check_update_key_overflow(kind: UpdateOverflow) {
-    use crate::api::{Put, QueryableTracker, Update, Writer};
+    use crate::api::{IndexTracker, Put, Update, Writer};
     use crate::catalog::CreateOptions;
     use crate::database::Database;
     use crate::domain::error::EngineError;
@@ -228,7 +228,7 @@ async fn check_update_key_overflow(kind: UpdateOverflow) {
         .unwrap()
     };
     writer.put(Put::new(full("small"))).await.unwrap();
-    let committed = writer.progress().unwrap().ingested();
+    let committed = writer.watermarks().unwrap().committed();
     let definition = &writer.inner.definition;
     let limit = definition.limits().max_key_bytes;
     // A non-NUL UTF-8 tuple has one header, one type tag and two terminators.
@@ -273,7 +273,7 @@ async fn check_update_key_overflow(kind: UpdateOverflow) {
             "{error:?}"
         ),
     }
-    assert_eq!(writer.progress().unwrap().ingested(), committed);
+    assert_eq!(writer.watermarks().unwrap().committed(), committed);
     database.close().await.unwrap();
     assert_eq!(writer.inner.service.resources.used("accepted bytes"), 0);
     assert_eq!(writer.backlog_sample().pending_bytes, 0);

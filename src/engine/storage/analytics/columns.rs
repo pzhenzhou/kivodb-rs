@@ -120,17 +120,86 @@ pub(crate) async fn project(
     Ok(batch)
 }
 
-pub(crate) struct Sparse {
+/// The extension-free Variant struct is the same unshredded wire shape as /3.
+pub(crate) fn block_schema(def: &TableDef, id: u64, dense: bool) -> Result<Schema, EngineError> {
+    let field = def
+        .fields()
+        .iter()
+        .find(|f| f.id == id)
+        .ok_or_else(|| corrupt("patch field"))?;
+    let value = if matches!(field.logical_type, LogicalType::Dynamic) {
+        if dense {
+            return Err(corrupt("dense Dynamic patch"));
+        }
+        Field::new(
+            format!("f_{id}"),
+            arrow_field(field).data_type().clone(),
+            field.nullable,
+        )
+    } else {
+        arrow_field(field).with_name(format!("f_{id}"))
+    };
+    Ok(if dense {
+        Schema::new(vec![value])
+    } else {
+        Schema::new(vec![
+            Field::new(format!("pos_{id}"), DataType::UInt16, false),
+            value.with_name(format!("sparse_{id}")),
+        ])
+    })
+}
+
+/// Validate the local positions even when deletion trimming omits the values.
+pub(crate) fn sparse_positions(batch: &RecordBatch, size: u64) -> Result<&[u16], EngineError> {
+    let pos = batch
+        .column(0)
+        .as_primitive_opt::<arrow_array::types::UInt16Type>()
+        .ok_or_else(|| corrupt("patch position type"))?;
+    if pos.null_count() != 0
+        || pos.is_empty()
+        || pos.values().windows(2).any(|w| w[0] >= w[1])
+        || pos.values().last().is_none_or(|p| u64::from(*p) >= size)
+    {
+        return Err(corrupt("patch positions"));
+    }
+    Ok(pos.values().as_ref())
+}
+
+/// Adapt a window to the original ordinal domain for ordered replacement.
+pub(crate) fn block_values(
+    batch: &RecordBatch,
+    block: u64,
+    rows: u64,
+    dense: bool,
+) -> Result<SparseValues, EngineError> {
+    let start = block * crate::format::PATCH_ROWS;
+    let size = rows.saturating_sub(start).min(crate::format::PATCH_ROWS);
+    let ordinals = if dense {
+        if batch.num_rows() as u64 != size {
+            return Err(corrupt("dense patch length"));
+        }
+        UInt64Array::from_iter_values(start..start + size)
+    } else {
+        let pos = sparse_positions(batch, size)?;
+        UInt64Array::from_iter_values(pos.iter().map(|p| start + u64::from(*p)))
+    };
+    Ok(SparseValues {
+        ordinals,
+        values: batch.column(usize::from(!dense)).clone(),
+    })
+}
+pub(crate) struct SparseValues {
     ordinals: UInt64Array,
     values: ArrayRef,
 }
 
-impl Sparse {
+impl SparseValues {
     pub(crate) fn decode(batch: &RecordBatch, rows: u64) -> Result<Self, EngineError> {
         let ordinals = batch
             .column(0)
             .as_primitive::<arrow_array::types::UInt64Type>();
-        if ordinals.null_count() != 0
+        if ordinals.is_empty()
+            || ordinals.null_count() != 0
             || ordinals.values().last().is_none_or(|&n| n >= rows)
             || ordinals.values().windows(2).any(|p| p[0] >= p[1])
         {
@@ -142,27 +211,68 @@ impl Sparse {
         })
     }
 
+    pub(crate) fn assignments(&self) -> impl Iterator<Item = (u64, &ArrayRef, usize)> {
+        self.ordinals
+            .values()
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (n, &self.values, i))
+    }
+
+    pub(crate) fn intersects(&self, range: Range<u64>) -> bool {
+        let ords = self.ordinals.values();
+        ords.get(ords.partition_point(|id| *id < range.start))
+            .is_some_and(|id| *id < range.end)
+    }
+
     pub(crate) fn apply(&self, base: ArrayRef, ids: &[u64]) -> Result<ArrayRef, EngineError> {
-        if ids.is_empty() {
+        self.apply_with(base, ids, Ok)
+    }
+
+    /// A replacement masks the old value even if its requested path is absent.
+    pub(crate) fn apply_with(
+        &self,
+        base: ArrayRef,
+        ids: &[u64],
+        transform: impl FnOnce(ArrayRef) -> Result<ArrayRef, EngineError>,
+    ) -> Result<ArrayRef, EngineError> {
+        let sorted = ids.is_sorted();
+        if ids.is_empty()
+            || sorted && !self.intersects(ids[0]..ids[ids.len() - 1].saturating_add(1))
+        {
             return Ok(base);
         }
         let ords = self.ordinals.values();
         let mut offset = ords.partition_point(|o| *o < ids[0]);
-        if offset == ords.len() || ords[offset] > ids[ids.len() - 1] {
-            return Ok(base);
-        }
+        let mut hits = Vec::new();
         let mut rows = Vec::with_capacity(ids.len());
         for (i, &id) in ids.iter().enumerate() {
+            if !sorted {
+                offset = ords.partition_point(|o| *o < id);
+            }
             while offset < ords.len() && ords[offset] < id {
                 offset += 1;
             }
-            rows.push(if ords.get(offset) == Some(&id) {
-                (1, offset)
+            if ords.get(offset) == Some(&id) {
+                rows.push((1, hits.len()));
+                hits.push(offset as u64);
             } else {
-                (0, i)
-            });
+                rows.push((0, i));
+            }
         }
-        arrow_select::interleave::interleave(&[base.as_ref(), self.values.as_ref()], &rows)
+        if hits.is_empty() {
+            return Ok(base);
+        }
+        let selected =
+            arrow_select::take::take(self.values.as_ref(), &UInt64Array::from(hits), None)
+                .map_err(corrupt)?;
+        let values = transform(selected)?;
+        let values = if values.data_type() == base.data_type() {
+            values
+        } else {
+            arrow_cast::cast(&values, base.data_type()).map_err(corrupt)?
+        };
+        arrow_select::interleave::interleave(&[base.as_ref(), values.as_ref()], &rows)
             .map_err(corrupt)
     }
 }
@@ -182,4 +292,67 @@ fn projection_keeps_the_origin_failure() {
             phase: "analytics reader"
         }
     ));
+}
+
+#[test]
+fn m9_sparse_ranges_and_ordinals() {
+    let batch = |ids: Vec<u64>| {
+        RecordBatch::try_from_iter([
+            (
+                "ordinal",
+                Arc::new(UInt64Array::from(ids.clone())) as ArrayRef,
+            ),
+            ("new_variant", Arc::new(UInt64Array::from(ids)) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    for ids in [vec![], vec![2, 1], vec![1, 1], vec![16384]] {
+        assert!(SparseValues::decode(&batch(ids), 16384).is_err());
+    }
+    let sparse = SparseValues::decode(&batch(vec![8192, 16383]), 16384).unwrap();
+    assert!(!sparse.intersects(0..8192));
+    assert!(sparse.intersects(8192..8193));
+    let base: ArrayRef = Arc::new(UInt64Array::from(vec![1, 2]));
+    let clean = sparse
+        .apply_with(base.clone(), &[0, 1], |_| panic!("clean block"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&base, &clean));
+    let dirty = sparse
+        .apply_with(base, &[8192, 8193], |v| {
+            assert_eq!(v.len(), 1);
+            Ok(v)
+        })
+        .unwrap();
+    assert_eq!(
+        dirty
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values()
+            .as_ref(),
+        &[8192, 2]
+    );
+}
+
+#[test]
+fn m9_local_positions_preserve_absence_null_and_values_across_eof() {
+    let positions = |ids: Vec<u16>| {
+        let values = UInt64Array::from_iter((0..ids.len()).map(|i| (i != 0).then_some(99)));
+        RecordBatch::try_from_iter([
+            (
+                "position",
+                Arc::new(arrow_array::UInt16Array::from(ids)) as ArrayRef,
+            ),
+            ("value", Arc::new(values)),
+        ])
+        .unwrap()
+    };
+    for ids in [vec![], vec![1, 0], vec![0, 0], vec![3], vec![8192]] {
+        assert!(block_values(&positions(ids), 1, 8195, false).is_err());
+    }
+    let patch = block_values(&positions(vec![0, 2]), 1, 8195, false).unwrap();
+    let base = Arc::new(UInt64Array::from(vec![1, 2, 3]));
+    let actual = patch.apply(base, &[8192, 8193, 8194]).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        &UInt64Array::from(vec![None, Some(2), Some(99)]) as &dyn Array
+    );
 }

@@ -15,6 +15,7 @@ use tokio::task;
 use super::super::{bound, corrupt, io};
 use crate::checkpoint;
 use crate::common::config::CheckpointConfig;
+use crate::common::identity::CommitSeq;
 use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
 use crate::index::base::CutHit;
@@ -24,7 +25,7 @@ use crate::visibility::ReadView;
 pub(crate) struct Row {
     pub cluster: Vec<u8>,
     pub primary: Vec<u8>,
-    pub revision: u64,
+    pub csn: CommitSeq,
     pub mutation: u64,
     pub payload_row: u64,
 }
@@ -34,7 +35,7 @@ impl From<CutHit> for Row {
         Self {
             cluster: Vec::new(),
             primary: Vec::new(),
-            revision: hit.position.shard as u64,
+            csn: hit.position.shard as u64,
             mutation: hit.position.row as u64,
             payload_row: hit.ordinal,
         }
@@ -47,7 +48,7 @@ impl Row {
         }
         Ok(CutHit {
             position: crate::format::zonemap::FilePosition {
-                shard: usize::try_from(self.revision).map_err(|_| corrupt("cut shard"))?,
+                shard: usize::try_from(self.csn).map_err(|_| corrupt("cut shard"))?,
                 row: usize::try_from(self.mutation).map_err(|_| corrupt("cut row"))?,
             },
             ordinal: self.payload_row,
@@ -248,7 +249,7 @@ impl Reader {
         let row = Row {
             cluster: bytes(0)?,
             primary: bytes(1)?,
-            revision: integer(2)?,
+            csn: integer(2)?,
             mutation: integer(3)?,
             payload_row: integer(4)?,
         };
@@ -276,9 +277,7 @@ fn batch(rows: &[Row]) -> Result<RecordBatch, EngineError> {
             Arc::new(BinaryArray::from_iter_values(
                 rows.iter().map(|r| r.primary.as_slice()),
             )),
-            Arc::new(UInt64Array::from_iter_values(
-                rows.iter().map(|r| r.revision),
-            )),
+            Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.csn))),
             Arc::new(UInt64Array::from_iter_values(
                 rows.iter().map(|r| r.mutation),
             )),
@@ -476,8 +475,8 @@ pub(crate) fn winners(
     let codec = KeyCodec::new(view.schema().limits());
     let mut sorter = Sorter::default();
     std::fs::create_dir_all(&directory.path).map_err(io)?;
-    for (primary, winner) in view.roots().primary() {
-        if winner.stamp.revision <= view.checkpoint() || winner.stamp.revision > view.queryable() {
+    for (primary, winner) in view.roots().winners() {
+        if winner.stamp.csn <= view.checkpoint_csn() || winner.stamp.csn > view.indexed_csn() {
             return Err(corrupt("checkpoint winner interval"));
         }
         let Some(location) = winner.location else {
@@ -485,16 +484,16 @@ pub(crate) fn winners(
         };
         let raw = view
             .tail()
-            .record(location.revision)
+            .record(location.csn)
             .ok_or_else(|| corrupt("winner run absent"))?;
-        let crate::domain::record::RecordBody::Data { mutations, .. } = &raw.record.body else {
+        let crate::domain::record::CommitBody::Data { mutations, .. } = &raw.record.body else {
             return Err(corrupt("winner in schema record"));
         };
         let mutation = mutations
             .get(winner.stamp.mutation_ordinal as usize)
             .ok_or_else(|| corrupt("winner mutation absent"))?;
         if raw.run != location.run
-            || winner.stamp.revision != location.revision
+            || winner.stamp.csn != location.csn
             || mutation.payload_row != Some(location.row)
             || mutation.primary_key.as_slice() != primary.as_bytes()
             || mutation.kind != crate::domain::record::MutationKind::Put
@@ -513,7 +512,7 @@ pub(crate) fn winners(
                 .map_err(super::super::key_error)?
                 .as_bytes()
                 .to_vec(),
-            revision: location.revision,
+            csn: location.csn,
             mutation: winner.stamp.mutation_ordinal,
             payload_row: location.row,
         };
@@ -672,7 +671,7 @@ mod tests {
             .map(|i| Row {
                 cluster: vec![],
                 primary: vec![i as u8; 192],
-                revision: i,
+                csn: i,
                 mutation: 0,
                 payload_row: 0,
             })
@@ -715,7 +714,7 @@ mod tests {
             .map(|i| Row {
                 cluster: vec![i as u8; 128],
                 primary: vec![i as u8; 16],
-                revision: 2,
+                csn: 2,
                 mutation: i,
                 payload_row: i,
             })
@@ -779,7 +778,7 @@ fn single_rep_cut_hit_order_and_identity() {
         Row {
             cluster: vec![],
             primary: vec![1],
-            revision: 1,
+            csn: 1,
             mutation: 0,
             payload_row: 0
         }

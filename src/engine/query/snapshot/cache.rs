@@ -18,7 +18,7 @@ use super::{
     resolution_budget, resolve_base_coverage, shrink_grant,
 };
 use crate::common::config::WriteConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::index::{IndexSnapshot, snapshot};
@@ -26,8 +26,8 @@ use crate::query::registry::Registration;
 
 /// Resolved `(Q, through]` increment shared among active snapshots on one table.
 pub(super) struct CachedIncrement {
-    epoch: u64,
-    base_queryable: u64,
+    view_generation: crate::visibility::ViewGeneration,
+    base_indexed_csn: crate::common::identity::CommitSeq,
     base_roots: Weak<IndexSnapshot>,
     through: u64,
     roots: Arc<IndexSnapshot>,
@@ -45,13 +45,13 @@ struct TableSlot {
 /// Shared coordinator owned by `QueryService` for all tables of one database.
 #[derive(Default)]
 pub(crate) struct IncrementCache {
-    tables: Mutex<HashMap<LogIdentity, Arc<TableSlot>>>,
+    tables: Mutex<HashMap<TableHistory, Arc<TableSlot>>>,
     #[cfg(test)]
     built_revisions: std::sync::atomic::AtomicUsize,
 }
 
 impl IncrementCache {
-    fn slot(&self, identity: &LogIdentity) -> Result<Arc<TableSlot>, EngineError> {
+    fn slot(&self, identity: &TableHistory) -> Result<Arc<TableSlot>, EngineError> {
         let mut tables = self.tables.lock().map_err(|_| poisoned())?;
         Ok(tables
             .entry(identity.clone())
@@ -63,7 +63,7 @@ impl IncrementCache {
             .clone())
     }
 
-    pub(crate) fn remove_table(&self, identity: &LogIdentity) {
+    pub(crate) fn remove_table(&self, identity: &TableHistory) {
         let removed = match self.tables.lock() {
             Ok(mut tables) => tables.remove(identity),
             Err(_) => None,
@@ -112,14 +112,14 @@ impl IncrementCache {
             .delta
             .interval()
             .1;
-        let view_epoch = snapshot.parts().view.epoch;
-        let base_queryable = snapshot.parts().view.queryable();
+        let view_generation = snapshot.parts().view.view_generation;
+        let base_indexed_csn = snapshot.parts().view.indexed_csn();
         let base_roots = snapshot.parts().view.roots.clone();
 
         let previous = guard.as_ref().and_then(Weak::upgrade);
         let matches_base = previous.as_ref().is_some_and(|cached| {
-            cached.epoch == view_epoch
-                && cached.base_queryable == base_queryable
+            cached.view_generation == view_generation
+                && cached.base_indexed_csn == base_indexed_csn
                 && cached
                     .base_roots
                     .upgrade()
@@ -139,7 +139,7 @@ impl IncrementCache {
             let mut view = (*parts.view).clone();
             view.roots = cached.roots.clone();
             view.tail = tail;
-            view.queryable = target;
+            view.indexed_csn = target;
             let mut grant = parts.grant;
             shrink_grant(&mut grant, cached.retained_bytes);
             snapshot.parts = Some(Parts {
@@ -209,7 +209,7 @@ impl IncrementCache {
                 let delta_coverage = resolve_base_coverage(
                     &view,
                     &roots,
-                    base_queryable,
+                    base_indexed_csn,
                     &built.new_keys,
                     workspace,
                     &cancelled,
@@ -221,8 +221,8 @@ impl IncrementCache {
                 let roots_retained_bytes = prev_roots_retained.saturating_add(built.retained_bytes);
                 let retained_bytes = roots_retained_bytes.saturating_add(coverage.retained_bytes());
                 let cached = Arc::new(CachedIncrement {
-                    epoch: view_epoch,
-                    base_queryable,
+                    view_generation,
+                    base_indexed_csn,
                     base_roots: Arc::downgrade(&base_roots),
                     through: target,
                     roots: roots.clone(),
@@ -232,7 +232,7 @@ impl IncrementCache {
                 });
                 view.roots = roots;
                 view.tail = tail;
-                view.queryable = target;
+                view.indexed_csn = target;
                 let mut grant = parts.grant;
                 shrink_grant(&mut grant, retained_bytes);
                 snapshot.parts = Some(Parts {

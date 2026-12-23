@@ -5,12 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::budget::ExactResources;
-use super::shard::{KeyLayout, Shard, Value};
+use super::shard::{Shard, ShardLayout, Value};
 use super::value;
 use crate::common::config::EXACT_SHARD_ENTRIES;
 use crate::domain::error::EngineError;
-
-const MERGE_BELOW: usize = EXACT_SHARD_ENTRIES / 4;
 
 /// Counts selected source shards and physical output work separately from reuse.
 #[derive(Default, Debug)]
@@ -22,11 +20,176 @@ pub struct RewriteCounts {
     pub peak_writers: usize,
 }
 
+/// Upper bounds for the pinned bbtree ascending file writer. Keep one
+/// summary per output, without retaining keys or per-row offsets.
+#[derive(Clone, Copy, Default, Debug)]
+struct Shape {
+    entries: usize,
+    min: usize,
+    max: usize,
+    widths: u64,
+}
+
+impl Shape {
+    fn single(width: usize) -> Self {
+        Self {
+            entries: 1,
+            min: width,
+            max: width,
+            widths: width as u64,
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        if self.entries == 0 {
+            return other;
+        }
+        if other.entries == 0 {
+            return self;
+        }
+        Self {
+            entries: self.entries + other.entries,
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+            widths: self.widths + other.widths,
+        }
+    }
+
+    fn layout(self) -> ShardLayout {
+        ShardLayout::for_widths(self.min, self.max)
+    }
+
+    fn bytes(self) -> u64 {
+        if self.entries == 0 {
+            return 0;
+        }
+        let variable = self.layout() == ShardLayout::Variable;
+        let page = 1024;
+        if self.entries == 1 {
+            // A single root leaf follows the 65-byte header.
+            return 2113
+                + if variable {
+                    self.widths.div_ceil(1024) * 1024
+                } else {
+                    0
+                };
+        }
+        // The first leaf lacks a separator head. Subsequent leaves carry
+        // up to 20 fixed slots or 21 variable slots including that head.
+        let leaves = (self.entries as u64 + 1).div_ceil(if variable { 21 } else { 20 });
+        let heap = if !variable {
+            0
+        } else if self.max <= page {
+            // The final leaf may be partial. Charge every leaf for a
+            // full complement of the widest key in the piece.
+            leaves * 21_u64.div_ceil((page / self.max) as u64) * page as u64
+        } else {
+            // Each key may skip the rest of its page. Each leaf ends
+            // with at most one partial page.
+            self.widths + (self.entries as u64 + leaves) * (page as u64 - 1)
+        };
+        // Root, header and alignment, then a conservative internal page
+        // per six leaves (minimum non-root fanout seven).
+        (3 + leaves + leaves.div_ceil(6)) * page as u64 + heap
+    }
+
+    fn fits(self, limit: u64) -> bool {
+        self.entries <= EXACT_SHARD_ENTRIES && self.bytes() <= limit
+    }
+}
+
+#[derive(Default)]
+struct Plan {
+    pieces: Vec<Shape>,
+    // Keep a possible cut inside the previous piece to rebalance a
+    // nonuniform tail without buffering widths or rereading the stream.
+    previous: Option<(Shape, Shape)>,
+    left: Shape,
+    right: Shape,
+}
+
+impl Plan {
+    fn push(&mut self, width: usize, limit: u64) -> Result<(), EngineError> {
+        if !(1..=65_536).contains(&width) {
+            return Err(EngineError::InvalidInput {
+                reason: "exact shard key width".into(),
+            });
+        }
+        let one = Shape::single(width);
+        let current = self.left.join(self.right);
+        if current.entries != 0 && !current.join(one).fits(limit) {
+            self.pieces.push(current);
+            self.previous = Some((self.left, self.right));
+            self.left = Shape::default();
+            self.right = Shape::default();
+        }
+        if self.left.bytes() < limit / 2 && self.left.entries < EXACT_SHARD_ENTRIES / 2 {
+            self.left = self.left.join(one);
+        } else {
+            self.right = self.right.join(one);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, limit: u64) -> Vec<Shape> {
+        let tail = self.left.join(self.right);
+        if tail.entries == 0 {
+            return self.pieces;
+        }
+        self.pieces.push(tail);
+        if self.pieces.len() == 1 {
+            return self.pieces;
+        }
+        let same_width = tail.min == tail.max
+            && self
+                .pieces
+                .iter()
+                .all(|p| p.min == tail.min && p.max == tail.max);
+        if same_width {
+            let count = self.pieces.len();
+            let entries: usize = self.pieces.iter().map(|p| p.entries).sum();
+            for (i, p) in self.pieces.iter_mut().enumerate() {
+                p.entries = entries / count + usize::from(i < entries % count);
+                p.widths = p.entries as u64 * p.max as u64;
+            }
+        } else if tail.bytes() < limit / 4
+            && let Some((left, right)) = self.previous
+            && left.entries != 0
+            && right.entries != 0
+            && right.join(tail).fits(limit)
+        {
+            let n = self.pieces.len();
+            self.pieces[n - 2] = left;
+            self.pieces[n - 1] = right.join(tail);
+        }
+        self.pieces
+    }
+}
+
 struct Group {
     start: usize,
     end: usize,
-    entries: usize,
-    layout: KeyLayout,
+    pieces: Vec<Shape>,
+}
+
+impl Group {
+    fn merge(&mut self, next: &Self, limit: u64) -> bool {
+        if self.end != next.start || self.pieces.len() > 1 || next.pieces.len() > 1 {
+            return false;
+        }
+        let a = self.pieces.first().copied().unwrap_or_default();
+        let b = next.pieces.first().copied().unwrap_or_default();
+        let both = a.join(b);
+        if a.bytes().min(b.bytes()) >= limit / 4 || !both.fits(limit) {
+            return false;
+        }
+        self.end = next.end;
+        self.pieces.clear();
+        if both.entries > 0 {
+            self.pieces.push(both);
+        }
+        true
+    }
 }
 enum Work {
     Reuse(usize),
@@ -44,6 +207,7 @@ where
     K: Into<Cow<'a, [u8]>> + AsRef<[u8]>,
     I: Iterator<Item = Result<(K, Value), EngineError>>,
 {
+    let limit = resources.shard_limit;
     let maps = existing_shards
         .iter()
         .map(|shard| shard.open())
@@ -100,47 +264,25 @@ where
                 _ => None,
             }
         });
-        let mut group = Group {
-            start: index,
-            end: (index + 1).min(maps.len()),
-            entries: 0,
-            layout: KeyLayout::Fixed16,
-        };
+        let mut plan = Plan::default();
         for (key, _) in Merge::new(base, updates) {
-            let key = key.as_ref();
-            if key.is_empty() || key.len() > 65_536 {
-                return Err(EngineError::InvalidInput {
-                    reason: "exact shard key width".into(),
-                });
-            }
-            group.entries = group
-                .entries
-                .checked_add(1)
-                .ok_or(EngineError::ResourceExhausted {
-                    resource: "exact shard entries",
-                })?;
-            if key.len() != 16 {
-                group.layout = KeyLayout::Variable;
-            }
+            plan.push(key.len(), limit)?;
         }
         if let Some(err) = stream_err {
             return Err(err);
         }
-        // Only adjacent ranges already selected for rewrite can merge.
-        // A reused range is a barrier even when its neighbor becomes small.
+        let group = Group {
+            start: index,
+            end: (index + 1).min(maps.len()),
+            pieces: plan.finish(limit),
+        };
+        // Reused ranges are barriers, even beside a tiny rewritten range.
         if let Some(Work::Rewrite(previous)) = work.last_mut()
-            && previous.end == group.start
-            && (previous.entries < MERGE_BELOW || group.entries < MERGE_BELOW)
-            && previous.entries + group.entries <= EXACT_SHARD_ENTRIES
+            && previous.merge(&group, limit)
         {
-            previous.end = group.end;
-            previous.entries += group.entries;
-            if group.layout == KeyLayout::Variable {
-                previous.layout = KeyLayout::Variable;
-            }
-        } else {
-            work.push(Work::Rewrite(group));
+            continue;
         }
+        work.push(Work::Rewrite(group));
     }
     let mut shards = Vec::new();
     let mut counts = RewriteCounts::default();
@@ -186,16 +328,14 @@ where
                     }
                 });
                 let mut merged = Merge::new(base, updates);
-                let pieces = group.entries.div_ceil(EXACT_SHARD_ENTRIES);
-                for piece in 0..pieces {
-                    let entries =
-                        group.entries / pieces + usize::from(piece < group.entries % pieces);
+                for piece in group.pieces {
+                    let entries = piece.entries;
                     before_write(counts.output_shards)?;
                     writers += 1;
                     counts.peak_writers = counts.peak_writers.max(writers);
                     let output = resources.build_shard_stream(
                         directory,
-                        group.layout,
+                        piece.layout(),
                         merged.by_ref().take(entries),
                     );
                     writers -= 1;

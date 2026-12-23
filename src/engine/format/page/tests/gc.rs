@@ -148,7 +148,7 @@ fn gc_source_roundtrip_and_identity_validation() {
     use gc_source::{SourceRecord, Traversal};
     use gc_work::CandidateOrdinal;
 
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
     use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion};
 
     let manifest = |name: &str| ObjectIdentity {
@@ -158,9 +158,9 @@ fn gc_source_roundtrip_and_identity_validation() {
         sha256: [9; 32],
     };
     let idle = SourceRecord {
-        history: LogIdentity {
+        history: TableHistory {
             table_id: "t".repeat(256),
-            history_epoch: "h".repeat(256),
+            history_id: "h".repeat(256),
         },
         completed_through: None,
         traversal: None,
@@ -206,14 +206,14 @@ fn gc_source_roundtrip_and_identity_validation() {
     wrong.history.table_id = "t".repeat(257);
     assert!(wrong.key().is_err());
     let mut other = idle;
-    other.history = LogIdentity {
+    other.history = TableHistory {
         table_id: "ab".into(),
-        history_epoch: "c".into(),
+        history_id: "c".into(),
     };
     let key = other.key().unwrap();
-    other.history = LogIdentity {
+    other.history = TableHistory {
         table_id: "a".into(),
-        history_epoch: "bc".into(),
+        history_id: "bc".into(),
     };
     assert_ne!(
         key,

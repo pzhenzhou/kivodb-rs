@@ -8,7 +8,7 @@ use super::lanes::IndexState;
 use super::table::WriteTable;
 use super::table_core::{PublicationState, WriteSample, execute_query, stop_table_queries};
 use crate::api::{CloseReport, Reader, ServiceLifecycle, TableHandle};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::query::{QueryCursor, QueryRequest};
 use crate::write::runs::RunStore;
@@ -41,7 +41,7 @@ impl Reader for WriteTable {
     }
 }
 impl TableHandle for WriteTable {
-    fn identity(&self) -> &LogIdentity {
+    fn identity(&self) -> &TableHistory {
         self.identity()
     }
 }

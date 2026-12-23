@@ -152,13 +152,13 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
             .unwrap();
         let table_key = key(&format!(
             "rust-v1/tables/{}/{}/CURRENT.json",
-            receipt.identity.table_id, receipt.identity.history_epoch
+            receipt.identity.table_id, receipt.identity.history_id
         ));
         let old_table = s3
             .read(ReadTarget::Latest(table_key.clone()), 65536)
             .await
             .unwrap();
-        use kivodb::api::{OperationState, OperationTracker, Put, QueryableTracker, Writer};
+        use kivodb::api::{IndexTracker, OperationState, OperationTracker, Put, Writer};
         let writer = db.writer(&receipt.identity).unwrap();
         let input = arrow_array::RecordBatch::try_new(
             Arc::new(arrow_schema::Schema::new(vec![
@@ -181,22 +181,25 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
             .await
             .unwrap();
         assert_eq!(committed.original.affected_rows, 3);
-        assert_eq!(writer.progress().unwrap().ingested().revision, 1);
-        writer.await_queryable(committed.revision()).await.unwrap();
+        assert_eq!(writer.watermarks().unwrap().committed().csn, 1);
+        writer
+            .await_indexed(committed.commit_point())
+            .await
+            .unwrap();
         let old_view = writer.read_view().unwrap();
-        assert_eq!(old_view.queryable(), 1);
-        assert_eq!(old_view.roots().primary().len(), 2);
+        assert_eq!(old_view.indexed_csn(), 1);
+        assert_eq!(old_view.roots().winners().len(), 2);
         assert!(old_view.base_manifest().is_some());
         let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
-        assert_eq!(local.target, committed.revision());
+        assert_eq!(local.target, committed.commit_point());
         writer.discard_local_checkpoint().await.unwrap();
-        assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+        assert_eq!(writer.watermarks().unwrap().checkpointed().csn, 0);
         let unchanged = s3
             .read(ReadTarget::Latest(table_key.clone()), 65536)
             .await
             .unwrap();
         assert_eq!(unchanged.identity, old_table.identity);
-        let pin = writer.pin_ingested(0, 1).unwrap();
+        let pin = writer.pin_committed(0, 1).unwrap();
         db.close().await.unwrap();
         let s3 = store(&cfg);
         let reopened = Database::open(s3.clone(), cfg.clone(), "db".into())
@@ -212,7 +215,7 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
         );
         assert!(reopened.is_table_active(&receipt.identity));
         let writer = reopened.writer(&receipt.identity).unwrap();
-        assert_eq!(writer.progress().unwrap().ingested().revision, 1);
+        assert_eq!(writer.watermarks().unwrap().committed().csn, 1);
         let OperationState::Committed(retained) = writer
             .resolve_operation(committed.operation.clone())
             .await
@@ -222,14 +225,16 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
             panic!("lost original Put result")
         };
         assert_eq!(retained.result, committed);
-        writer.await_queryable(committed.revision()).await.unwrap();
+        writer
+            .await_indexed(committed.commit_point())
+            .await
+            .unwrap();
         let new_view = writer.read_view().unwrap();
-        assert_eq!(new_view.queryable(), 1);
+        assert_eq!(new_view.indexed_csn(), 1);
         assert_eq!(new_view.base_manifest(), old_view.base_manifest());
         let versions = |view: &kivodb::write::ReadView| {
             view.roots()
-                .primary()
-                .iter()
+                .winners()
                 .map(|(k, v)| (k.clone(), v.stamp, v.location.map(|p| p.row)))
                 .collect::<Vec<_>>()
         };
@@ -238,7 +243,7 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
             new_view.tail().records().next().unwrap().run,
             old_view.tail().records().next().unwrap().run
         );
-        let recovered = writer.pin_ingested(0, 1).unwrap();
+        let recovered = writer.pin_committed(0, 1).unwrap();
         assert_eq!(
             recovered.records().next().unwrap().record,
             pin.records().next().unwrap().record
@@ -338,7 +343,7 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
         pointer["publication"] = publication.clone().into();
         pointer["manifest"]["key"] = format!(
             "rust-v1/tables/{}/{}/manifests/{publication}.json",
-            receipt.identity.table_id, receipt.identity.history_epoch
+            receipt.identity.table_id, receipt.identity.history_id
         )
         .into();
         s3.put(
@@ -360,8 +365,7 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
 #[ignore = "requires isolated real S3 fixture"]
 fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen() {
     use kivodb::api::{
-        CheckpointTracker, EngineError, OperationState, OperationTracker, Put, QueryableTracker,
-        Writer,
+        CheckpointTracker, EngineError, IndexTracker, OperationState, OperationTracker, Put, Writer,
     };
     runtime().block_on(async {
         for fault in [Fault::LoseNextPut, Fault::HideCommittedPut, Fault::HoldNextPut] {
@@ -378,7 +382,7 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
                 vec![Arc::new(arrow_array::Int64Array::from(vec![3, 3, 4])), Arc::new(arrow_array::StringArray::from(vec!["old", "winner", "other"]))],
             ).unwrap();
             let put = writer.put(Put { records, timeout: None }).await.unwrap();
-            writer.await_queryable(put.revision()).await.unwrap();
+            writer.await_indexed(put.commit_point()).await.unwrap();
             let old = writer.read_view().unwrap();
             let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
             let later_records = arrow_array::RecordBatch::try_new(
@@ -386,35 +390,35 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
                 vec![Arc::new(arrow_array::Int64Array::from(vec![7])), Arc::new(arrow_array::StringArray::from(vec!["later"]))],
             ).unwrap();
             let later = writer.put(Put { records: later_records, timeout: None }).await.unwrap();
-            writer.await_queryable(later.revision()).await.unwrap();
+            writer.await_indexed(later.commit_point()).await.unwrap();
             proxy.arm_table(fault);
-            let ticket = writer.publish_checkpoint().unwrap();
+            let waiter = writer.publish_checkpoint().unwrap();
             let unknown = fault == Fault::HideCommittedPut;
             if fault == Fault::HoldNextPut {
                 proxy.reached().await;
-                assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
-                drop(ticket);
+                assert_eq!(writer.watermarks().unwrap().checkpointed().csn, 0);
+                drop(waiter);
                 let owner = db.clone();
                 let close = tokio::spawn(async move { owner.close().await });
                 tokio::task::yield_now().await;
                 close.abort();
                 proxy.release();
                 db.close().await.unwrap();
-                assert_eq!(writer.progress().unwrap().checkpoint(), put.revision());
+                assert_eq!(writer.watermarks().unwrap().checkpointed(), put.commit_point());
             } else {
-                let result = ticket.wait().await;
+                let result = waiter.wait().await;
                 if unknown {
                     assert!(matches!(result, Err(EngineError::PublicationUnknown { .. })));
-                    assert!(matches!(writer.await_checkpoint(put.revision()).await, Err(EngineError::PublicationUnknown { publication_id, .. }) if Some(&publication_id) == local.publication.as_ref()));
+                    assert!(matches!(writer.await_checkpointed(put.commit_point()).await, Err(EngineError::PublicationUnknown { publication_id, .. }) if Some(&publication_id) == local.publication.as_ref()));
                     assert!(matches!(db.close().await, Err(CatalogError::RecoveryRequired(reason)) if reason.contains(local.publication.as_deref().unwrap())), "unknown shutdown must report its original publication identity");
                 } else {
-                    assert_eq!(result.unwrap(), put.revision());
+                    assert_eq!(result.unwrap(), put.commit_point());
                     assert_eq!(proxy.writes(), 1, "lost response resolved by exact CURRENT read");
-                    writer.await_checkpoint(put.revision()).await.unwrap();
+                    writer.await_checkpointed(put.commit_point()).await.unwrap();
                     db.close().await.unwrap();
                 }
             }
-            assert_eq!(old.roots().primary().len(), 2);
+            assert_eq!(old.roots().winners().len(), 2);
             // A cached original result remains usable. Otherwise Close requires
             // reopen before reading the persisted Operation directory.
             match writer.resolve_operation(put.operation.clone()).await {
@@ -427,12 +431,12 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
             drop(db);
             let reopened = Database::open(store(&cfg), cfg.clone(), "checkpoint".into()).await.unwrap();
             let writer = reopened.writer(&receipt.identity).unwrap();
-            assert_eq!(writer.progress().unwrap().checkpoint(), put.revision());
-            assert_eq!(writer.progress().unwrap().ingested(), later.revision());
-            writer.await_queryable(later.revision()).await.unwrap();
+            assert_eq!(writer.watermarks().unwrap().checkpointed(), put.commit_point());
+            assert_eq!(writer.watermarks().unwrap().committed(), later.commit_point());
+            writer.await_indexed(later.commit_point()).await.unwrap();
             assert!(matches!(writer.resolve_operation(later.operation).await.unwrap().state, OperationState::Committed(_)));
             let view = writer.read_view().unwrap();
-            assert_eq!(view.checkpoint(), put.revision().revision);
+            assert_eq!(view.checkpoint_csn(), put.commit_point().csn);
             let pinned_manifest = view.base_manifest().unwrap().clone();
             assert!(matches!(writer.resolve_operation(put.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 3));
             let dropped = reopened.catalog().drop_table("records",kivodb::catalog::DropOptions {operation_id:"drop_records".into(),if_exists:false}).await.unwrap();
@@ -440,8 +444,8 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
             assert!(matches!(writer.read_view(),Err(EngineError::Dropped)));
             reopened.close().await.unwrap();
             assert_eq!(view.base_manifest(), Some(&pinned_manifest));
-            assert_eq!(view.checkpoint(), put.revision().revision);
-            assert_eq!(old.roots().primary().len(), 2);
+            assert_eq!(view.checkpoint_csn(), put.commit_point().csn);
+            assert_eq!(old.roots().winners().len(), 2);
             let final_db=Database::open(store(&cfg),cfg,"checkpoint".into()).await.unwrap();
             assert_eq!(final_db.catalog().resolve_drop("drop_records".into()).await.unwrap(),dropped);
             assert!(matches!(final_db.catalog().open_table("records").await,Err(CatalogError::NotFound)));
@@ -455,7 +459,7 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
 fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
     use std::time::Duration;
 
-    use kivodb::api::{EngineError, QueryableTracker, RemotePhase, Writer};
+    use kivodb::api::{EngineError, IndexTracker, RemotePhase, Writer};
     runtime().block_on(async {
         for manifest in [false, true] {
             for status in [Some(503), Some(429), None, Some(0)] {
@@ -473,7 +477,7 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
                 let writer = db.writer(&created.identity).unwrap();
                 let records = s2_records();
                 let put = writer.put(kivodb::api::Put { records, timeout: None }).await.unwrap();
-                writer.await_queryable(put.revision()).await.unwrap();
+                writer.await_indexed(put.commit_point()).await.unwrap();
                 let old = writer.read_view().unwrap();
                 let path = format!("/{}/{prefix}rust-analytics-1/", cfg.s3.bucket);
                 if manifest {
@@ -490,7 +494,7 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
                 eprintln!("S2 two completed rounds process_cpu_seconds={cpu_seconds:.6} elapsed_seconds={:.6}", elapsed.elapsed().as_secs_f64());
                 let sample = writer.maintenance_sample();
                 assert!(matches!(sample.checkpoint_retry.failure, Some(EngineError::RemotePublication { phase, cas_may_have_started: false, source: ObjectError::OutcomeUnknown(_), .. }) if phase == if manifest {RemotePhase::RemoteManifest} else {RemotePhase::Artifact}));
-                assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+                assert_eq!(writer.watermarks().unwrap().checkpointed().csn, 0);
                 let (hits, gets, _) = proxy.counts();
                 if status != Some(0) { assert!(hits >= 4 && gets >= 2, "confirmation GET must hit the window"); }
                 else { assert_eq!((hits, gets), (0, 0)); }
@@ -505,13 +509,13 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
                 let restored_at = std::time::Instant::now();
                 proxy.release();
                 if status == Some(0) { proxy.pause_endpoint(false).await; }
-                wait_for(|| writer.progress().unwrap().checkpoint().revision == 1).await;
+                wait_for(|| writer.watermarks().unwrap().checkpointed().csn == 1).await;
                 eprintln!("S2 recovery_us={} manifest={manifest} status={status:?}", restored_at.elapsed().as_micros());
                 assert_eq!(old.tail().records().count(), 1);
                 assert!(writer.maintenance_sample().checkpoint_retry.failure.is_none());
                 if manifest && status == Some(503) {
                     let inspect = store(&cfg);
-                    let current_key = format!("rust-v1/tables/{}/{}/CURRENT.json", created.identity.table_id, created.identity.history_epoch);
+                    let current_key = format!("rust-v1/tables/{}/{}/CURRENT.json", created.identity.table_id, created.identity.history_id);
                     let current = inspect.read(ReadTarget::Latest(key(&current_key)), 65536).await.unwrap();
                     let pointer: serde_json::Value = serde_json::from_slice(current.bytes.as_slice()).unwrap();
                     let old_manifest: ObjectIdentity = serde_json::from_value(pointer["manifest"].clone()).unwrap();
@@ -519,9 +523,9 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
                     let wire: serde_json::Value = serde_json::from_slice(envelope.bytes.as_slice()).unwrap();
                     assert_eq!(wire["format"], "kivodb.manifest/analytics-1");
                     let next = writer.put(kivodb::api::Put { records: s2_records(), timeout: None }).await.unwrap();
-                    writer.await_queryable(next.revision()).await.unwrap();
+                    writer.await_indexed(next.commit_point()).await.unwrap();
                     writer.request_maintenance().unwrap();
-                    wait_for(|| writer.progress().unwrap().checkpoint().revision == 2).await;
+                    wait_for(|| writer.watermarks().unwrap().checkpointed().csn == 2).await;
                     inspect.read(ReadTarget::Pinned(old_manifest), cfg.checkpoint.max_manifest_bytes).await.unwrap();
                     inspect.close().await;
                 }
@@ -536,7 +540,7 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
 fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races() {
     use std::time::Duration;
 
-    use kivodb::api::{EngineError, OperationState, OperationTracker, QueryableTracker, Writer};
+    use kivodb::api::{EngineError, IndexTracker, OperationState, OperationTracker, Writer};
     runtime().block_on(async {
         for scenario in ["original_first",
             "original_wins_fence_race", "fence_first", "fence_response_lost", "divergent"] {
@@ -554,22 +558,22 @@ fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races
             let created = db.catalog().create_table(spec("t"), options("create")).await.unwrap();
             let writer = db.writer(&created.identity).unwrap();
             let put = writer.put(kivodb::api::Put { records: s2_records(), timeout: None }).await.unwrap();
-            writer.await_queryable(put.revision()).await.unwrap();
+            writer.await_indexed(put.commit_point()).await.unwrap();
             let old = writer.read_view().unwrap();
             let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
             let original = local.publication.unwrap();
-            let current_key = format!("rust-v1/tables/{}/{}/CURRENT.json", created.identity.table_id, created.identity.history_epoch);
+            let current_key = format!("rust-v1/tables/{}/{}/CURRENT.json", created.identity.table_id, created.identity.history_id);
             let path = format!("/{}/{prefix}{current_key}", cfg.s3.bucket);
             proxy.arm_table(Fault::HoldBeforePut);
-            let ticket = writer.publish_checkpoint().unwrap();
+            let waiter = writer.publish_checkpoint().unwrap();
             proxy.reached().await;
             if scenario == "original_first" || scenario == "divergent" {
                 proxy.window(path, true, &["GET"], Some(503), Duration::from_secs(15));
             } else if scenario == "fence_response_lost" {
                 proxy.arm_table(Fault::LoseNextPut);
             }
-            assert!(matches!(ticket.wait().await, Err(EngineError::PublicationUnknown { publication_id, .. }) if publication_id == original));
-            assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+            assert!(matches!(waiter.wait().await, Err(EngineError::PublicationUnknown { publication_id, .. }) if publication_id == original));
+            assert_eq!(writer.watermarks().unwrap().checkpointed().csn, 0);
             assert!(matches!(writer.put(kivodb::api::Put { records: s2_records(), timeout: None }).await, Err(EngineError::PublicationUnknown { .. })));
             assert!(matches!(writer.resolve_operation(put.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result.original == put.original));
             if scenario == "original_wins_fence_race" {
@@ -590,7 +594,7 @@ fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races
                 proxy.end_window();
                 wait_for(|| writer.maintenance_sample().checkpoint_retry.class == Some(kivodb::api::RetryClass::Terminal)).await;
                 assert_eq!(proxy.writes(), 0, "divergent authority must not be fenced");
-                assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+                assert_eq!(writer.watermarks().unwrap().checkpointed().csn, 0);
                 proxy.release_hold();
                 wait_for(|| proxy.writes() == 1).await;
                 assert!(db.close().await.is_err());
@@ -607,7 +611,7 @@ fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races
                 wait_for(|| writer.maintenance_sample().checkpoint_retry.rounds >= 2).await;
             }
             // No explicit resume/recover/request call after the fault.
-            wait_for(|| writer.progress().unwrap().checkpoint().revision == 1).await;
+            wait_for(|| writer.watermarks().unwrap().checkpointed().csn == 1).await;
             let before = s3.read(ReadTarget::Latest(key(&current_key)), 65536).await.unwrap();
             let pointer: serde_json::Value = serde_json::from_slice(before.bytes.as_slice()).unwrap();
             assert_eq!(pointer["checkpoint"], 1);

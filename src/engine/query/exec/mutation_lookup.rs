@@ -12,7 +12,7 @@ use futures_util::TryStreamExt;
 
 use super::pk::{KeyHit, KeyLookup};
 use super::pk_fetch::RowFetch;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::{LogicalType, TableDef};
 use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
@@ -33,7 +33,7 @@ pub(crate) struct MutationProjection {
 
 pub(crate) enum MutationMatches {
     Delete(Vec<EncodedKey>),
-    Assign {
+    Patch {
         update: MutationProjection,
         present: Vec<Option<EncodedKey>>,
         positions: Vec<Option<(usize, usize)>>,
@@ -58,7 +58,7 @@ impl MutationRows {
     /// Release the old rows and their memory charge before a conflict retry.
     pub(crate) fn into_projection(self) -> Option<MutationProjection> {
         match self.matches {
-            MutationMatches::Assign { update, .. } | MutationMatches::Update { update, .. } => {
+            MutationMatches::Patch { update, .. } | MutationMatches::Update { update, .. } => {
                 Some(update)
             }
             MutationMatches::Delete(_) => None,
@@ -69,7 +69,7 @@ impl MutationRows {
 impl QueryService {
     pub(crate) async fn mutation_rows(
         self: &Arc<Self>,
-        table: LogIdentity,
+        table: TableHistory,
         capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
         distinct: Arc<BTreeMap<EncodedKey, usize>>,
         update: Option<MutationProjection>,
@@ -104,7 +104,7 @@ impl QueryService {
                         )
                         .await?,
                 );
-                let observed = snapshot.view().queryable();
+                let observed = snapshot.view().indexed_csn();
                 let operators = Arc::new(GrantedQueryPool::new(
                     registration.clone(),
                     service.config.query.operator_min_bytes as usize,
@@ -135,8 +135,8 @@ impl QueryService {
                 drop(distinct_base_files);
                 let (matches, retained_bytes) = if let Some(update) = update {
                     let slots: Vec<_> = distinct.values().copied().collect();
-                    let assign = assignment(&snapshot, &update, &service.config, &hits);
-                    if matches!(&assign,Some(fields) if fields.is_empty()) {
+                    let patch = patch_fields(&snapshot, &update, &service.config, &hits);
+                    if matches!(&patch,Some(fields) if fields.is_empty()) {
                         let mut present = vec![None; update.slots.len()];
                         for ((slot, key), hit) in slots.into_iter().zip(keys).zip(hits) {
                             if !matches!(hit, KeyHit::Absent) {
@@ -145,7 +145,7 @@ impl QueryService {
                         }
 
                         (
-                            MutationMatches::Assign {
+                            MutationMatches::Patch {
                                 update,
                                 present,
                                 positions: vec![],
@@ -169,7 +169,7 @@ impl QueryService {
                             },
                         );
                         let indices = bind_fields(
-                            assign.as_deref().unwrap_or(&update.fields),
+                            patch.as_deref().unwrap_or(&update.fields),
                             snapshot.view().schema(),
                             &context.schema,
                         )?;
@@ -199,7 +199,7 @@ impl QueryService {
                             charge
                                 .try_grow(batch.get_array_memory_size())
                                 .map_err(from_datafusion)?;
-                            if assign.is_none() {
+                            if patch.is_none() {
                                 verify_locators(
                                     snapshot.view().schema(),
                                     update.patch.batch(),
@@ -221,7 +221,7 @@ impl QueryService {
                         if fetched != expected {
                             return Err(crate::checkpoint::corrupt("mutation lookup missing row"));
                         }
-                        if assign.is_some() {
+                        if patch.is_some() {
                             let mut present = vec![None; count];
                             for (slot, key) in slots.into_iter().zip(keys) {
                                 if positions[slot].is_some() {
@@ -230,7 +230,7 @@ impl QueryService {
                             }
 
                             (
-                                MutationMatches::Assign {
+                                MutationMatches::Patch {
                                     update,
                                     present,
                                     positions,
@@ -400,7 +400,7 @@ impl crate::query::tests::MutationProbe {
     }
 }
 /// None requests a full relocation. An empty projection needs presence only.
-fn assignment(
+fn patch_fields(
     snapshot: &QuerySnapshot,
     update: &MutationProjection,
     config: &crate::common::config::KivoConfig,
@@ -424,7 +424,7 @@ fn assignment(
     let updates = view.roots().updates();
     let files = dirs.and_then(|d| d.files.as_ref());
     let fits = |container: Option<&Container>| {
-        crate::storage::analytics::ceiling::admit_sparse_assign(
+        crate::storage::analytics::ceiling::admit_sparse_patch(
             def,
             update.patch.batch(),
             config,
@@ -444,7 +444,7 @@ fn assignment(
         let mut containers = BTreeSet::new();
         for hit in hits {
             let container = match hit {
-                KeyHit::Tail(v) => Container::Tail(v.location?.revision),
+                KeyHit::Tail(v) => Container::Tail(v.location?.csn),
                 KeyHit::Base(l) => Container::Base(l.file.clone()),
                 KeyHit::Absent => continue,
             };
@@ -584,9 +584,9 @@ mod tests {
         let spec = crate::ddl::parse_create_table("CREATE TABLE stale (id BIGINT NOT NULL, x BIGINT NOT NULL, value DYNAMIC, PRIMARY KEY(id))").unwrap().spec;
         let def = spec
             .compile(
-                LogIdentity {
+                TableHistory {
                     table_id: "stale".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &Default::default(),
             )

@@ -8,7 +8,7 @@ pub(crate) mod write_credit;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 
 /// Opaque ownership of a resource charge, such as a `Lease`, a `Loan` or a
@@ -43,7 +43,7 @@ impl std::fmt::Debug for Retained {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
     pub dimension: &'static str,
-    pub history: Option<LogIdentity>,
+    pub history: Option<TableHistory>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Claim {
@@ -54,7 +54,7 @@ pub(crate) struct Claim {
 impl Claim {
     pub fn history(
         dimension: &'static str,
-        history: &LogIdentity,
+        history: &TableHistory,
         amount: u64,
         limit: u64,
     ) -> Self {
@@ -236,11 +236,11 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn register_write_table(&self, identity: LogIdentity) {
+    pub(crate) fn register_write_table(&self, identity: TableHistory) {
         self.lock().state.write_credit.register_table(identity);
     }
 
-    pub(crate) fn unregister_write_table(&self, identity: &LogIdentity, reason: EngineError) {
+    pub(crate) fn unregister_write_table(&self, identity: &TableHistory, reason: EngineError) {
         let mut tx = self.lock();
         let state = &mut *tx.state;
         state
@@ -251,7 +251,7 @@ impl Ledger {
     #[cfg(test)]
     pub(crate) fn write_credit_snapshot(
         &self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
     ) -> write_credit::CreditSnapshot {
         self.lock().state.write_credit.snapshot_for_test(identity)
     }
@@ -450,7 +450,7 @@ impl Lease {
         let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
         let state = &mut *transaction.state;
-        let mut released_table: Option<LogIdentity> = None;
+        let mut released_table: Option<TableHistory> = None;
         let mut any_write_released = false;
         for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
             if max_amount < claim.amount {
@@ -490,7 +490,7 @@ impl Lease {
         let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
         let state = &mut *transaction.state;
-        let mut credit_growth: Option<(LogIdentity, u64)> = None;
+        let mut credit_growth: Option<(TableHistory, u64)> = None;
         for claim in mine.iter().filter(|c| c.key.dimension == dimension) {
             let used = state.charges.get(&claim.key).copied().unwrap_or(0);
             let available = claim.limit.saturating_sub(used - claim.amount);
@@ -531,7 +531,7 @@ impl Lease {
                 },
             )));
         }
-        let mut released_table: Option<LogIdentity> = None;
+        let mut released_table: Option<TableHistory> = None;
         let mut any_write_released = false;
         let mut any_upload_released = false;
         for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
@@ -578,7 +578,7 @@ impl Drop for Lease {
         }
         let mut transaction = self.ledger.lock();
         let state = &mut *transaction.state;
-        let mut released_table: Option<LogIdentity> = None;
+        let mut released_table: Option<TableHistory> = None;
         let mut any_write_released = false;
         for claim in mine.iter() {
             if claim.amount == 0 {

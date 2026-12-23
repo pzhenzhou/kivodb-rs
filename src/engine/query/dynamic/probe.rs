@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use vortex::array::expr::Expression;
 
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 
 #[derive(Default)]
 struct State {
     reference: bool,
+    refuse_resolution: bool,
+    sparse_work: Vec<&'static str>,
     column_work: (Vec<usize>, usize),
-    unknown_exact_size: bool,
+    unknown_exact_sizes: usize,
     physical_projections: Vec<String>,
     output_gate: Option<Arc<OutputGate>>,
     view_routes: Vec<bool>,
@@ -27,8 +29,8 @@ pub(crate) struct OutputGate {
 
 pub(crate) struct Trace(String);
 impl Trace {
-    pub(crate) fn new(history: &LogIdentity) -> Self {
-        let key = history.history_epoch.clone();
+    pub(crate) fn new(history: &TableHistory) -> Self {
+        let key = history.history_id.clone();
         assert!(
             TRACES
                 .lock()
@@ -60,13 +62,26 @@ impl Trace {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().scans)
     }
 
-    pub(crate) fn unknown_exact_size_once(&self) {
+    pub(crate) fn refuse_resolution_once(&self) {
         TRACES
             .lock()
             .unwrap()
             .get_mut(&self.0)
             .unwrap()
-            .unknown_exact_size = true;
+            .refuse_resolution = true;
+    }
+
+    pub(crate) fn sparse_work(&self) -> Vec<&'static str> {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().sparse_work)
+    }
+
+    pub(crate) fn refuse_column_sizes(&self, count: usize) {
+        TRACES
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .unwrap()
+            .unknown_exact_sizes = count;
     }
 
     pub(crate) fn physical_projections(&self) -> Vec<String> {
@@ -100,42 +115,42 @@ impl Drop for Trace {
         TRACES.lock().unwrap().remove(&self.0);
     }
 }
-pub(in crate::query) fn reference(history: &LogIdentity) -> bool {
+pub(in crate::query) fn reference(history: &TableHistory) -> bool {
     TRACES
         .lock()
         .unwrap()
-        .get(&history.history_epoch)
+        .get(&history.history_id)
         .is_some_and(|s| s.reference)
 }
 pub(in crate::query) fn record(
-    history: &LogIdentity,
+    history: &TableHistory,
     file: &str,
     projection: Option<&Expression>,
     filter: bool,
 ) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state
             .scans
             .push((file.into(), projection.map(ToString::to_string), filter));
     }
 }
-pub(in crate::query) fn record_unshred(history: &LogIdentity) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn record_unshred(history: &TableHistory) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.unshred_calls += 1;
     }
 }
 
-pub(in crate::query) fn record_views(history: &LogIdentity, views: bool) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn record_views(history: &TableHistory, views: bool) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.view_routes.push(views);
     }
 }
 
-pub(in crate::query) async fn pause_output(history: &LogIdentity) {
+pub(in crate::query) async fn pause_output(history: &TableHistory) {
     let gate = TRACES
         .lock()
         .unwrap()
-        .get_mut(&history.history_epoch)
+        .get_mut(&history.history_id)
         .and_then(|s| s.output_gate.take());
     if let Some(gate) = gate {
         gate.entered.add_permits(1);
@@ -143,28 +158,49 @@ pub(in crate::query) async fn pause_output(history: &LogIdentity) {
     }
 }
 
-pub(in crate::query) fn physical_projection(history: &LogIdentity, expr: &Expression) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn physical_projection(history: &TableHistory, expr: &Expression) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.physical_projections.push(expr.to_string());
     }
 }
 
-pub(in crate::query) fn unknown_exact_size(history: &LogIdentity) -> bool {
+pub(in crate::query) fn unknown_exact_size(history: &TableHistory) -> bool {
     TRACES
         .lock()
         .unwrap()
-        .get_mut(&history.history_epoch)
-        .is_some_and(|state| std::mem::take(&mut state.unknown_exact_size))
+        .get_mut(&history.history_id)
+        .is_some_and(|state| {
+            let remaining = &mut state.unknown_exact_sizes;
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+            true
+        })
 }
 
-pub(in crate::query) fn fixed_projection(history: &LogIdentity, rows: usize) {
-    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn fixed_projection(history: &TableHistory, rows: usize) {
+    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         trace.column_work.0.push(rows);
     }
 }
 
-pub(in crate::query) fn runtime_overlay(history: &LogIdentity) {
-    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn runtime_overlay(history: &TableHistory) {
+    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         trace.column_work.1 += 1;
     }
+}
+
+pub(in crate::query) fn sparse_work(history: &TableHistory, event: &'static str) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.sparse_work.push(event);
+    }
+}
+
+pub(in crate::query) fn refuse_resolution(history: &TableHistory) -> bool {
+    TRACES
+        .lock()
+        .unwrap()
+        .get_mut(&history.history_id)
+        .is_some_and(|s| std::mem::take(&mut s.refuse_resolution))
 }

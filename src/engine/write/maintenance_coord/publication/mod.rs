@@ -7,11 +7,11 @@ use tokio::sync::OwnedSemaphorePermit;
 
 pub(in crate::write) use super::checkpoint_state::remote_error;
 use super::checkpoint_state::{
-    FenceAttempt, FinishPublication, PendingPublication, PreparedPublish, PublicationTicket,
+    FenceAttempt, FinishPublication, PendingPublication, PreparedPublish, PublicationWaiter,
     Remote, RemoteBounds, ResolutionStart, Step,
 };
 use crate::authority::Head;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::common::metrics;
 use crate::domain::error::{EngineError, RemotePhase};
 use crate::object_store::control::ControlError;
@@ -38,14 +38,14 @@ pub(in crate::write) fn bind_remote<O: MetadataObjects>(
         let mut directories = (**directories).clone();
         directories.generation = generation;
         view.directories = Some(Arc::new(directories));
-        view.epoch += 1;
+        view.view_generation += 1;
         publication.index.view = Arc::new(view);
     }
 }
 
 /// Publish the already frozen LocalReady proposal. No new target is captured.
 /// This is explicit maintenance; it does not enable automatic checkpoints.
-pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationTicket, EngineError> {
+pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationWaiter, EngineError> {
     let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
     if gate.dropped {
         return Err(EngineError::Dropped);
@@ -65,7 +65,7 @@ pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationTicket,
         head,
         id,
         proposal: analytics,
-        ticket,
+        waiter,
     } = checkpoint_state.prepare_publish(
         table.service.config.checkpoint.publish,
         &table.checkpoint_idle,
@@ -75,14 +75,14 @@ pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationTicket,
     spawn_publication(table.clone(), async move {
         start_analytics(&owner, &remote, head, id, analytics).await
     });
-    Ok(ticket)
+    Ok(waiter)
 }
 
 pub(in crate::write) fn resume(
     table: &Arc<Table>,
     id: &str,
     fence: bool,
-) -> Result<PublicationTicket, EngineError> {
+) -> Result<PublicationWaiter, EngineError> {
     if table.service.health.is_failed() {
         return Err(failed());
     }
@@ -103,17 +103,17 @@ pub(in crate::write) fn resume(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .prepare_resolution(id, &table.checkpoint_idle)?;
-    let (remote, pending, ticket) = match started {
-        ResolutionStart::AlreadyActive(ticket) => return Ok(ticket),
-        ResolutionStart::Local { pending, ticket } => {
+    let (remote, pending, waiter) = match started {
+        ResolutionStart::AlreadyActive(waiter) => return Ok(waiter),
+        ResolutionStart::Local { pending, waiter } => {
             start_local(table, pending);
-            return Ok(ticket);
+            return Ok(waiter);
         }
         ResolutionStart::Remote {
             remote,
             pending,
-            ticket,
-        } => (remote, pending, ticket),
+            waiter,
+        } => (remote, pending, waiter),
     };
     let owner = table.clone();
     spawn_publication(table.clone(), async move {
@@ -131,7 +131,7 @@ pub(in crate::write) fn resume(
             .await
         }
     });
-    Ok(ticket)
+    Ok(waiter)
 }
 
 fn start_local(table: &Arc<Table>, pending: Arc<PendingPublication>) {
@@ -151,15 +151,15 @@ pub(in crate::write) async fn drain_confirmed(table: &Arc<Table>) -> Result<(), 
         };
         state.prepare_resolution(&id, &table.checkpoint_idle)?
     };
-    let ticket = match start {
-        ResolutionStart::AlreadyActive(ticket) => ticket,
-        ResolutionStart::Local { pending, ticket } => {
+    let waiter = match start {
+        ResolutionStart::AlreadyActive(waiter) => waiter,
+        ResolutionStart::Local { pending, waiter } => {
             start_local(table, pending);
-            ticket
+            waiter
         }
         ResolutionStart::Remote { .. } => return Err(failed()),
     };
-    ticket.wait().await.map(|_| ())
+    waiter.wait().await.map(|_| ())
 }
 
 /// Record the step of the running publication task.
@@ -195,7 +195,9 @@ fn block(table: &Table, e: EngineError) {
         .block_publication(e, &table.index_changed);
 }
 
-async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
+async fn finish(table: &Arc<Table>, result: Result<CommitPoint, EngineError>) {
+    use crate::checkpoint::compaction::AttemptStage;
+    let stage;
     let FinishPublication {
         compaction_failure,
         cleanup,
@@ -204,6 +206,12 @@ async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) 
         ..
     } = {
         let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        stage = match checkpoint_state.phase() {
+            crate::api::CheckpointPhase::Upload | crate::api::CheckpointPhase::PrepareInstall => {
+                AttemptStage::Commit
+            }
+            _ => AttemptStage::Publication,
+        };
         let outcome = checkpoint_state.finish_publication(
             table.definition.identity(),
             &table.checkpoint_idle,
@@ -225,15 +233,15 @@ async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) 
     };
     if let Some(error) = &compaction_failure
         && compaction_update(table, |state| {
-            state.finish_active(Some(error), &table.service.config.compaction)
+            state.finish_active(stage, Err(error), &table.service.config.compaction)
         })
         .is_err()
     {
         mark_service_failed(&table.service);
     }
     match &result {
-        Ok(token) => log::debug!(target: "kivodb::write", table:debug = token.identity,
-            checkpoint = token.revision; "checkpoint publication finished"),
+        Ok(point) => log::debug!(target: "kivodb::write", table:debug = point.history,
+            checkpoint = point.csn; "checkpoint publication finished"),
         Err(error) => crate::common::log::failure(
             "kivodb::write",
             "spawn_publication -> finish",
@@ -249,7 +257,7 @@ async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) 
             .lock()
             .ok()
             .and_then(|c| c.sample().target)
-            .map_or(0, |t| t.revision);
+            .map_or(0, |t| t.csn);
         if let Ok(mut maintenance) = table.maintenance.lock() {
             maintenance.request_drive(target, std::time::Instant::now());
         }
@@ -414,3 +422,4 @@ use install::spawn_publication;
 
 mod current;
 mod install;
+mod physical;

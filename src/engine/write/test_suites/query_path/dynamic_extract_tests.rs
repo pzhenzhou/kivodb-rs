@@ -6,7 +6,7 @@ use datafusion::common::ScalarValue;
 use serde_json::{Value, json};
 
 use super::{cells, checkpoint, encoded_json, put, run};
-use crate::api::QueryableTracker;
+use crate::api::IndexTracker;
 use crate::domain::error::EngineError;
 use crate::write::analytics_checkpoint_tests::database::Database;
 use crate::write::maintenance_tests;
@@ -77,7 +77,7 @@ async fn complete_shredded_try_variant_get_skips_unshredding_and_preserves_pushd
             })
             .collect();
         let rev = put(&table, ids, encoded_json(&values)).await;
-        table.await_queryable(rev).await.unwrap();
+        table.await_indexed(rev).await.unwrap();
     }
     checkpoint(&table).await;
 
@@ -214,7 +214,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     // File 2: partial shredded (`score` mixes i64, string, null, missing; SQL NULL root).
@@ -230,7 +230,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     // File 3: unshredded sparse field (`rare_tag`).
@@ -244,7 +244,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     // Live Tail rows (unshredded in-memory Variant).
@@ -257,7 +257,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
 
     let trace = crate::query::path_probe::Trace::new(table.identity());
 
@@ -381,7 +381,7 @@ async fn shredding_budget_skip_is_counted_and_results_match() {
             })
             .collect();
         let rev = put(&table, ids, encoded_json(&values)).await;
-        table.await_queryable(rev).await.unwrap();
+        table.await_indexed(rev).await.unwrap();
     }
     checkpoint(&table).await;
 
@@ -462,7 +462,7 @@ async fn narrow_physical_paths_read_typed_values_only() {
             })
             .collect();
         let rev = put(&table, ids, encoded_json(&values)).await;
-        table.await_queryable(rev).await.unwrap();
+        table.await_indexed(rev).await.unwrap();
     }
     checkpoint(&table).await;
 
@@ -628,7 +628,7 @@ async fn narrow_paths_with_residual_stay_partial() {
         })
         .collect();
     let rev = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     let trace = crate::query::path_probe::Trace::new(table.identity());
@@ -647,7 +647,7 @@ async fn narrow_paths_with_residual_stay_partial() {
     for (_, projection, _) in &scans {
         let proj = projection.as_deref().unwrap_or("");
         assert!(
-            proj.contains("__kivo_dyn_meta_") && proj.contains("__kivo_dyn_leaf_"),
+            proj.contains("metadata: $.f_2.metadata") && proj.contains("leaf: $.f_2.typed_value."),
             "narrow paths with residuals must stay PartialShredded: {proj}"
         );
     }
@@ -682,15 +682,18 @@ async fn resident_variant_paths_and_point_reads_skip_storage() {
             Some(value)
         })
         .collect::<Vec<_>>();
-    let revision = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, ids, encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     let trace = crate::query::path_probe::Trace::new(table.identity());
     let point = "SELECT id,value FROM telemetry WHERE id IN (3,19) ORDER BY id";
-    for _ in 0..2 {
+    for cold in [true, false] {
         let before = table.read_sample();
         assert_eq!(rows_matrix(&run(&table, point).await.unwrap()).len(), 2);
-        assert!(table.read_sample().scan_segment_requests > before.scan_segment_requests);
+        assert_eq!(
+            table.read_sample().scan_segment_requests > before.scan_segment_requests,
+            cold
+        );
     }
     let sqls = [
         "SELECT id FROM telemetry WHERE try_variant_get(value,'$.tag','VARCHAR') LIKE 'tag%' AND try_variant_get(value,'$.tag','VARCHAR') IN ('tag1','tag2') ORDER BY id",
@@ -755,8 +758,8 @@ async fn predicate_publication_precedes_output_and_empty_masks_skip_output() {
         .iter()
         .map(|id| Some(json!({"n":id,"payload":"long-payload-for-materialization"})))
         .collect::<Vec<_>>();
-    let revision = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, ids, encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     assert_eq!(table.checkpoint_sample().shredded_data_files, 1);
     let trace = crate::query::path_probe::Trace::new(table.identity());
@@ -844,8 +847,8 @@ async fn exact_rows_decode_only_missing_physical_fields() {
                 .iter()
                 .map(|id| Some(json!({"reading": id})))
                 .collect::<Vec<_>>();
-            let revision = put(&table, ids, encoded_json(&values)).await;
-            table.await_queryable(revision).await.unwrap();
+            let csn = put(&table, ids, encoded_json(&values)).await;
+            table.await_indexed(csn).await.unwrap();
         }
         checkpoint(&table).await;
         assert_eq!(table.checkpoint_sample().data_files, 1);
@@ -867,7 +870,9 @@ async fn exact_rows_decode_only_missing_physical_fields() {
         let projections = trace.physical_projections();
         assert_eq!(rows_matrix(&actual), expected);
         assert_eq!(table.read_sample().scan_opens - before.scan_opens, 1);
-        assert_eq!(db.cache_sample().work.fill_rows, cache.fill_rows);
+        let after = db.cache_sample().work;
+        assert_eq!(after.fill_rows[2] - cache.fill_rows[2], 8704);
+        assert_eq!(after.packed_scans, cache.packed_scans);
         assert!(!projections.is_empty());
         let physical = |name: &str| {
             let field = table
@@ -888,14 +893,21 @@ async fn exact_rows_decode_only_missing_physical_fields() {
         assert_eq!(db.cache_sample().work.query_retained_bytes, Some(0));
         drop(actual);
         assert_eq!(table.inner.service.queries.memory().reserved(), 0);
-        trace.unknown_exact_size_once();
+        crate::query::cache_tests::clear_columns(&table.inner.service.queries).await;
+        run(&table, &format!("SELECT {warm} FROM samples"))
+            .await
+            .unwrap();
+        trace.refuse_column_sizes(1);
         let before = table.read_sample();
         let retried = run(&table, sql).await.unwrap();
         assert_eq!(rows_matrix(&retried), expected);
-        assert_eq!(table.read_sample().scan_opens - before.scan_opens, 2);
+        assert_eq!(table.read_sample().scan_opens - before.scan_opens, 1);
         drop(retried);
         assert_eq!(table.inner.service.queries.memory().reserved(), 0);
         if warm == "id" {
+            crate::query::cache_tests::clear_columns(&table.inner.service.queries).await;
+            // Populate id explicitly because pruning now skips the first block.
+            run(&table, "SELECT id FROM samples").await.unwrap();
             // Only the second block has a surviving row for the output fill.
             for _ in 0..3 {
                 run(&table, "SELECT value FROM samples WHERE id >= 8192")
@@ -929,7 +941,8 @@ async fn exact_rows_decode_only_missing_physical_fields() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn assigned_document_masks_complete_shredded_paths_in_warm_and_cold_scans() {
+async fn m9_persisted_sparse_assigned_document_masks_complete_shredded_paths_in_warm_and_cold_scans()
+ {
     use arrow_schema::{DataType, Field, Schema};
 
     use crate::api::{Update, Writer};
@@ -943,8 +956,8 @@ async fn assigned_document_masks_complete_shredded_paths_in_warm_and_cold_scans(
         .unwrap();
     let table = maintenance_tests::create(&db, "telemetry").await;
     let values = vec![Some(json!({"score":7})); 2048];
-    let revision = put(&table, (0..2048).collect(), encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, (0..2048).collect(), encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     let trace = crate::query::path_probe::Trace::new(table.identity());
     let sql = "SELECT id,try_variant_get(value,'$.score','BIGINT') FROM telemetry WHERE try_variant_get(value,'$.score','BIGINT')=91";
@@ -968,7 +981,7 @@ async fn assigned_document_masks_complete_shredded_paths_in_warm_and_cold_scans(
     )
     .unwrap();
     let result = table.update(Update::new(records)).await.unwrap();
-    table.await_queryable(result.revision()).await.unwrap();
+    table.await_indexed(result.commit_point()).await.unwrap();
     for i in 0..4 {
         if i == 1 {
             crate::query::cache_tests::clear(&table.inner.service.queries).await;
@@ -991,6 +1004,48 @@ async fn assigned_document_masks_complete_shredded_paths_in_warm_and_cold_scans(
             vec![ScalarValue::Int64(None)],
             vec![ScalarValue::Int64(Some(7))]
         ]
+    );
+    checkpoint(&table).await;
+    crate::query::cache_tests::clear(&table.inner.service.queries).await;
+    let before = db.cache_sample().work.fill_rows;
+    let expected = rows_matrix(&run(&table, sql).await.unwrap());
+    assert_eq!(expected.len(), 1);
+    let filled = db.cache_sample().work.fill_rows;
+    assert!(
+        filled[1] > before[1],
+        "persisted sparse must reuse physical block pipeline"
+    );
+    assert_eq!(rows_matrix(&run(&table, sql).await.unwrap()), expected);
+    assert_eq!(db.cache_sample().work.fill_rows, filled);
+    let points = "SELECT try_variant_get(value,'$.score','BIGINT') FROM telemetry WHERE id IN (2,3,4,5) ORDER BY id";
+    assert_eq!(rows_matrix(&run(&table, points).await.unwrap()), rows);
+    let update = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            crate::storage::variant_field("value", true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1, 2])),
+            encoded_json(&[Some(json!({"score":22})), Some(json!({"score":91}))]),
+        ],
+    )
+    .unwrap();
+    let csn = table
+        .update(Update::new(update))
+        .await
+        .unwrap()
+        .commit_point();
+    table.await_indexed(csn).await.unwrap();
+    assert_eq!(
+        rows_matrix(&run(&table, sql).await.unwrap()),
+        vec![vec![
+            ScalarValue::Int64(Some(2)),
+            ScalarValue::Int64(Some(91))
+        ]]
+    );
+    assert_eq!(
+        rows_matrix(&run(&table, points).await.unwrap())[0][0],
+        ScalarValue::Int64(Some(91))
     );
     db.close().await.unwrap();
 }

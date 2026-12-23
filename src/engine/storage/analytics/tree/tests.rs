@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::super::fixtures::StoredPages;
 use super::*;
-use crate::api::LogIdentity;
+use crate::api::TableHistory;
 use crate::common::config;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::storage::analytics::{
@@ -227,7 +227,7 @@ fn operation_pages_split_without_changing_retained_results() {
                 value: Some(LeafValue::Operation {
                     segment: object(ObjectKind::Results),
                     record_index: i,
-                    revision: 1,
+                    csn: 1,
                 }),
             }
         })
@@ -272,9 +272,9 @@ fn reserved_nodes_share_charges_and_failed_build_preserves_old_root() {
             )
             .unwrap();
         NodeReservation::new(
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             charge,
             lease,

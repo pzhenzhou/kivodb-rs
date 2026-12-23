@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use datafusion::common::ScalarValue;
 use kivodb::api::{
-    Delete, EngineError, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Update,
-    Visibility, Writer,
+    Delete, EngineError, IndexTracker, Put, QueryRequest, Reader, RecordCursor, Update, Visibility,
+    Writer,
 };
 use kivodb::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec};
 use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig, S3Config};
@@ -403,6 +403,8 @@ impl Run<'_> {
             }
             let activates_paths = plan.mixed_index == Some(0);
             let already_evolved = plan.mixed_index.is_some_and(|index| index > 0);
+            let diagnostics = metrics::diagnostics(&self.table, self.db)?;
+            let before = self.table.maintenance_sample().compaction;
             let mut measured = self
                 .round(
                     plan.round_id,
@@ -414,6 +416,9 @@ impl Run<'_> {
                     plan.target_rows,
                 )
                 .await?;
+            let after = self.table.maintenance_sample().compaction;
+            measured["compaction"] = metrics::compaction(&before, &after);
+            measured["diagnostics"] = json!({"before":diagnostics,"after_drain":metrics::diagnostics(&self.table,self.db)?});
             if !topup_info.is_null() {
                 measured["topup"] = topup_info;
             }
@@ -513,7 +518,7 @@ async fn verify(table: &WriteTable, generator: &Generator, policies: &[Policy]) 
     modes.sort_by_key(|policy| if *policy == Policy::RealTime { 0 } else { 1 });
     for policy in modes {
         if policy != Policy::RealTime {
-            table.await_queryable(last.revision()).await?;
+            table.await_indexed(last.commit_point()).await?;
         }
         for check in &generator.workload.checks {
             let mut request = QueryRequest::new(generator.sql(&check.sql));

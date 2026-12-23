@@ -26,7 +26,7 @@ use self::selection::Rows;
 use super::cpu_slots::QueryCpuSlots;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::domain::record::RecordBody;
+use crate::domain::record::CommitBody;
 use crate::format::{self, SELECTION_PAGE_ROWS};
 use crate::query::access::FileProjection;
 use crate::query::cache::tail_block::BorrowedTail;
@@ -45,19 +45,19 @@ struct TailCounters {
 }
 
 #[cfg(test)]
-fn counters_map() -> &'static Mutex<HashMap<crate::common::identity::LogIdentity, TailCounters>> {
-    static COUNTERS: OnceLock<Mutex<HashMap<crate::common::identity::LogIdentity, TailCounters>>> =
+fn counters_map() -> &'static Mutex<HashMap<crate::common::identity::TableHistory, TailCounters>> {
+    static COUNTERS: OnceLock<Mutex<HashMap<crate::common::identity::TableHistory, TailCounters>>> =
         OnceLock::new();
     COUNTERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[cfg(test)]
-pub(crate) fn reset_test_counters(identity: &crate::common::identity::LogIdentity) {
+pub(crate) fn reset_test_counters(identity: &crate::common::identity::TableHistory) {
     counters_map().lock().unwrap().remove(identity);
 }
 
 #[cfg(test)]
-pub(crate) fn test_counters(identity: &crate::common::identity::LogIdentity) -> (u64, u64, u64) {
+pub(crate) fn test_counters(identity: &crate::common::identity::TableHistory) -> (u64, u64, u64) {
     let entry = counters_map()
         .lock()
         .unwrap()
@@ -82,7 +82,7 @@ pub(super) fn prune_pages(
     for page in pages {
         if let Ok(raw) = lookup_raw(snapshot, &page)
             && raw.tail_bounds().is_some_and(|bounds| {
-                !filter.may_match_bounds(bounds, snapshot.view(), std::iter::once(page.id.revision))
+                !filter.may_match_bounds(bounds, snapshot.view(), std::iter::once(page.id.csn))
             })
         {
             #[cfg(test)]
@@ -105,7 +105,7 @@ pub(super) fn prune_pages(
 /// blocks stay together in one partition. The row bound is the selection page's
 /// domain size, not a separate tuning parameter.
 pub(super) fn groups(mut pages: Vec<TailPage>) -> Vec<Arc<[TailPage]>> {
-    pages.sort_unstable_by_key(|page| (page.id.revision, page.id.page, page.id.run));
+    pages.sort_unstable_by_key(|page| (page.id.csn, page.id.page, page.id.run));
     let mut groups = Vec::new();
     let mut group = Vec::new();
     let mut rows = 0;
@@ -277,7 +277,7 @@ fn lookup_raw<'a>(
     snapshot
         .view()
         .tail()
-        .record(page.id.revision)
+        .record(page.id.csn)
         .filter(|raw| raw.run == page.id.run)
         .ok_or_else(|| failure::corrupt("Tail page without its raw record"))
 }
@@ -290,7 +290,7 @@ fn next_work(state: &mut Scan, mem: &TailMemory) -> Result<Option<TailWork>, Eng
         }
         if let Some(block) = state.tail_cache.get_or_build(
             &state.snapshot,
-            first.id.revision,
+            first.id.csn,
             first
                 .id
                 .page
@@ -314,11 +314,11 @@ fn collect_sealed_work(
     block: BorrowedTail,
     mem: &TailMemory,
 ) -> Result<Option<SealedWork>, EngineError> {
-    let first_rev = state.pages[state.next_page].id.revision;
-    let Some(block_index) = TailBlockKey::block_for_revision(first_rev) else {
+    let first_rev = state.pages[state.next_page].id.csn;
+    let Some(block_index) = TailBlockKey::block_for_csn(first_rev) else {
         return Ok(None);
     };
-    let Some((start_rev, end_rev)) = TailBlockKey::revision_range(block_index) else {
+    let Some((start_rev, end_rev)) = TailBlockKey::csn_range(block_index) else {
         return Ok(None);
     };
     let block_rows = block.num_rows() as u64;
@@ -328,11 +328,11 @@ fn collect_sealed_work(
     let mut page_count = 0usize;
 
     while let Some(page) = state.pages.get(state.next_page) {
-        if page.id.revision < start_rev || page.id.revision > end_rev {
+        if page.id.csn < start_rev || page.id.csn > end_rev {
             break;
         }
         let raw = lookup_raw(&state.snapshot, page)?;
-        let RecordBody::Data {
+        let CommitBody::Data {
             payload: Some(payload),
             ..
         } = &raw.record.body
@@ -345,7 +345,7 @@ fn collect_sealed_work(
             return Err(failure::corrupt("Tail page span differs from its payload"));
         }
         let Some(span) = block
-            .span_for(page.id.revision)
+            .span_for(page.id.csn)
             .filter(|span| span.run == page.id.run)
         else {
             break;
@@ -418,12 +418,12 @@ fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
         if !pages.is_empty()
             && state
                 .tail_cache
-                .is_sealed_revision(&state.snapshot, page.id.revision)
+                .is_sealed_commit(&state.snapshot, page.id.csn)
         {
             break;
         }
         let raw = lookup_raw(&state.snapshot, page)?;
-        let RecordBody::Data {
+        let CommitBody::Data {
             payload: Some(payload),
             ..
         } = &raw.record.body
@@ -439,7 +439,7 @@ fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
             !state.filter.may_match_bounds(
                 bounds,
                 state.snapshot.view(),
-                std::iter::once(page.id.revision),
+                std::iter::once(page.id.csn),
             )
         }) {
             #[cfg(test)]

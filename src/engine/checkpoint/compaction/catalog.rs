@@ -8,28 +8,84 @@ use tokio::time::{self, Instant};
 use crate::checkpoint;
 use crate::checkpoint::floor::CanonicalFloor;
 use crate::common::config::CompactionConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
 use crate::resources::{Claim, Lease, Ledger, Retained};
+use crate::storage::analytics::file_write::ClosingReason;
 use crate::storage::analytics::{FileState, SelectionMode};
 
 /// One file insertion, replacement, or removal in a new metadata generation.
 pub(crate) struct FileChange {
+    pub closing: Option<ClosingReason>,
     pub key: FileKey,
     pub value: Option<FileState>,
     pub floor: Option<CanonicalFloor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Generation(pub u64);
+pub(crate) struct Generation(pub crate::common::identity::ManifestGeneration);
 
 pub(crate) struct Accounting {
     pub ledger: Arc<Ledger>,
     pub limit: u64,
 }
+
+pub(crate) fn commit_bytes(rows: u64, inputs: usize) -> u64 {
+    rows.saturating_mul(256)
+        .saturating_add(inputs as u64 * 24 * 1024)
+}
+
+const STATE_BYTES: &str = "compaction state";
+
+/// The merge worker can exit before freeze. Keep the map allowance with
+/// the proposal and its blocking readers, independent of encoder permits.
+pub(crate) struct CommitLease {
+    charge: Arc<Lease>,
+    full: u64,
+}
+
+impl CommitLease {
+    pub(super) fn verify(&self, rows: u64, inputs: usize) -> Result<(), EngineError> {
+        if self.full != commit_bytes(rows, inputs) {
+            return Err(checkpoint::corrupt("compaction moved row count"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare(&mut self) -> Result<Retained, EngineError> {
+        if self.charge.amount(STATE_BYTES) < self.full {
+            Arc::get_mut(&mut self.charge)
+                .ok_or_else(|| checkpoint::corrupt("shared commit lease on retry"))?
+                .resize(STATE_BYTES, self.full, "compaction commit retry")?;
+        }
+        Ok(Retained::from_arc(self.charge.clone()))
+    }
+
+    pub(crate) fn keep_mapping(&mut self, rows: u64, inputs: usize) {
+        if let Some(charge) = Arc::get_mut(&mut self.charge) {
+            let bytes = rows.saturating_mul(size_of::<super::mapping::Record>() as u64);
+            charge.shrink(STATE_BYTES, commit_bytes(0, inputs).saturating_add(bytes));
+        }
+    }
+}
+
 impl Accounting {
+    pub(crate) fn reserve_commit(
+        &self,
+        rows: u64,
+        inputs: usize,
+        limit: u64,
+    ) -> Result<CommitLease, EngineError> {
+        let full = commit_bytes(rows, inputs);
+        checkpoint::bound("compaction commit metadata", full, limit)?;
+        Ok(CommitLease {
+            charge: self.reserve(full)?,
+            full,
+        })
+    }
+
     pub fn reserve(&self, bytes: u64) -> Result<Arc<Lease>, EngineError> {
         self.ledger
             .reserve(
@@ -43,16 +99,33 @@ impl Accounting {
 
 #[derive(Debug)]
 pub(crate) struct Entry {
+    pub closing: std::sync::OnceLock<ClosingReason>,
     pub key: FileKey,
     pub state: FileState,
     pub charge: u64,
     // Advisory observations belong to the source version, outside equality
     // and the persisted descriptor. The entry lease includes this storage.
     floor: Mutex<CanonicalFloor>,
-    override_changed: Option<Generation>,
+    pub ordinal: std::sync::OnceLock<super::ordinal::Debt>,
     _lease: Option<Retained>,
 }
 impl Entry {
+    pub(super) fn small(&self, config: &CompactionConfig) -> bool {
+        self.live() > 0
+            && u128::from(self.live()) * config.merge_base as u128 <= config.target_rows as u128
+            && self.live_bytes() * config.merge_base as f64 <= config.target_bytes as f64
+    }
+
+    pub(super) fn packable(&self, config: &CompactionConfig) -> bool {
+        self.closing.get() == Some(&ClosingReason::EarlyFlush) && self.small(config)
+    }
+
+    pub(super) fn purge(&self, config: &CompactionConfig) -> bool {
+        self.deleted() != 0
+            && u128::from(self.deleted()) * 100
+                >= u128::from(self.rows()) * u128::from(config.deleted_percent)
+    }
+
     pub(super) fn floor(&self) -> CanonicalFloor {
         self.floor.lock().map(|floor| *floor).unwrap_or_default()
     }
@@ -70,8 +143,8 @@ impl Entry {
         }
     }
 
-    pub(super) fn fresh_override(&self, generation: Generation) -> bool {
-        self.override_changed == Some(generation)
+    pub(super) fn same_layout(&self, other: &Self) -> bool {
+        self.state.data() == other.state.data() && self.live() == other.live()
     }
 
     pub fn rows(&self) -> u64 {
@@ -88,7 +161,7 @@ impl Entry {
 
     pub fn bytes(&self) -> u64 {
         self.state
-            .overrides()
+            .patches()
             .objects()
             .fold(self.state.data().data().length(), |n, o| {
                 n.saturating_add(o.length())
@@ -124,10 +197,17 @@ pub(crate) fn entry(
         + min.len()
         + max.len()
         + data.file_id().len()) as u64;
-    charge += std::mem::size_of_val(state.overrides().fields()) as u64;
+    charge += state.patches().directory_bytes() as u64;
+    // Include the bounded classification memo, including spare Vec capacity.
+    charge += state
+        .patches()
+        .packs()
+        .filter(|p| !p.dense())
+        .map(|p| p.spans().count() * 2 * size_of::<super::ordinal::Promotion>())
+        .sum::<usize>() as u64;
     for object in [data.data(), data.metadata()]
         .into_iter()
-        .chain(state.overrides().objects())
+        .chain(state.patches().objects())
     {
         charge += (object.key().len() + object.version().len() + 128) as u64;
     }
@@ -139,32 +219,47 @@ pub(crate) fn entry(
 
     let lease = accounting.map(|a| a.reserve(charge)).transpose()?;
     Ok(Arc::new(Entry {
+        closing: Default::default(),
         key,
         state,
         charge,
         floor: Mutex::default(),
-        override_changed: None,
+        ordinal: Default::default(),
         _lease: lease.map(Retained::from_arc),
     }))
 }
 
+#[derive(Clone, Copy, Default)]
+struct Debt {
+    purge: bool,
+    small: usize,
+    peak: usize,
+}
+
 #[derive(Clone)]
 pub(crate) struct Catalog {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub generation: Generation,
+    /// Last change to Base geometry or live mass. Patch-only cuts keep it.
+    pub layout: Generation,
+    debt: Option<Debt>,
+    pub ordinal_due: bool,
     pub entries: OrdMap<Vec<u8>, Arc<Entry>>,
     pub bytes: u64,
     accounting: Option<Arc<Accounting>>,
 }
 impl Catalog {
     pub fn empty(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         accounting: Option<Arc<Accounting>>,
     ) -> Self {
         Self {
             identity,
             generation,
+            layout: generation,
+            debt: None,
+            ordinal_due: false,
             entries: OrdMap::new(),
             bytes: 0,
             accounting,
@@ -172,35 +267,33 @@ impl Catalog {
     }
 
     pub fn insert(&mut self, state: FileState, limit: u64) -> Result<(), EngineError> {
-        self.replace(state, limit, None)
+        self.replace(state, limit, None, None)
     }
 
-    fn replace(
+    pub(super) fn replace(
         &mut self,
         state: FileState,
         limit: u64,
         floor: Option<CanonicalFloor>,
+        closing: Option<ClosingReason>,
     ) -> Result<(), EngineError> {
         let (table, history, _, _) = state.deleted().domain();
-        if table != self.identity.table_id || history != self.identity.history_epoch {
+        if table != self.identity.table_id || history != self.identity.history_id {
             return Err(checkpoint::corrupt("compaction catalog history"));
         }
         let mut entry = entry(state, self.accounting.as_deref())?;
         let prior = self.entries.get(&entry.key.encoded());
         let bound = floor.or_else(|| prior.map(|old| old.floor().rebase(&old.state, &entry.state)));
         let replacement = Arc::get_mut(&mut entry).expect("new entry");
+        if let Some(reason) = closing.or_else(|| {
+            prior
+                .filter(|old| old.state.data() == replacement.state.data())
+                .and_then(|old| old.closing.get().copied())
+        }) {
+            replacement.closing = reason.into();
+        }
         if let Some(bound) = bound {
             replacement.floor = Mutex::new(bound);
-        }
-        // A cold load has no evidence of recent activity. Preserve age on
-        // deletion-only replacements, including repeated changes in one cut.
-        if let Some(old) = prior {
-            replacement.override_changed = if old.state.overrides() != replacement.state.overrides()
-            {
-                Some(self.generation)
-            } else {
-                old.override_changed
-            };
         }
         let old = prior.map_or(0, |old| old.charge);
         let bytes = self
@@ -211,6 +304,10 @@ impl Catalog {
             .ok_or(EngineError::ResourceExhausted {
                 resource: "compaction catalog",
             })?;
+        if prior.is_none_or(|old| !old.same_layout(&entry)) {
+            self.layout = self.generation;
+            self.debt = None;
+        }
         self.entries.insert(entry.key.encoded(), entry);
         self.bytes = bytes;
         Ok(())
@@ -229,21 +326,130 @@ impl Catalog {
         next.generation = generation;
         for change in changes {
             match &change.value {
-                Some(state) => next.replace(state.clone(), limit, change.floor)?,
+                Some(state) => next.replace(state.clone(), limit, change.floor, change.closing)?,
                 None => {
                     let old = next.entries.remove(&change.key.encoded()).ok_or_else(|| {
                         checkpoint::corrupt("compaction catalog missing retirement")
                     })?;
                     next.bytes -= old.charge;
+                    next.layout = generation;
+                    next.debt = None;
                 }
             }
         }
         Ok(next)
     }
 
-    pub(crate) fn seed_schema(&self, schema: &crate::common::schema::TableDef, target: u64) {
+    // FileKey order starts with the cluster minimum. Only the largest
+    // fan_in ends matter for the trigger. Selection computes the exact peak.
+    fn debt(&self, config: &CompactionConfig) -> Debt {
+        if let Some(debt) = self.debt {
+            return debt;
+        }
+        let mut debt = Debt::default();
+        let mut ends = Vec::<&[u8]>::with_capacity(config.fan_in);
+        for file in self.entries.values() {
+            if file.purge(config) {
+                debt.purge = true;
+                break;
+            }
+            debt.small += usize::from(file.packable(config));
+            let (min, max) = file.bounds();
+            ends.retain(|end| *end >= min);
+            ends.push(max);
+            debt.peak = debt.peak.max(ends.len());
+            if debt.peak >= config.fan_in || debt.small >= config.fan_in.max(config.merge_base) {
+                break;
+            }
+        }
+        debt
+    }
+
+    pub(crate) fn recover_ordinals(&mut self, schema: &crate::common::schema::TableDef) {
+        for entry in self.entries.values() {
+            let debt = entry
+                .ordinal
+                .get_or_init(|| super::ordinal::Debt::classify(&entry.state, schema, |_, _| None));
+            self.ordinal_due |= debt.due();
+        }
+    }
+
+    pub(crate) fn update_ordinals(
+        &mut self,
+        previous: &Self,
+        changes: &[FileChange],
+        schema: &crate::common::schema::TableDef,
+        known: impl Fn(&FileKey, u64, u32) -> Option<bool>,
+    ) {
+        // Only new descriptors need classification. A retained immutable span
+        // inherits the previous observation, including a negative result.
+        let mut due = false;
+        for change in changes {
+            let key = change.key.encoded();
+            let Some(next) = self.entries.get(&key) else {
+                continue;
+            };
+            let old = previous.entries.get(&key);
+            let debt = next.ordinal.get_or_init(|| {
+                super::ordinal::Debt::classify(&next.state, schema, |field, block| {
+                    if let Some(value) = known(&change.key, field, block) {
+                        return Some(value);
+                    }
+                    let old = old?;
+                    let binding = |entry: &Entry| {
+                        entry
+                            .state
+                            .patches()
+                            .block(field, u64::from(block))
+                            .map(|(p, span)| (p.source().0.clone(), span))
+                    };
+                    if binding(old) != binding(next) {
+                        return None;
+                    }
+                    old.ordinal.get()?.decision(field, block)
+                })
+            });
+            due |= debt.due();
+        }
+        self.ordinal_due = due
+            || (previous.ordinal_due
+                && self
+                    .entries
+                    .values()
+                    .any(|entry| entry.ordinal.get().is_some_and(|debt| debt.due())));
+    }
+
+    pub(crate) fn prepare_debt(&mut self, config: &CompactionConfig) {
+        self.debt = Some(self.debt(config));
+    }
+
+    pub(crate) fn due(&self, config: &CompactionConfig, threshold: usize) -> bool {
+        let debt = self.debt(config);
+        debt.purge || debt.small >= threshold.max(config.merge_base) || debt.peak >= threshold
+    }
+
+    pub(crate) fn seed_schema(
+        &mut self,
+        schema: &crate::common::schema::TableDef,
+        config: &crate::common::config::KivoConfig,
+    ) {
+        let target = config.compaction_canonical_target();
         let floor = CanonicalFloor::schema(schema);
         for file in self.entries.values() {
+            file.closing.get_or_init(|| {
+                if file.rows() >= config.checkpoint.rows_per_file as u64 {
+                    ClosingReason::RowLimit
+                } else if file.state.data().data().length() >= config.analytics_write.file_bytes {
+                    ClosingReason::EncodedByteLimit
+                } else if file.state.data().schema() == schema.fingerprint()
+                    && floor.bytes(file.rows(), config.analytics_write.target_bytes)
+                        >= config.analytics_write.target_bytes
+                {
+                    ClosingReason::CanonicalByteLimit
+                } else {
+                    ClosingReason::Unknown
+                }
+            });
             if file.state.data().schema() == schema.fingerprint() {
                 file.observe(floor, target);
             }
@@ -311,6 +517,7 @@ impl Catalog {
         if catalog.entries.len() as u64 != expected {
             return Err(checkpoint::corrupt("compaction catalog EOF coverage"));
         }
+        catalog.prepare_debt(config);
         Ok(catalog)
     }
 }
@@ -355,16 +562,19 @@ mod tests {
         let added = entry("c", 400, 500, 100, 0, 1000);
         let changes = vec![
             FileChange {
+                closing: None,
                 key: first.key.clone(),
                 value: None,
                 floor: None,
             },
             FileChange {
+                closing: None,
                 key: replacement.key.clone(),
                 value: Some(replacement.state.clone()),
                 floor: None,
             },
             FileChange {
+                closing: None,
                 key: added.key.clone(),
                 value: Some(added.state.clone()),
                 floor: None,
@@ -385,5 +595,75 @@ mod tests {
         assert!(old.apply(Generation(3), &changes, u64::MAX).is_err());
         assert!(old.apply(Generation(2), &changes, 1).is_err());
         assert_eq!(old.generation, Generation(1));
+    }
+}
+
+#[test]
+fn m9_unified_commit_co_reservation() {
+    let ledger = Arc::new(Ledger::default());
+    for (full, resident) in [
+        (66_868_224, 288_132),
+        (66_892_288, 319_687),
+        (66_733_568, 1 << 20),
+    ] {
+        let rows = (full - 6 * 24576) / 256;
+        let account = Accounting {
+            ledger: ledger.clone(),
+            limit: full,
+        };
+        let short = Accounting {
+            ledger: ledger.clone(),
+            limit: full - 1,
+        };
+        assert!(matches!(
+            short.reserve_commit(rows, 6, full),
+            Err(EngineError::ReservationRejected(_))
+        ));
+        assert_eq!(ledger.used(STATE_BYTES), 0);
+        assert!(matches!(
+            account.reserve_commit(rows, 6, full - 1),
+            Err(EngineError::CheckpointCapacity {
+                resource: "compaction commit metadata",
+                ..
+            })
+        ));
+        assert_eq!(ledger.used(STATE_BYTES), 0);
+        let mut commit = account.reserve_commit(rows, 6, full).unwrap();
+        commit.verify(rows, 6).unwrap();
+        assert!(matches!(
+            commit.verify(rows + 1, 6),
+            Err(EngineError::Corruption { .. })
+        ));
+        let metadata = ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![
+                    Claim::global("file metadata", resident, 64 << 20),
+                    Claim::global("file footer", 64 << 20, 64 << 20),
+                ],
+                "file artifacts",
+            )
+            .unwrap();
+        assert_eq!(ledger.used("file metadata"), resident);
+        assert_eq!(ledger.used(STATE_BYTES), full);
+        let reader = commit.prepare().unwrap();
+        commit.keep_mapping(0, 6);
+        assert_eq!(ledger.used(STATE_BYTES), full);
+        drop(reader);
+        commit.keep_mapping(0, 6);
+        assert_eq!(ledger.used(STATE_BYTES), 6 * 24576);
+        let other = account.reserve(1).unwrap();
+        assert!(matches!(
+            commit.prepare(),
+            Err(EngineError::ReservationRejected(_))
+        ));
+        drop(other);
+        let reader = commit.prepare().unwrap();
+        drop(commit);
+        assert_eq!(ledger.used(STATE_BYTES), full);
+        drop((reader, metadata));
+        assert_eq!(ledger.used(STATE_BYTES), 0);
+        assert_eq!(ledger.used("file metadata"), 0);
+        assert_eq!(ledger.used("file footer"), 0);
     }
 }

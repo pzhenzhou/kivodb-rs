@@ -7,10 +7,10 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 
 use super::parse_create_table;
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Writer};
 use crate::catalog::{CatalogError, TableSpec};
 use crate::common::config::SchemaLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::{LogicalType, TableDef, ValueMode};
 use crate::database::Database;
 use crate::format::HistoryFormat;
@@ -18,9 +18,9 @@ use crate::write::publication_tests::{self, Memory};
 
 fn compile_spec(spec: TableSpec) -> TableDef {
     spec.compile(
-        LogIdentity {
+        TableHistory {
             table_id: "table".into(),
-            history_epoch: "history".into(),
+            history_id: "history".into(),
         },
         &SchemaLimits::default(),
     )
@@ -636,7 +636,7 @@ async fn database_create_table_sql_round_trips_writes_queries_checkpoint_and_reo
         .await
         .expect("put hybrid");
     hybrid_table
-        .await_queryable(commit.revision())
+        .await_indexed(commit.commit_point())
         .await
         .expect("queryable hybrid");
     hybrid_table
@@ -685,7 +685,7 @@ async fn database_create_table_sql_round_trips_writes_queries_checkpoint_and_reo
         .await
         .expect("put nested");
     nested_table
-        .await_queryable(nested_commit.revision())
+        .await_indexed(nested_commit.commit_point())
         .await
         .expect("queryable nested");
 

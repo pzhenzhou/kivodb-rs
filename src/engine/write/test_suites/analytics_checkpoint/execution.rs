@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use super::super::publication_tests;
 use super::fixtures::{self, FilesFixture, compaction_flush_values, fixture_files};
 use super::*;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::runtime::RuntimeSet;
 use crate::runtime::probe::Hold;
@@ -18,12 +18,13 @@ use crate::wal::WalStorage;
 #[tokio::test]
 async fn owned_runtimes_isolate_compaction_from_put_and_index() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.threads.total = 5;
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let runtimes = RuntimeSet::new(&config).unwrap();
-    let executors = runtimes.executors.clone();
+    let executors = runtimes.clone_executors();
     let mut workers = BTreeMap::new();
     for (job, handle) in [
         ("prepare", &executors.write),
@@ -66,7 +67,7 @@ async fn owned_runtimes_isolate_compaction_from_put_and_index() {
     let compaction = table.request_compaction().unwrap();
     entry.await.unwrap();
     let committed = table.put(batch(vec![100])).await.unwrap();
-    table.await_queryable(committed.revision()).await.unwrap();
+    table.await_indexed(committed.commit_point()).await.unwrap();
     assert!(matches!(release.send(()), Ok(())));
     compaction.wait().await.unwrap();
     for (job, expected) in [

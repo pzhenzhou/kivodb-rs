@@ -132,12 +132,10 @@ pub(super) fn get<T: DeserializeOwned>(
     codec::parse_json(&bytes, config)
 }
 pub(super) fn check_indexes(engine: &Backend, history: &History) -> Result<(), WalError> {
-    if history.metadata.retired
-        && history.metadata.reclaimed_through != history.metadata.last_revision
-    {
+    if history.metadata.retired && history.metadata.reclaimed_through != history.metadata.last_csn {
         return Err(corrupt("retired history coverage"));
     }
-    let last = history.metadata.last_revision;
+    let last = history.metadata.last_csn;
     let reclaimed = history.metadata.reclaimed_through;
     if reclaimed > last {
         return Err(corrupt("reclaimed prefix exceeds durable end"));

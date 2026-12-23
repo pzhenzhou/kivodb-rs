@@ -117,11 +117,12 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
             let id = r.schema.identity();
             let layout = zonemap::Layout::new(
                 &id.table_id,
-                &id.history_epoch,
+                &id.history_id,
                 metadata::statistics_schema(&r.schema),
                 self.reader.format.layout().bloom_keys().to_vec(),
             )
-            .map_err(format_error)?;
+            .map_err(format_error)?
+            .for_table(r.schema.clone());
             let reserve = |dimension, amount, table_limit, global_limit| {
                 use crate::resources::Claim;
                 self.ledger

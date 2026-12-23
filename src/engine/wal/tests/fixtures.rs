@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::identity::CommitSeq;
 
 pub(super) fn reopened_fixture() -> (tempfile::TempDir, WalStore) {
     let directory = tempfile::tempdir().unwrap();
@@ -11,10 +12,10 @@ pub(super) fn reopened_fixture() -> (tempfile::TempDir, WalStore) {
     (directory, store)
 }
 
-pub(in crate::wal) fn identity() -> LogIdentity {
-    LogIdentity {
+pub(in crate::wal) fn identity() -> TableHistory {
+    TableHistory {
         table_id: "table-a".into(),
-        history_epoch: "history-a".into(),
+        history_id: "history-a".into(),
     }
 }
 pub(in crate::wal) fn definition(version: u64) -> SchemaDefinition {
@@ -23,7 +24,7 @@ pub(in crate::wal) fn definition(version: u64) -> SchemaDefinition {
         definition: json!({"version": version, "key": "id"}),
     }
 }
-pub(in crate::wal) fn fixtures() -> Vec<DecidedRecord> {
+pub(in crate::wal) fn fixtures() -> Vec<CommitRecord> {
     let dictionary: DictionaryArray<Int8Type> =
         [Some("red"), None, Some("blue")].into_iter().collect();
     let arrays: Vec<ArrayRef> = vec![
@@ -42,16 +43,16 @@ pub(in crate::wal) fn fixtures() -> Vec<DecidedRecord> {
     ));
     let batch = RecordBatch::try_new(schema, arrays).unwrap().slice(1, 2);
     vec![
-        DecidedRecord {
-            revision: 1,
+        CommitRecord {
+            csn: 1,
             schema_version: 1,
-            body: RecordBody::Data {
+            body: CommitBody::Data {
                 operation_id: "op-1".into(),
                 effect_digest: None,
                 request_digest: [42; 32],
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
-                    revision: 1,
+                    csn: 1,
                     observed_checkpoint: 0,
                     affected_rows: 2,
                 },
@@ -75,28 +76,28 @@ pub(in crate::wal) fn fixtures() -> Vec<DecidedRecord> {
                 payload: Some(batch),
             },
         },
-        DecidedRecord {
-            revision: 2,
+        CommitRecord {
+            csn: 2,
             schema_version: 2,
-            body: RecordBody::Schema {
+            body: CommitBody::Schema {
                 definition: definition(2),
             },
         },
         result_only(3, 2),
     ]
 }
-pub(in crate::wal) fn result_only(revision: u64, schema_version: u64) -> DecidedRecord {
-    DecidedRecord {
-        revision,
+pub(in crate::wal) fn result_only(csn: CommitSeq, schema_version: u64) -> CommitRecord {
+    CommitRecord {
+        csn,
         schema_version,
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             effect_digest: None,
-            operation_id: format!("op-{revision}"),
+            operation_id: format!("op-{csn}"),
             request_digest: [255; 32],
             result: OperationResult {
                 status: OperationStatus::ConditionNotMet,
-                revision,
-                observed_checkpoint: revision - 1,
+                csn,
+                observed_checkpoint: csn - 1,
                 affected_rows: 0,
             },
             mutations: vec![],
@@ -113,9 +114,9 @@ pub(in crate::wal) fn config(directory: &tempfile::TempDir) -> WalConfig {
 }
 pub(in crate::wal) fn baseline(checkpoint: u64) -> RecoveryBaseline {
     RecoveryBaseline {
-        checkpoint: RevisionToken {
-            identity: identity(),
-            revision: checkpoint,
+        checkpoint: CommitPoint {
+            history: identity(),
+            csn: checkpoint,
         },
         manifest_generation: 7,
         schemas: if checkpoint == 0 {
@@ -136,7 +137,7 @@ pub(in crate::wal) fn baseline(checkpoint: u64) -> RecoveryBaseline {
 }
 pub(in crate::wal) fn append(
     store: &WalStore,
-    records: Vec<DecidedRecord>,
+    records: Vec<CommitRecord>,
 ) -> Result<DurableReceipt, AppendError> {
     store.append_group(AppendGroup {
         identity: identity(),

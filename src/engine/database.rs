@@ -9,7 +9,7 @@ use crate::catalog::{
     TableLifecycle,
 };
 use crate::common::config::{CapacityProfile, KivoConfig, SchemaLimits};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::lifecycle::{EngineLifecycle, Readers};
 pub use crate::query::CacheSample;
 use crate::query::{QueryId, QueryInfo};
@@ -249,7 +249,7 @@ impl<O: MetadataObjects> Database<O> {
         let runtimes =
             RuntimeSet::new(&config).map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
         let (reply, wait) = oneshot::channel();
-        runtimes.executors.write.clone().spawn(async move {
+        runtimes.spawn_startup(move |runtimes| async move {
             let result = Self::boot(
                 objects,
                 config,
@@ -310,7 +310,7 @@ impl<O: MetadataObjects> Database<O> {
             wal.clone(),
             &config,
             limits.clone(),
-            runtimes.executors.clone(),
+            runtimes.clone_executors(),
         ) {
             Ok(lifecycle) => Arc::new(lifecycle.with_recovery(recovery)),
             Err(error) => {
@@ -350,7 +350,7 @@ impl<O: MetadataObjects> Database<O> {
                     client: lifecycle.gc_client(),
                 };
                 let start = gc_start.expect("validated GC startup capability");
-                let started = runtimes.executors.maintenance.spawn(start(request)).await;
+                let started = runtimes.spawn_maintenance(start(request)).await;
                 let started = started.unwrap_or_else(|error| {
                     Err(crate::domain::error::EngineError::ComponentFailed {
                         component: "GC startup",
@@ -382,7 +382,7 @@ impl<O: MetadataObjects> Database<O> {
                         objects,
                         capacity_profile: config.capacity_profile(),
                         gc,
-                        executors: runtimes.executors.clone(),
+                        executors: runtimes.clone_executors(),
                         runtimes: Mutex::new(Some(runtimes)),
                         drained: watch::channel(None).0,
                         internal_closes: watch::channel(0).0,
@@ -427,7 +427,7 @@ impl<O: MetadataObjects> Database<O> {
     /// Get a writer for an activated immutable table history.
     pub fn writer(
         &self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
     ) -> Result<crate::write::WriteTable, crate::domain::error::EngineError> {
         if self
             .inner
@@ -441,7 +441,7 @@ impl<O: MetadataObjects> Database<O> {
         self.inner.lifecycle.writer(identity)
     }
 
-    pub fn is_table_active(&self, identity: &LogIdentity) -> bool {
+    pub fn is_table_active(&self, identity: &TableHistory) -> bool {
         self.inner.lifecycle.is_active(identity)
     }
 

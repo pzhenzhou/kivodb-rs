@@ -221,6 +221,7 @@ impl Store {
     }
 
     pub(in crate::query) fn observe(&self, sample: &mut super::CacheWorkSample) {
+        sample.decoded_charged_bytes = self.backing.decoded() as u64;
         sample.resident_charged_bytes = self.backing.live() as u64;
         sample.resident_capacity_bytes = self.capacity as u64;
         if let Some(cache) = self.tiers() {
@@ -289,15 +290,14 @@ impl Store {
     }
 
     /// Test fixture enumeration uses a predicate that selects nothing for flush.
-    /// Exact removals then cool only columns, preserving byte and footer warmth.
     #[cfg(test)]
-    pub(super) async fn clear_columns(&self) {
+    pub(super) async fn remove_if(&self, predicate: impl Fn(&CacheValue) -> bool) {
         if let Some(cache) = self.tiers() {
             let mut keys = Vec::new();
             cache
                 .memory()
-                .flush_if(|key, _| {
-                    if matches!(key, CacheKey::Column(_)) {
+                .flush_if(|key, value| {
+                    if predicate(value) {
                         keys.push(key.clone());
                     }
                     false
@@ -361,30 +361,12 @@ impl Store {
         true
     }
 
-    /// Foyer takes a shard read lock for usage. Sample before locking ColumnCache state.
-    pub(super) fn promotion_indexed_bytes(&self) -> Option<usize> {
-        if self.can_demote() {
-            return None;
-        }
-        Some(
-            self.tiers()
-                .map_or(self.capacity, |tiers| tiers.memory().usage()),
-        )
-    }
-
+    #[cfg(test)]
     pub(super) fn decoded_bytes(&self) -> usize {
         self.backing.decoded()
     }
 
-    pub(super) fn promotion_evictions(&self) -> [u64; 3] {
-        let mut evictions =
-            std::array::from_fn(|class| self.events.0[class][0].load(Ordering::Relaxed));
-        if self.disk_active.load(Ordering::Acquire) {
-            evictions[0] = 0;
-        }
-        evictions
-    }
-
+    #[cfg(test)]
     pub(super) fn can_demote(&self) -> bool {
         self.disk_active.load(Ordering::Acquire)
     }

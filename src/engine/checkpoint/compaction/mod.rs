@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use futures_util::future::BoxFuture;
 
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::common::schema::TableDef;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
@@ -28,7 +28,7 @@ pub struct CompactionRequest {
 pub struct CompactionBatch {
     pub rows: RecordBatch,
     pub ordinals: Vec<u64>,
-    pub stamps: Vec<VersionStamp>,
+    pub stamps: Vec<MutationStamp>,
     pub lease: Retained,
 }
 pub enum CompactionItem {
@@ -71,11 +71,26 @@ pub(crate) mod commit;
 mod cursor;
 pub(crate) mod fanout;
 pub(crate) mod mapping;
+pub(crate) mod ordinal;
 pub mod plan;
 pub(crate) mod select;
 #[cfg(test)]
 pub(crate) mod sim;
 pub(crate) use build::build;
+
+/// Stage reached by the owner of an attempt. This does not affect retry policy.
+#[derive(Clone, Copy)]
+pub(crate) enum AttemptStage {
+    Admission,
+    Merge,
+    Allowance,
+    Encode,
+    Verify,
+    Upload,
+    Commit,
+    Publication,
+}
+
 #[cfg(test)]
 pub(crate) use cursor::Cursor;
 #[cfg(test)]

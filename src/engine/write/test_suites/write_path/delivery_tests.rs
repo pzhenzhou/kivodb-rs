@@ -4,12 +4,12 @@ use super::publication_tests::{Memory, configured};
 use super::tests::{batch, until};
 use super::*;
 use crate::api::{
-    CheckpointTracker, OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle,
+    CheckpointTracker, IndexTracker, OperationState, OperationTracker, Put, ServiceLifecycle,
     Writer,
 };
 use crate::catalog::{CatalogError, DropOptions};
 use crate::domain::error::EngineError;
-use crate::wal::RevisionToken;
+use crate::wal::CommitPoint;
 fn drop_options(id: &str) -> DropOptions {
     DropOptions {
         operation_id: id.into(),
@@ -29,10 +29,10 @@ async fn durable_drop_detaches_name_before_accepted_work_and_retires_after_reade
     let t = create(&db, "old").await;
     let other = create(&db, "other").await;
     let first = t.put(batch(vec![1, 1])).await.unwrap();
-    t.await_queryable(first.revision()).await.unwrap();
+    t.await_indexed(first.commit_point()).await.unwrap();
     checkpoint(&t).await;
     let view = t.read_view().unwrap();
-    let consumer = t.retain_wal(first.revision()).unwrap();
+    let consumer = t.retain_wal(first.commit_point()).unwrap();
     let original_base = view.directories().unwrap().exact.as_ref().unwrap().clone();
     let escaped = original_base.clone();
     *t.inner.hooks.prepare.lock().unwrap() = (true, false, false);
@@ -72,7 +72,7 @@ async fn durable_drop_detaches_name_before_accepted_work_and_retires_after_reade
     t.inner.hooks.release();
     let result = accepted.wait().await.unwrap();
     assert_eq!(result.original.affected_rows, 1);
-    assert_eq!(result.original.revision, 2);
+    assert_eq!(result.original.csn, 2);
     until(|| t.inner.closing.load(Ordering::Acquire) && t.inner.close_done.borrow().is_some())
         .await;
     assert!(
@@ -219,10 +219,10 @@ async fn backlog_hysteresis_preserves_results_and_rechecks_recovered_tail() {
         Err(EngineError::Backlog { .. })
     ));
     assert!(t.backlog_sample().paused);
-    t.await_checkpoint(first.revision()).await.unwrap();
+    t.await_checkpointed(first.commit_point()).await.unwrap();
     until(|| t.maintenance_sample().uncheckpointed_bytes == 0).await;
     let second = t.put(batch(vec![2])).await.unwrap();
-    assert_eq!(second.original.revision, 2);
+    assert_eq!(second.original.csn, 2);
     assert!(
         matches!(t.resolve_operation(first.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
     );
@@ -241,7 +241,7 @@ async fn backlog_resumes_after_retained_view_release_past_legacy_result_limit() 
     let db = Database::initialize(objects, c, "db".into()).await.unwrap();
     let t = create(&db, "limits").await;
     let first = t.put(batch(vec![1, 1])).await.unwrap();
-    t.await_queryable(first.revision()).await.unwrap();
+    t.await_indexed(first.commit_point()).await.unwrap();
     let view = t.read_view().unwrap();
     checkpoint(&t).await;
     assert!(matches!(
@@ -255,7 +255,7 @@ async fn backlog_resumes_after_retained_view_release_past_legacy_result_limit() 
     t.put(batch(vec![1])).await.unwrap();
     checkpoint(&t).await;
     let third = t.put(batch(vec![3])).await.unwrap();
-    assert_eq!(third.original.revision, 3);
+    assert_eq!(third.original.csn, 3);
     assert!(
         matches!(t.resolve_operation(first.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
     );
@@ -404,8 +404,8 @@ async fn profile_integrated_delivery() {
                 tickets.push((t, begin, t.try_submit_put(input).unwrap()));
             }
             let completed = futures_util::future::join_all(tickets.into_iter().map(
-                |(t, begin, ticket)| async move {
-                    let result = ticket.wait().await.unwrap();
+                |(t, begin, observer)| async move {
+                    let result = observer.wait().await.unwrap();
                     (t, begin.elapsed().as_micros(), result)
                 },
             ))
@@ -413,7 +413,7 @@ async fn profile_integrated_delivery() {
             for (t, latency, result) in completed {
                 latencies.push(latency);
                 if label == "small_held" {
-                    assert!(t.progress().unwrap().queryable().revision < result.original.revision);
+                    assert!(t.watermarks().unwrap().indexed().csn < result.original.csn);
                     t.inner.index_hooks.release();
                 }
                 assert_eq!(result.original.affected_rows, rows as u64);
@@ -428,7 +428,7 @@ async fn profile_integrated_delivery() {
                 logical += m.uncheckpointed_bytes;
                 max_backlog = max_backlog.max(m.uncheckpointed_bytes);
                 max_age = max_age.max(m.oldest_uncheckpointed_age.as_micros());
-                max_q = max_q.max(m.queryable_lag);
+                max_q = max_q.max(m.index_lag);
                 max_c = max_c.max(m.checkpoint_lag);
                 checkpoint(t).await;
                 artifacts += t.checkpoint_sample().utilization.artifact_bytes;
@@ -449,7 +449,7 @@ async fn profile_integrated_delivery() {
             (rows * latencies.len()) as f64 / elapsed.as_secs_f64(),
             input_bytes as f64 / elapsed.as_secs_f64(),
             m.uncheckpointed_bytes,
-            m.queryable_lag,
+            m.index_lag,
             m.checkpoint_lag,
             m.retained_view_bytes,
             m.result_records,
@@ -518,11 +518,11 @@ async fn incremental_checkpoint_does_not_rewrite_full_base_at_row_limit() {
     checkpoint(&t).await;
     let old = t.read_view().unwrap();
     let last = t.put(batch(vec![256])).await.unwrap();
-    t.await_queryable(last.revision()).await.unwrap();
+    t.await_indexed(last.commit_point()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     t.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(t.progress().unwrap().checkpoint(), last.revision());
-    assert_eq!(old.checkpoint(), first.original.revision);
+    assert_eq!(t.watermarks().unwrap().checkpointed(), last.commit_point());
+    assert_eq!(old.checkpoint_csn(), first.original.csn);
     assert_eq!(super::tests::base_values(&old).len(), 256);
     assert_eq!(
         super::tests::base_values(&t.read_view().unwrap()).len(),
@@ -564,7 +564,7 @@ async fn backlog_reserves_pending_completion_before_assigning_another_id() {
     t.inner.hooks.release();
     let committed = first.wait().await.unwrap();
     until(|| t.backlog_sample().pending_bytes == 0).await;
-    assert_eq!(committed.original.revision, 1);
+    assert_eq!(committed.original.csn, 1);
     db.close().await.unwrap();
 }
 
@@ -595,9 +595,9 @@ async fn wal_watermarks_pause_only_the_growing_history_and_refresh_after_restart
     until(|| a.backlog_sample().wal_bytes.is_some() && b.backlog_sample().wal_bytes.is_some())
         .await;
     let consumer = a
-        .retain_wal(RevisionToken {
-            identity: a.identity().clone(),
-            revision: 0,
+        .retain_wal(CommitPoint {
+            history: a.identity().clone(),
+            csn: 0,
         })
         .unwrap();
     for _ in 0..64 {
@@ -696,8 +696,8 @@ async fn profile_automatic_backlog_delivery() {
             assert!(started.elapsed() < Duration::from_secs(60));
             let start = Instant::now();
             match t.try_submit_put(batch(vec![1, 1])) {
-                Ok(ticket) => {
-                    originals.push(ticket.wait().await.unwrap());
+                Ok(observer) => {
+                    originals.push(observer.wait().await.unwrap());
                     latencies.push(start.elapsed().as_micros());
                     break;
                 }
@@ -711,7 +711,7 @@ async fn profile_automatic_backlog_delivery() {
         let m = t.maintenance_sample();
         peak = peak.max(m.uncheckpointed_bytes);
         ages = ages.max(m.oldest_uncheckpointed_age.as_micros());
-        qlag = qlag.max(m.queryable_lag);
+        qlag = qlag.max(m.index_lag);
         clag = clag.max(m.checkpoint_lag);
     }
     // Only the final drain is manual. All intermediate publication is caused
@@ -764,9 +764,9 @@ async fn retirement_queue_capacity_waits_without_failing_other_tables() {
     let b = create(&db, "b").await;
     let healthy = create(&db, "healthy").await;
     let consumer = a
-        .retain_wal(RevisionToken {
-            identity: a.identity().clone(),
-            revision: 0,
+        .retain_wal(CommitPoint {
+            history: a.identity().clone(),
+            csn: 0,
         })
         .unwrap();
     a.put(batch(vec![1])).await.unwrap();
@@ -814,9 +814,9 @@ async fn blocked_reclaim_keeps_other_observations_fresh_and_close_drains() {
     until(|| a.backlog_sample().wal_bytes.is_some() && b.backlog_sample().wal_bytes.is_some())
         .await;
     let consumer = a
-        .retain_wal(RevisionToken {
-            identity: a.identity().clone(),
-            revision: 0,
+        .retain_wal(CommitPoint {
+            history: a.identity().clone(),
+            csn: 0,
         })
         .unwrap();
     a.put(batch(vec![1])).await.unwrap();
@@ -904,11 +904,11 @@ async fn drop_returns_index_and_pending_reservations_while_writer_survives() {
     let table = create(&db, "suffix").await;
     let resources = &table.inner.service.resources;
     let first = table.put(batch(vec![1, 1, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     assert!(resources.used("Q retained") > 0);
     table.hold_index_builds();
     table.put(batch(vec![2, 3])).await.unwrap();
-    assert_eq!(table.read_view().unwrap().queryable(), 1);
+    assert_eq!(table.read_view().unwrap().indexed_csn(), 1);
     assert!(resources.used("Q retained") > 0);
     db.catalog()
         .drop_table("suffix", drop_options("drop-suffix"))

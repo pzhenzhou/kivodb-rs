@@ -1,16 +1,16 @@
 # Read path
 
-Every query reads one table history at one revision; every reference to that
-table, including subqueries, shares the same snapshot. KivoDB owns visibility,
-pruning, and caching; DataFusion evaluates SQL; Vortex projects columns and
-skips ranges within immutable remote files.
+Every query reads one table history at one commit point. All references to
+that table, including subqueries, share the same snapshot. KivoDB owns
+visibility, pruning, and caching. DataFusion evaluates SQL. Vortex projects
+columns and skips ranges within immutable remote files.
 
 ## Protocol choices and system boundaries
 
 | Concern | Protocol choice | System boundary and why |
 | --- | --- | --- |
 | **Snapshot capture** | Pin schema, manifest, index, and memory runs under a brief lock, then release before I/O or decoding. | Long scans never block indexing or checkpoints. Queries read recent rows from memory, never from WAL. |
-| **Visibility mode** | Default `RealTime` (pins `Q` + `(Q, I]` delta); optional `Indexed` (pins `Q`). | `RealTime` gives immediate read-your-writes freshness at delta-resolution cost; `Indexed` uses precomputed visibility (callers requiring a revision await `Q` first). |
+| **Visibility mode** | Default `RealTime` (pins `Q` + `(Q, I]` delta); optional `Indexed` (pins `Q`). | `RealTime` gives immediate read-your-writes freshness at delta-resolution cost; `Indexed` uses precomputed visibility (callers can use `await_indexed` to wait for a commit point). |
 | **Visibility vs. SQL** | Resolve primary-key winners before SQL filters, aggregates, or limits. | Prevents updates that move a row out of a predicate from exposing stale versions, and avoids global SQL deduplication. |
 | **Pruning safety** | Skip a file only when statistics or Bloom filters prove zero rows match. | Missing statistics, unsupported predicates, or unavailable filters leave files eligible to preserve completeness. |
 | **Exact PK lookup** | Probe delta, indexed tail, then local `bbtree` directory; treat a miss as absent. | Publication and recovery enforce complete exact-key coverage across the base, avoiding per-file remote probes and full-table RAM indexes. |
@@ -18,25 +18,45 @@ skips ranges within immutable remote files.
 
 ## Visibility before SQL
 
-Each key contributes at most one row. Apply Put, Delete and Assign in
-revision and input order. Later assignments replace only supplied fields. Because
+Each key contributes at most one row. Apply Put, Delete and Patch in commit
+sequence number (CSN) order, then by mutation ordinal within a commit.
+Later patches replace only supplied fields. Because
 indexing (`Q`) and checkpoints (`C`) already complete asynchronous
 Merge-on-Write over Base and Indexed Tail, scans apply positional deletion and
 live bitmaps directly and concatenate visible rows without global SQL
 deduplication; `RealTime` mode performs bounded read-time resolution only over
 the `(Q, I]` delta.
 
-A scan opens only the overrides that supply requested fields or predicates.
-Use original ordinals for dense Fixed values and merge sparse Dynamic
-replacements before path extraction. Key cached columns by their source
-object. Suppress stale Base filters for replaced fields. Apply newer tiles
-after the persisted replacements.
+A scan opens only the column patches that supply requested fields or predicates.
+Resolve the field and original 8,192-row block in the pinned shard.
+An unmodified block keeps its Base key across checkpoints. For a sparse
+block, the cache key also identifies the patch object and its row span.
+A hit skips both source reads and the persisted merge. On a miss, one
+reader borrows or fills the clean Base block, applies persisted positions
+in original row order and publishes the complete block. Other readers
+can join that fill. Clean fills never depend on resolved fills.
 
-Both visibility modes use immutable UpdateSegment tiles. In one stream,
+For a Dynamic path, cache the extracted target type under its path and
+type. For a shredded Dynamic root, shred only the replacement rows into
+the physical layout of this Base file. If the cache declines a block,
+stream the original projection and apply persisted replacements once
+to the remaining ordinals. Each file scan shares one open handle per
+patch object and checks the footer cache before opening it.
+
+For a complete Fixed replacement, cache the packed block by object digest,
+field and physical block slot. Group dense fills by digest and physical
+block slot. Two fields in the same object can map one Base block to
+different row ranges. Exclude padding from the last span of each field. Use the legacy file-wide source for older
+bindings. For a replaced Dynamic value, extract the requested path from
+the complete replacement. Apply newer tiles last. Disable native Base
+pushdown for predicates that can see a replacement.
+
+Both visibility modes use immutable `UpdateSegment` tiles. In one stream,
 overlay predicate columns before filtering and projected columns for the
-survivors. Physical caches contain only original arrays. Sparse records
-supply no Tail rows. Widen pruning bounds with patch extrema and combine
-single-field Bloom tests with patch hashes. Ignore stale null counts.
+survivors. Physical caches exclude runtime tiles and visibility masks.
+Sparse records supply no Tail rows. Checkpoint bounds include patch extrema. Ignore uncertain
+null counts and nested bounds. Checkpoints remove affected Bloom filters.
+For in-memory changes combine single-field Bloom tests with patch hashes.
 Keep independent pushed filters. Use original file ordinals to align
 survivors and evaluate deferred filters before any limit. Exact fetches
 use the same values. A Dynamic replacement masks every old path, including
@@ -67,7 +87,7 @@ File pruning applies cheaper proofs before opening remote data files:
    predicates (negative proves absence; positive still scans).
 3. **Column projection and sealed tail**: Read only columns needed for
    visibility, residual predicates, and output from surviving Vortex files. In
-   `(C, Q]`, compact consecutive revisions into immutable sealed blocks to
+   `(C, Q]`, compact consecutive commits into immutable sealed blocks to
    avoid repeatedly re-parsing hot micro-batches.
 
 Residual predicates run over visible rows. Physical file counts and extrema can
@@ -110,11 +130,15 @@ files.
   on that narrower case for unified capacity and simpler accounting.
 - **Externalized visibility**: Cached blocks hold immutable physical rows;
   visibility overlays apply at read time without mutating cached data.
-- **Tiered spill and selective admission**: Verified remote bytes enter RAM
-  first and can spill to local disk on eviction, while decoded Arrow columns,
-  sealed tail blocks, and metadata stay RAM-only to avoid serialization cost.
-  Scans and repeated exact lookups admit decoded blocks selectively under
-  memory-pressure guards so cold reads do not thrash warm working sets.
+- **Physical block fills** — Range scans and exact lookups acquire immutable
+  8,192-row column blocks on first use. Foyer uses byte-weighted S3-FIFO for
+  verified bytes, columns, Tail and metadata. Only verified bytes can spill
+  to disk. A block can span multiple Vortex chunks or share a segment with
+  other blocks. A cold point read can decode a full block for each leaf.
+  Predicate inputs precede output-only columns. Empty selections skip output.
+  A safe fetch stops the stream before the next block. If construction exceeds
+  one eighth of cache capacity or fails a local resource bound, stream the
+  unresolved input under the query budget. Future requests may try again.
 - **Dual accounting and coalescing**: Borrowed cache buffers share a global
   query-retention reservation and count against each borrower's logical limit
   until the last consumer drops. Request coalescing deduplicates concurrent

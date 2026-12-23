@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::CatalogError;
 use crate::catalog::persistence::Limits;
 use crate::common::config::CURRENT_POINTER_BYTES;
-use crate::common::identity::{LogIdentity, fresh_id};
+use crate::common::identity::{TableHistory, fresh_id};
 use crate::common::schema::{Definition, TableDef};
 use crate::object_store::{control, *};
 
@@ -14,8 +14,8 @@ pub(crate) struct Current {
     pub format: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_format: Option<String>,
-    pub history: LogIdentity,
-    pub generation: u64,
+    pub history: TableHistory,
+    pub generation: crate::common::identity::ManifestGeneration,
     pub checkpoint: u64,
     pub publication: String,
     pub fence: String,
@@ -25,8 +25,8 @@ pub(crate) struct Current {
 #[serde(deny_unknown_fields)]
 struct InitialManifest {
     format: u32,
-    history: LogIdentity,
-    generation: u64,
+    history: TableHistory,
+    generation: crate::common::identity::ManifestGeneration,
     checkpoint: u64,
     publication: String,
     definition: Definition,
@@ -35,16 +35,16 @@ struct InitialManifest {
     results_from: u64,
     results_through: u64,
 }
-pub(crate) fn current_key(id: &LogIdentity) -> Result<ObjectKey, ObjectError> {
+pub(crate) fn current_key(id: &TableHistory) -> Result<ObjectKey, ObjectError> {
     ObjectKey::new(format!(
         "rust-v1/tables/{}/{}/CURRENT.json",
-        id.table_id, id.history_epoch
+        id.table_id, id.history_id
     ))
 }
-pub(crate) fn manifest_key(id: &LogIdentity, publication: &str) -> Result<ObjectKey, ObjectError> {
+pub(crate) fn manifest_key(id: &TableHistory, publication: &str) -> Result<ObjectKey, ObjectError> {
     ObjectKey::new(format!(
         "rust-v1/tables/{}/{}/manifests/{publication}.json",
-        id.table_id, id.history_epoch
+        id.table_id, id.history_id
     ))
 }
 pub(crate) async fn initialize<O: MetadataObjects>(

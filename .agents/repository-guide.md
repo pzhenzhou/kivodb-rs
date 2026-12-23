@@ -5,6 +5,9 @@ Use the code, tests and build configuration to check current repository facts.
 ## Verification gates
 
 Apply every matching row. The pinned nightly toolchain is in `rust-toolchain.toml`.
+
+Keep all Cargo builds in the repository root `target/` directory so dependency artifacts stay incremental. Never set an empty `CARGO_TARGET_DIR`, run `cargo clean`, or rebuild dependencies from scratch without explicit user authorization. When pairing two revisions, copy any already-built matching binary before compiling another revision, and reuse existing matching binaries instead of rebuilding.
+
 Use `--locked` for Cargo commands that resolve dependencies.
 
 | Change | Required checks |

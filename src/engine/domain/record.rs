@@ -3,26 +3,32 @@ use arrow_array::RecordBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::common::identity::CommitSeq;
+
 /// A decided fact. Recovery must not evaluate the original request again.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DecidedRecord {
-    /// Nonzero revision assigned by the commit owner.
-    pub revision: u64,
+pub struct CommitRecord {
+    /// Nonzero CSN assigned by the commit owner.
+    pub csn: CommitSeq,
     /// Nonzero business schema version used or introduced by this record.
     pub schema_version: u64,
     /// Operation data or a complete schema definition.
-    pub body: RecordBody,
+    pub body: CommitBody,
 }
 
-impl DecidedRecord {
-    pub(crate) fn is_assignment(&self) -> bool {
-        matches!(&self.body,RecordBody::Data{mutations,..} if mutations.first().is_some_and(|m|m.kind==MutationKind::Assign))
+impl CommitRecord {
+    pub(crate) fn is_patch(&self) -> bool {
+        matches!(
+            &self.body,
+            CommitBody::Data { mutations, .. }
+                if mutations.first().is_some_and(|m| m.kind == MutationKind::Patch)
+        )
     }
 }
 
-/// Record content. Schema and Data share the same revision sequence.
+/// Record content. Schema and Data share the same commit sequence.
 #[derive(Clone, Debug, PartialEq)]
-pub enum RecordBody {
+pub enum CommitBody {
     /// An original operation result, with optional data changes.
     Data {
         /// Nonempty identity used by the caller to resolve retries.
@@ -35,13 +41,13 @@ pub enum RecordBody {
         result: OperationResult,
         /// Changes in mutation order. Repeated full primary keys are allowed.
         ///
-        /// The vector position is the mutation ordinal within this revision.
+        /// The vector position is the mutation ordinal within this CSN.
         /// Recovery preserves every mutation and never selects winning rows.
         /// Historical envelope v1 records require distinct full primary keys.
         mutations: Vec<Mutation>,
         /// Owned Arrow references. Cloning a batch shares its immutable buffers.
         ///
-        /// Each row belongs to one Put or one Assign. A result-only record
+        /// Each row belongs to one Put or one Patch. A result-only record
         /// has no mutations and no payload. WAL preserves schema metadata,
         /// dictionaries, and NULL distinctions when it encodes the batch.
         payload: Option<RecordBatch>,
@@ -59,11 +65,12 @@ pub enum RecordBody {
 pub struct OperationResult {
     /// Original decision. WAL does not evaluate conditions again.
     pub status: OperationStatus,
-    /// Must equal the containing record's nonzero revision.
-    pub revision: u64,
-    /// Original observed checkpoint in the same history, at most `revision`.
+    /// Must equal the containing record's nonzero CSN.
+    #[serde(rename = "revision")]
+    pub csn: CommitSeq,
+    /// Original observed checkpoint in the same history, at most `csn`.
     /// This value does not authorize reclamation.
-    pub observed_checkpoint: u64,
+    pub observed_checkpoint: CommitSeq,
     /// Original affected-row count. Must be zero for ConditionNotMet.
     pub affected_rows: u64,
 }
@@ -83,9 +90,9 @@ pub enum OperationStatus {
 pub struct Mutation {
     /// Nonempty encoded full key. UTF-8 is not required.
     pub primary_key: Vec<u8>,
-    /// Put, Assign or Delete, never a request that requires later evaluation.
+    /// Put, Patch or Delete, never a request that requires later evaluation.
     pub kind: MutationKind,
-    /// Zero-based payload row for Put or Assign, absent for Delete.
+    /// Zero-based payload row for Put or Patch, absent for Delete.
     pub payload_row: Option<u64>,
 }
 
@@ -98,7 +105,8 @@ pub enum MutationKind {
     /// Remove the key without an Arrow payload row.
     Delete,
     /// Replace the supplied columns of an existing row.
-    Assign,
+    #[serde(rename = "assign")]
+    Patch,
 }
 
 /// A versioned transport value for a complete business schema.

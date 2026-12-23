@@ -1,10 +1,10 @@
 //! Recovery cursor validation and session completion.
 use super::{HistoryRecoveryReader, HistoryState};
 use crate::wal::error::WalError;
-use crate::wal::{DecidedRecord, RecoveryReader, RecoverySummary, codec};
+use crate::wal::{CommitRecord, RecoveryReader, RecoverySummary, codec};
 
 impl RecoveryReader for HistoryRecoveryReader {
-    fn next(&mut self) -> Result<Option<DecidedRecord>, WalError> {
+    fn next(&mut self) -> Result<Option<CommitRecord>, WalError> {
         let shared = self.shared.upgrade().ok_or(WalError::Closed)?;
         let mut operation = shared.enter()?;
         let resources = operation.resources();
@@ -29,33 +29,33 @@ impl RecoveryReader for HistoryRecoveryReader {
         if self.delivered == self.end {
             self.summary = Some(RecoverySummary {
                 identity: self.identity.clone(),
-                checkpoint_revision: self.checkpoint,
-                recovered_revision: self.end,
+                checkpoint_csn: self.checkpoint,
+                recovered_csn: self.end,
                 replayed_records: self.end - self.checkpoint,
             });
             return Ok(None);
         }
-        let revision = self.delivered + 1; // delivered < end, so this cannot overflow.
+        let csn = self.delivered + 1; // delivered < end, so this cannot overflow.
         let outcome = (|| {
-            let entry = resources.read_revision(&self.identity, revision)?;
-            if entry.index != revision {
+            let entry = resources.read_commit(&self.identity, csn)?;
+            if entry.index != csn {
                 return Err(WalError::RevisionMismatch {
                     identity: self.identity.clone(),
-                    expected: revision,
+                    expected: csn,
                     actual: entry.index,
                 });
             }
-            let record = codec::decode(&self.identity, revision, &entry.record, &shared.config)?;
+            let record = codec::decode(&self.identity, csn, &entry.record, &shared.config)?;
             codec::apply_schema(&mut self.schemas, &record).map_err(|_| WalError::Corruption {
                 identity: Some(self.identity.clone()),
-                revision: Some(revision),
+                csn: Some(csn),
                 reason: "unknown or conflicting schema in recovery".into(),
             })?;
             Ok(record)
         })();
         match outcome {
             Ok(record) => {
-                self.delivered = revision;
+                self.delivered = csn;
                 Ok(Some(record))
             }
             Err(error) => {

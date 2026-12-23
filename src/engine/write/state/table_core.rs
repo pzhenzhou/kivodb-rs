@@ -26,7 +26,7 @@ use crate::admission::PutAdmission;
 use crate::api::{CloseReport, CommitResult};
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Generation};
 use crate::common::config::KivoConfig;
-use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
+use crate::common::identity::{CommitPoint, OperationId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
 use crate::gc;
@@ -202,6 +202,10 @@ pub(in crate::write) struct CheckpointTimings {
     pub(in crate::write) data_encode_us: AtomicU64,
     pub(in crate::write) upload_files_us: AtomicU64,
     pub(in crate::write) freeze_us: AtomicU64,
+    pub(in crate::write) compaction_queue_us: AtomicU64,
+    pub(in crate::write) physical_remap_us: AtomicU64,
+    pub(in crate::write) current_cas_us: AtomicU64,
+    pub(in crate::write) local_switch_us: AtomicU64,
     pub(in crate::write) overlay_rebase_us: AtomicU64,
     pub(in crate::write) exact_prepare_us: AtomicU64,
     pub(in crate::write) exact_shard_upload_us: AtomicU64,
@@ -213,6 +217,15 @@ pub(in crate::write) struct CheckpointTimings {
 }
 
 impl CheckpointTimings {
+    pub(in crate::write) fn publication_times(&self) -> [u64; 3] {
+        [
+            &self.physical_remap_us,
+            &self.current_cas_us,
+            &self.local_switch_us,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
+    }
+
     pub(in crate::write) fn apply(&self, sample: &mut super::checkpoint_state::CheckpointSample) {
         sample.cut_endpoint = Duration::from_micros(self.cut_endpoint_us.load(Ordering::Relaxed));
         sample.prepare_columns =
@@ -221,6 +234,12 @@ impl CheckpointTimings {
         sample.data_encode = Duration::from_micros(self.data_encode_us.load(Ordering::Relaxed));
         sample.upload_files = Duration::from_micros(self.upload_files_us.load(Ordering::Relaxed));
         sample.freeze = Duration::from_micros(self.freeze_us.load(Ordering::Relaxed));
+        sample.compaction_queue =
+            Duration::from_micros(self.compaction_queue_us.load(Ordering::Relaxed));
+        sample.physical_remap =
+            Duration::from_micros(self.physical_remap_us.load(Ordering::Relaxed));
+        sample.current_cas = Duration::from_micros(self.current_cas_us.load(Ordering::Relaxed));
+        sample.local_switch = Duration::from_micros(self.local_switch_us.load(Ordering::Relaxed));
         sample.overlay_rebase =
             Duration::from_micros(self.overlay_rebase_us.load(Ordering::Relaxed));
         sample.exact_prepare = Duration::from_micros(self.exact_prepare_us.load(Ordering::Relaxed));
@@ -311,7 +330,7 @@ pub(in crate::write) async fn execute_query(
 
 pub(in crate::write) fn stop_table_queries(
     service: &ServiceCore,
-    identity: &LogIdentity,
+    identity: &TableHistory,
     error: &EngineError,
 ) {
     service.queries.stop_table(identity, error);
@@ -410,7 +429,6 @@ pub(crate) struct Table {
     pub(in crate::write) maintenance: Mutex<MaintenanceState>,
     pub(in crate::write) maintenance_scheduled: AtomicBool,
     pub(in crate::write) maintenance_idle: watch::Sender<bool>,
-    pub(in crate::write) compaction_deferred: watch::Sender<Option<tokio::time::Instant>>,
     pub(in crate::write) timer_done: watch::Sender<bool>,
     pub(in crate::write) index_scheduled: AtomicBool,
     pub(in crate::write) index_stopped: AtomicBool,
@@ -467,7 +485,7 @@ impl IndexHost for Table {
         !self.index_stopped.load(Ordering::Acquire)
             && p.index.failure.is_none()
             && p.index.pause.is_none()
-            && p.index.view.queryable < p.runs.ingested_revision()
+            && p.index.view.indexed_csn < p.runs.committed_csn()
     }
 
     fn release_index(&self) {
@@ -576,6 +594,7 @@ pub(in crate::write) struct Accepted {
     pub(in crate::write) lease: Mutex<Lease>,
     pub(in crate::write) bytes: AtomicU64,
     pub(in crate::write) q_workspace: AtomicU64,
+    pub(in crate::write) remap: u64,
     pub(in crate::write) accepted: Instant,
     pub(in crate::write) wal_started: Arc<AtomicBool>,
 }
@@ -661,6 +680,7 @@ impl Drop for Accepted {
             gate.pending.remove(operation);
         }
         gate.accepted -= 1;
+        gate.pending_remap -= self.remap;
         gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
         drop(gate);
         #[cfg(test)]
@@ -737,14 +757,14 @@ pub(in crate::write) fn pin_active_write(
 ) -> Result<(Arc<ReadView>, Option<RunPin>), EngineError> {
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     let mut view = (*p.index.view).clone();
-    let ingested = p.runs.ingested_revision();
+    let committed = p.runs.committed_csn();
     let delta = match visibility {
         Visibility::Indexed => None,
-        Visibility::RealTime if view.queryable == ingested => None,
+        Visibility::RealTime if view.indexed_csn == committed => None,
         Visibility::RealTime => Some(p.runs.pin(
             table.definition.identity().clone(),
-            view.queryable,
-            ingested,
+            view.indexed_csn,
+            committed,
         )?),
     };
     let lease = Arc::new(runs::ReaderLease::new(table.readers.clone()));
@@ -763,7 +783,7 @@ pub(in crate::write) fn admission_sample(table: &Table) -> MaintenanceSample {
     let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
     MaintenanceSample {
         uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
-        index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
+        index_backlog_bytes: p.runs.total_raw_bytes - p.index.indexed_raw_bytes,
         result_bytes: p.runs.result_bytes,
         retained_view_bytes: m.retained_debt(),
         ..MaintenanceSample::default()
@@ -773,19 +793,19 @@ pub(in crate::write) fn admission_sample(table: &Table) -> MaintenanceSample {
 /// Coalesce a full maintenance request through the captured I.
 pub(in crate::write) fn request_maintenance(
     table: &Arc<Table>,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     available(table)?;
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    let token = RevisionToken {
-        identity: table.definition.identity().clone(),
-        revision: p.runs.ingested_revision(),
+    let point = CommitPoint {
+        history: table.definition.identity().clone(),
+        csn: p.runs.committed_csn(),
     };
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    m.request_drive(token.revision, Instant::now());
+    m.request_drain(p.index.view.checkpoint_csn(), point.csn, Instant::now());
     drop(m);
     drop(p);
     table.service.maintenance_lane.request(table);
-    Ok(token)
+    Ok(point)
 }
 
 pub(in crate::write) fn exact_rewrite_requested(table: &Table) -> Result<bool, EngineError> {
@@ -813,7 +833,7 @@ pub(in crate::write) fn index_metadata_requested(
 
 pub(in crate::write) fn request_exact_rewrite(
     table: &Table,
-    identity: &LogIdentity,
+    identity: &TableHistory,
 ) -> Result<(), EngineError> {
     let target = table.service.exact_maintenance.mark_requested(identity)?;
     request_maintenance(&target)?;
@@ -952,6 +972,7 @@ pub(in crate::write) fn prepare_compaction_catalog(
     parent: &crate::directory::DirectorySnapshot,
     generation: u64,
     changes: &[FileChange],
+    known: impl Fn(&crate::format::page::FileKey, u64, u32) -> Option<bool>,
 ) -> Option<Result<Arc<Catalog>, EngineError>> {
     let previous = match compaction_lock(table) {
         Ok(state) => state.active_catalog(),
@@ -985,17 +1006,21 @@ pub(in crate::write) fn prepare_compaction_catalog(
                 changes,
                 table.service.config.compaction.catalog_bytes,
             )
-            .map(Arc::new),
+            .map(|mut catalog| {
+                catalog.update_ordinals(&previous, changes, &table.definition, known);
+                catalog.prepare_debt(&table.service.config.compaction);
+                Arc::new(catalog)
+            }),
     )
 }
 
 pub(super) fn checkpoint_debt(table: &Table) -> Result<(u64, u64, u64, u64), EngineError> {
     let p = table.publication.lock().map_err(|_| failed())?;
-    let c = p.index.view.checkpoint();
-    let i = p.runs.ingested_revision();
+    let c = p.index.view.checkpoint_csn();
+    let i = p.runs.committed_csn();
     Ok((
         c,
-        p.index.view.queryable(),
+        p.index.view.indexed_csn(),
         p.runs.prefix_bytes(i) - p.runs.prefix_bytes(c),
         p.runs.prefix_mutations(i) - p.runs.prefix_mutations(c),
     ))

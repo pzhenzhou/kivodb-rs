@@ -54,6 +54,7 @@ the full rules and dictionary.
 
 ## Guardrails
 
+- Reuse the repository root `target/` directory for Cargo builds and tests. Never set a fresh `CARGO_TARGET_DIR`, run `cargo clean`, or trigger a full dependency rebuild from scratch without explicit user authorization. Before compiling another revision into the shared `target/` directory, copy any needed binary first.
 - Preserve unrelated work. Undo only your own edits. Remove only disposable outputs you created. Keep tests, reports, logs, deliverables, and pre-existing files.
 - Treat all third-party sources as read-only, including transitive and vendored code. Never patch dependencies during builds or use modified forks. Report limitations with evidence.
 - Obtain authorization before commits, pushes, publishing, sending, spending, changing shared state, dependencies or toolchains, or deleting files you did not create.

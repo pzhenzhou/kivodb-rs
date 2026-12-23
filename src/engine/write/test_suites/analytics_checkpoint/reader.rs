@@ -15,7 +15,7 @@ use crate::checkpoint::compaction::{
     CompactionBatch, CompactionInput, CompactionRequest, CompactionSource,
 };
 use crate::common::config::StorageLimits;
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::domain::error::EngineError;
 use crate::index::base::{
     BaseLocation, DeletionRequest, DeletionSource, DirectorySnapshot, OperationRequest,
@@ -131,7 +131,7 @@ impl<S: MetadataObjects> Reader<S> {
                 directory: kind,
                 level,
                 table: self.definition.identity().table_id.clone(),
-                history: self.definition.identity().history_epoch.clone(),
+                history: self.definition.identity().history_id.clone(),
                 comparator,
             };
             if schema_identity(&page_schema(&b).unwrap()).unwrap() == *r.schema() {
@@ -204,7 +204,7 @@ impl<S: MetadataObjects> Reader<S> {
         use row_selection::{Domain, DomainKind, Membership, RowSelection};
         let domain = Domain::new(
             snapshot.identity.table_id.clone(),
-            snapshot.identity.history_epoch.clone(),
+            snapshot.identity.history_id.clone(),
             DomainKind::File(file.data().file_id().into()),
             file.data().row_count(),
         )
@@ -348,7 +348,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
             let Some(LeafValue::Operation {
                 segment,
                 record_index,
-                revision,
+                csn,
             }) = self
                 .lookup(
                     DirectoryKind::Operation,
@@ -363,7 +363,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
                 .lookup(
                     DirectoryKind::Revision,
                     r.snapshot.revisions.clone(),
-                    &revision.to_be_bytes(),
+                    &csn.to_be_bytes(),
                 )
                 .await?;
             assert!(
@@ -404,7 +404,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
             };
             assert_eq!(tag(2), ResultKind::Data as u8);
             assert!(batch.column(3).is_null(n));
-            assert_eq!(integer(0), revision);
+            assert_eq!(integer(0), csn);
             let operation_id = batch
                 .column(4)
                 .as_any()
@@ -415,7 +415,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
             assert_eq!(operation_id, r.operation);
             Ok(Some(
                 RevisionRecord::new(
-                    revision,
+                    csn,
                     hash(1),
                     OriginalResult::Data {
                         operation_id,
@@ -423,7 +423,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
                         outcome: OperationResult {
                             status: status_from_tag(tag(6)).unwrap(),
                             affected_rows: integer(7),
-                            revision: integer(8),
+                            csn: integer(8),
                             observed_checkpoint: integer(9),
                         },
                     },
@@ -493,8 +493,8 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
                 .downcast_ref::<UInt64Array>()
                 .unwrap();
             let stamps = (0..selected.num_rows())
-                .map(|i| VersionStamp {
-                    revision: revisions.value(i),
+                .map(|i| MutationStamp {
+                    csn: revisions.value(i),
                     mutation_ordinal: mutations.value(i),
                 })
                 .collect();

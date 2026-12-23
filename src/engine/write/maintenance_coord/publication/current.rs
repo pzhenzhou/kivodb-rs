@@ -8,7 +8,7 @@ use super::{FenceAttempt, PendingPublication, Remote, block, error, phase, unkno
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::common::config::CURRENT_POINTER_BYTES;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::object_store::{ObjectError, ObjectKey, WriteCondition, control};
 use crate::write::checkpoint_state::{Step, remote_error};
@@ -20,7 +20,7 @@ async fn install(
     table: &Arc<Table>,
     pending: &PendingPublication,
     head: Head,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     let bundle = {
         let _gate = table.gate.lock().map_err(|_| failed())?;
         let mut state = table.checkpoint.lock().map_err(|_| failed())?;
@@ -47,7 +47,7 @@ pub(super) async fn resolve(
     mut uncertain: bool,
     deadline: Instant,
     attempts: usize,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
     for _ in 0..attempts {
         if Instant::now() >= deadline {
@@ -74,6 +74,8 @@ pub(super) async fn resolve(
             drop(discarded);
             return Err(error);
         }
+        let timer =
+            crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.current_cas_us);
         let outcome = remote
             .put_conditional(
                 key.clone(),
@@ -82,6 +84,7 @@ pub(super) async fn resolve(
                 deadline,
             )
             .await;
+        drop(timer);
         if let Err(source) = &outcome {
             remember_current_error(table, &pending, &key, source.clone());
         }
@@ -189,7 +192,7 @@ pub(super) async fn fenced(
     table: &Arc<Table>,
     remote: &Remote,
     pending: Arc<PendingPublication>,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     super::install::hook(table, CheckpointPhase::Resolve).await;
     let deadline = Instant::now() + table.service.config.checkpoint.retry_round_timeout;
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
@@ -384,7 +387,7 @@ pub(super) fn excluded(
     table: &Arc<Table>,
     pending: &PendingPublication,
     head: Head,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     fence_owner(table, pending)?;
     table
         .checkpoint
@@ -415,9 +418,9 @@ fn single_rep_current_requires_exact_wire_identity_and_valid_fence() {
     let mut current = Current {
         format: 1,
         index_format: None,
-        history: crate::common::identity::LogIdentity {
+        history: crate::common::identity::TableHistory {
             table_id: "table".into(),
-            history_epoch: "epoch".into(),
+            history_id: "epoch".into(),
         },
         generation: 1,
         checkpoint: 2,

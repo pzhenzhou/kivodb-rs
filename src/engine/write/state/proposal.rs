@@ -6,9 +6,9 @@ use tokio::time::Instant;
 
 use crate::checkpoint::LocalReady;
 use crate::checkpoint::build::{Directory, Failure, Input};
-use crate::checkpoint::compaction::Readers;
 use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::compaction::mapping::Mapping;
+use crate::checkpoint::compaction::{AttemptStage, Readers};
 use crate::common::config::CheckpointConfig;
 use crate::domain::error::EngineError;
 use crate::index::base::DirectorySnapshot;
@@ -22,13 +22,14 @@ pub(crate) trait Backend: Send + Sync {
     fn available(&self) -> bool {
         true
     }
-    fn compact(
-        &self,
+    fn compact<'a>(
+        &'a self,
         input: Input,
         directory: Directory,
         config: CheckpointConfig,
         readers: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>>;
+        stage: &'a mut AttemptStage,
+    ) -> BoxFuture<'a, Result<Bundle, Failure>>;
     fn build(
         &self,
         input: Input,
@@ -45,13 +46,14 @@ impl Backend for UnavailableBackend {
         false
     }
 
-    fn compact(
-        &self,
+    fn compact<'a>(
+        &'a self,
         input: Input,
         directory: Directory,
         config: CheckpointConfig,
         _: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        _: &'a mut AttemptStage,
+    ) -> BoxFuture<'a, Result<Bundle, Failure>> {
         self.build(input, directory, config, Instant::now())
     }
 
@@ -75,8 +77,20 @@ impl Backend for UnavailableBackend {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProposalMode {
+    Checkpoint,
+    PhysicalRewrite,
+    OrdinalMaintenance,
+}
+
 pub(crate) trait Proposal: Send + Sync {
-    fn physical_rewrite(&self) -> bool;
+    fn mode(&self) -> ProposalMode;
+    fn compacting(&self) -> bool {
+        self.mode() != ProposalMode::Checkpoint
+    }
+    #[cfg(test)]
+    fn stage_ordinal_fixture(&mut self);
     fn view(&self) -> &Arc<ReadView>;
     fn stats(&self) -> file_write::UploadStats;
     fn freeze(
@@ -98,10 +112,10 @@ pub(crate) struct Frozen {
 
 #[derive(Clone)]
 pub(crate) struct Relocation {
-    pub page_work: Arc<WorkLimit>,
+    /// Only live positions, validated in old ordinal order during freeze.
+    pub positions: Arc<Vec<Vec<crate::checkpoint::compaction::mapping::Record>>>,
     pub mapping: Arc<Mapping>,
     pub outputs: Vec<FileState>,
-    pub deleted: Vec<Vec<u64>>,
 }
 
 pub(crate) struct Bundle {

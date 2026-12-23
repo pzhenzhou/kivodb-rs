@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::{
-    Bundle, CheckpointState, CheckpointTicket, EngineError, Readers, RevisionToken, checkpoint,
+    Bundle, CheckpointState, CommitPoint, EngineError, PendingCheckpointBuild, Readers, checkpoint,
 };
 
 /// One compaction build. The handoff moves a ready bundle to the checkpoint
@@ -38,7 +38,7 @@ enum Stage {
 pub(crate) struct Work {
     readers: Option<Readers>,
     stage: Stage,
-    target: Option<RevisionToken>,
+    target: Option<CommitPoint>,
     completion: watch::Sender<Option<Result<checkpoint::LocalReady, EngineError>>>,
     idle: watch::Sender<bool>,
     failure: Option<EngineError>,
@@ -60,14 +60,19 @@ impl Default for Work {
 }
 
 pub(in crate::write) enum BeginCheck {
-    Started(CheckpointTicket),
-    Existing(CheckpointTicket),
+    Started(PendingCheckpointBuild),
+    Existing(PendingCheckpointBuild),
 }
 
 impl Work {
     /// A check, a build, a ready bundle or a handed-off bundle exists.
     pub(in crate::write) fn busy(&self) -> bool {
         !matches!(self.stage, Stage::Idle | Stage::Debt { .. })
+    }
+
+    /// Sample active work and starts from the same owner.
+    pub(super) fn activity(&self) -> (bool, u64) {
+        (self.busy(), self.builds)
     }
 
     /// A built bundle waits for handoff.
@@ -97,8 +102,8 @@ impl Work {
     }
 
     /// Record a compaction build start and capture the bound readers.
-    pub(in crate::write) fn start_build(&mut self) -> Option<Readers> {
-        self.builds += 1;
+    pub(in crate::write) fn start_build(&mut self, ordinal: bool) -> Option<Readers> {
+        self.builds += u64::from(!ordinal);
         self.readers.clone()
     }
 
@@ -110,7 +115,7 @@ impl Work {
     /// Start a new check or join an in-flight check/build/handoff.
     pub(in crate::write) fn begin_check(
         &mut self,
-        target: RevisionToken,
+        target: CommitPoint,
     ) -> Result<BeginCheck, EngineError> {
         match self.stage {
             Stage::Idle => {}
@@ -120,7 +125,7 @@ impl Work {
                 });
             }
             Stage::Checking | Stage::Building | Stage::Ready { .. } | Stage::HandedOff => {
-                return Ok(BeginCheck::Existing(CheckpointTicket {
+                return Ok(BeginCheck::Existing(PendingCheckpointBuild {
                     completion: self.completion.subscribe(),
                 }));
             }
@@ -129,7 +134,7 @@ impl Work {
         self.failure = None;
         self.completion = watch::channel(None).0;
         self.enter(Stage::Checking);
-        Ok(BeginCheck::Started(CheckpointTicket {
+        Ok(BeginCheck::Started(PendingCheckpointBuild {
             completion: self.completion.subscribe(),
         }))
     }
@@ -268,7 +273,11 @@ impl<T> Queue<T> {
             .ready
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| a.score.total_cmp(&b.score))
+            .min_by(|(_, a), (_, b)| {
+                a.eligible_since
+                    .cmp(&b.eligible_since)
+                    .then_with(|| b.score.total_cmp(&a.score))
+            })
             .map(|(index, _)| index)?;
         Some(self.ready.remove(index))
     }
@@ -283,4 +292,6 @@ pub(in crate::write) struct Queued<T> {
     pub(in crate::write) table: Arc<T>,
     pub(in crate::write) input: checkpoint::build::Input,
     pub(in crate::write) score: f64,
+    pub(in crate::write) automatic: bool,
+    pub(in crate::write) eligible_since: std::time::Instant,
 }

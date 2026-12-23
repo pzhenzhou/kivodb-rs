@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use foyer::{Cache, LruConfig};
 
 pub(in crate::query) use self::template::Template;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 
@@ -17,7 +17,7 @@ const SQL_BYTES: usize = 16 * 1024;
 
 #[derive(Eq, PartialEq)]
 struct Key {
-    identity: LogIdentity,
+    identity: TableHistory,
     fingerprint: [u8; 32],
     sql: String,
     hash: u64,
@@ -165,7 +165,7 @@ impl PlanCache {
             .weight
             .saturating_add(key.sql.capacity())
             .saturating_add(key.identity.table_id.capacity())
-            .saturating_add(key.identity.history_epoch.capacity())
+            .saturating_add(key.identity.history_id.capacity())
             .saturating_add(512)
             .max(capacity.div_ceil(ENTRIES));
         if weight > capacity {
@@ -228,7 +228,7 @@ impl PlanCache {
         live
     }
 
-    pub(in crate::query) fn stop_table(&self, identity: &LogIdentity) {
+    pub(in crate::query) fn stop_table(&self, identity: &TableHistory) {
         let Some(store) = &self.store else { return };
         let mut victims = Vec::with_capacity(ENTRIES);
         if let Ok(mut registry) = store.lock() {
@@ -248,66 +248,7 @@ impl PlanCache {
 }
 
 #[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct PlanningWork {
-    pub(crate) state_builds: AtomicUsize,
-    pub(crate) table_registrations: AtomicUsize,
-    counts: [AtomicUsize; 4],
-    pub(crate) grant: AtomicUsize,
-    pub(crate) trace_tree: std::sync::atomic::AtomicBool,
-    pub(crate) tree: Mutex<Vec<(String, usize)>>,
-    pub(crate) legacy: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(test)]
-impl PlanningWork {
-    pub(in crate::query) fn record_tree(
-        &self,
-        plan: &dyn datafusion::physical_plan::ExecutionPlan,
-    ) {
-        if self.trace_tree.load(Ordering::Relaxed) {
-            fn visit(
-                plan: &dyn datafusion::physical_plan::ExecutionPlan,
-                tree: &mut Vec<(String, usize)>,
-            ) {
-                tree.push((
-                    plan.name().into(),
-                    plan.properties().partitioning.partition_count(),
-                ));
-                for child in plan.children() {
-                    visit(child.as_ref(), tree);
-                }
-            }
-            let mut tree = Vec::new();
-            visit(plan, &mut tree);
-            *self.tree.lock().unwrap() = tree;
-        }
-    }
-
-    pub(in crate::query) fn reference(&self) -> bool {
-        self.legacy.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn counts(&self) -> [usize; 4] {
-        self.counts.each_ref().map(|v| v.load(Ordering::Relaxed))
-    }
-
-    pub(in crate::query) fn parsed(&self) {
-        self.counts[0].fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::query) fn optimized(&self) {
-        self.counts[1].fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::query) fn built(&self) {
-        self.counts[2].fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::query) fn selected(&self) {
-        self.counts[3].fetch_add(1, Ordering::Relaxed);
-    }
-}
+pub(crate) use crate::query::exec::table::PlanningWork;
 
 #[cfg(test)]
 mod tests;

@@ -13,9 +13,9 @@ fn converted(field: &Field, array: &ArrayRef) -> (Field, ArrayRef) {
 fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
     use crate::common::config::WalConfig;
     use crate::wal::{
-        AppendGroup, DecidedRecord, LogIdentity, Mutation, MutationKind, OperationResult,
-        OperationStatus, RecordBody, RecoveryBaseline, RecoveryReader, RevisionToken,
-        SchemaDefinition, WalStorage, WalStore,
+        AppendGroup, CommitBody, CommitPoint, CommitRecord, Mutation, MutationKind,
+        OperationResult, OperationStatus, RecoveryBaseline, RecoveryReader, SchemaDefinition,
+        TableHistory, WalStorage, WalStore,
     };
 
     let physical = physical_batch();
@@ -64,9 +64,9 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
         dir: dir.path().join("wal").to_string_lossy().into_owned(),
         ..WalConfig::default()
     };
-    let history = LogIdentity {
+    let history = TableHistory {
         table_id: "dynamic".into(),
-        history_epoch: "history".into(),
+        history_id: "history".into(),
     };
     let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
     store
@@ -78,16 +78,16 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
             },
         )
         .unwrap();
-    let original = DecidedRecord {
-        revision: 1,
+    let original = CommitRecord {
+        csn: 1,
         schema_version: 1,
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             operation_id: "original".into(),
             effect_digest: None,
             request_digest: [17; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,
-                revision: 1,
+                csn: 1,
                 observed_checkpoint: 0,
                 affected_rows: 4,
             },
@@ -111,10 +111,7 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
     let store = WalStore::open(config, "db".into()).unwrap();
     let mut reader = store
         .recover(RecoveryBaseline {
-            checkpoint: RevisionToken {
-                identity: history,
-                revision: 0,
-            },
+            checkpoint: CommitPoint { history, csn: 0 },
             manifest_generation: 0,
             schemas: vec![],
         })
@@ -124,7 +121,7 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
     assert!(reader.next().unwrap().is_none());
     store.finish_recovery(reader).unwrap();
     store.close().unwrap();
-    let RecordBody::Data {
+    let CommitBody::Data {
         payload: Some(replayed),
         ..
     } = recovered.body

@@ -16,7 +16,7 @@ use datafusion::prelude::{col, lit};
 
 use super::scan::ScanContext;
 use crate::common::config::{ReadRetryConfig, SchemaLimits};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::{
     Definition, Field, FieldPath, KeyDef, LogicalType, TableDef, ValueMode,
 };
@@ -41,9 +41,9 @@ fn definition(fields: Vec<Field>, paths: Vec<FieldPath>) -> TableDef {
     TableDef::new(
         Definition {
             format_version: 1,
-            identity: LogIdentity {
+            identity: TableHistory {
                 table_id: "recognition".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             name: "recognition".into(),
             definition_version: 1,
@@ -398,8 +398,8 @@ pub(crate) struct ScanOnly {
 
 #[cfg(test)]
 impl ScanOnly {
-    pub(crate) fn new(identity: &LogIdentity) -> Self {
-        let identity = (identity.table_id.clone(), identity.history_epoch.clone());
+    pub(crate) fn new(identity: &TableHistory) -> Self {
+        let identity = (identity.table_id.clone(), identity.history_id.clone());
         assert!(
             crate::query::access::FORCE_SCAN
                 .lock()
@@ -432,7 +432,7 @@ fn scan_only_is_scoped_to_history_and_released() {
     unique.identity.table_id = "scan-only-test".into();
     let table = TableDef::new(unique, table.limits()).unwrap();
     let mut other = table.definition();
-    other.identity.history_epoch = "another-history".into();
+    other.identity.history_id = "another-history".into();
     let other = TableDef::new(other, table.limits()).unwrap();
     let filters = [col("id").eq(lit(1i64))];
     let schema = relation::table_schema(&table);

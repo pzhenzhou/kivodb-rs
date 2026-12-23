@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{Result, Table, config, create, model, oracle, queries};
-use crate::api::{EngineError, QueryRequest, QueryableTracker, Visibility};
+use crate::api::{EngineError, IndexTracker, QueryRequest, Visibility};
 use crate::common::config::{AnalyticsFormatLimits, index_node_charge};
 use crate::database::Database;
 use crate::write::publication_tests::Memory;
@@ -32,7 +32,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
                 .submit(&t)?
                 .wait()
                 .await?;
-            t.await_queryable(receipt.revision()).await?;
+            t.await_indexed(receipt.commit_point()).await?;
         }
         let batches: Vec<_> = ids
             .iter()
@@ -56,7 +56,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
         } else {
             put.project(kind, &["id"])
         };
-        let before = t.progress()?.ingested();
+        let before = t.watermarks()?.committed();
         let initial = t.golden_retained_bytes();
         let mut leases = Vec::new();
         let mut exact_hold = None;
@@ -90,7 +90,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
             "{kind:?} history_available={} global_available={} old_index={}",
             history_limit - used,
             global_limit - used_global,
-            old.roots().estimated_bytes
+            old.roots().estimated_bytes()
         );
         let result = async { op.submit(&t)?.wait().await }.await;
         let expected = if remaining == 0 {
@@ -98,7 +98,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
                 matches!(&result,Err(EngineError::ReservationRejected(e)) if e.dimension=="Q retained"),
                 "{result:?}"
             );
-            assert_eq!(before, t.progress()?.ingested());
+            assert_eq!(before, t.watermarks()?.committed());
             assert_eq!(used, t.golden_retained_bytes());
             "7"
         } else {
@@ -107,11 +107,11 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
                 receipt.original.affected_rows,
                 if kind == model::Kind::Delete { 7 } else { 10 }
             );
-            t.await_queryable(receipt.revision()).await?;
+            t.await_indexed(receipt.commit_point()).await?;
             println!(
                 "decided_charge={} new_index={}",
                 t.golden_retained_bytes() - used,
-                t.read_view()?.roots().estimated_bytes
+                t.read_view()?.roots().estimated_bytes()
             );
             if kind == model::Kind::Delete {
                 "0"
@@ -160,7 +160,7 @@ async fn partial_update_charges_only_matched_assignments() -> Result<()> {
                 .submit(&t)?
                 .wait()
                 .await?;
-            t.await_queryable(receipt.revision()).await?;
+            t.await_indexed(receipt.commit_point()).await?;
         }
         let old = t.read_view()?;
         let before = t.golden_retained_bytes();
@@ -178,13 +178,13 @@ async fn partial_update_charges_only_matched_assignments() -> Result<()> {
             receipt.original.affected_rows,
             if sample.is_some() { 2 } else { 0 }
         );
-        t.await_queryable(receipt.revision()).await?;
+        t.await_indexed(receipt.commit_point()).await?;
         let charge = t.golden_retained_bytes() - before;
         println!(
             "update sample={sample:?} affected={} retained={charge} old_index={} new_index={}",
             receipt.original.affected_rows,
-            old.roots().estimated_bytes,
-            t.read_view()?.roots().estimated_bytes
+            old.roots().estimated_bytes(),
+            t.read_view()?.roots().estimated_bytes()
         );
         charges.push(charge);
         drop(old);
@@ -218,12 +218,12 @@ async fn delete_with_capacity_for_every_encoded_tombstone() -> Result<()> {
     };
     let delete = put.project(model::Kind::Delete, Table::Ledger.keys());
     let receipt = put.submit(&table)?.wait().await?;
-    table.await_queryable(receipt.revision()).await?;
+    table.await_indexed(receipt.commit_point()).await?;
     super::checkpoint(&table).await?;
     let held = table.reserve_index_nodes(&limits, nodes)?;
     let receipt = delete.submit(&table)?.wait().await?;
     assert_eq!(receipt.original.affected_rows, 12);
-    table.await_queryable(receipt.revision()).await?;
+    table.await_indexed(receipt.commit_point()).await?;
     drop(held);
     db.close().await?;
     Ok(())
@@ -252,7 +252,7 @@ async fn synchronous_update_at_original_history_balance() -> Result<()> {
     let t = create(&db, Table::Ledger).await?;
     let put = model::fixture(Table::Ledger, 1, 0, 1);
     let receipt = put.submit(&t)?.wait().await?;
-    t.await_queryable(receipt.revision()).await?;
+    t.await_indexed(receipt.commit_point()).await?;
     super::checkpoint(&t).await?;
     let patch = generated_update(Table::Ledger, 17, 90);
     let schema = oracle::schema(&t, Table::Ledger).await?;
@@ -260,15 +260,15 @@ async fn synchronous_update_at_original_history_balance() -> Result<()> {
     reference.apply(Table::Ledger, 1, &put);
     let held = t.hold_retained_for_test(limit - 7_124_320);
     let start = std::time::Instant::now();
-    let ticket = patch.submit(&t)?;
+    let observer = patch.submit(&t)?;
     println!(
         "pressure submit rows={} elapsed={:?}",
         patch.batch.num_rows(),
         start.elapsed()
     );
-    let receipt = ticket.wait().await?;
+    let receipt = observer.wait().await?;
     assert_eq!(receipt.original.affected_rows, 12);
-    t.await_queryable(receipt.revision()).await?;
+    t.await_indexed(receipt.commit_point()).await?;
     assert_eq!(reference.apply(Table::Ledger, 2, &patch), 12);
     let req = QueryRequest::new("SELECT * FROM ledger");
     let (actual, error) = oracle::actual(&t, req.clone()).await;
@@ -283,14 +283,14 @@ async fn synchronous_update_at_original_history_balance() -> Result<()> {
     drop(view);
     assert_eq!(t.golden_retained_bytes(), 0);
     let start = std::time::Instant::now();
-    let ticket = patch.submit(&t)?;
+    let observer = patch.submit(&t)?;
     println!(
         "ordinary submit rows={} elapsed={:?}",
         patch.batch.num_rows(),
         start.elapsed()
     );
-    let receipt = ticket.wait().await?;
-    t.await_queryable(receipt.revision()).await?;
+    let receipt = observer.wait().await?;
+    t.await_indexed(receipt.commit_point()).await?;
     super::checkpoint(&t).await?;
     let admit_bytes = {
         let full = t.hold_accepted_for_test(0);
@@ -306,16 +306,16 @@ async fn synchronous_update_at_original_history_balance() -> Result<()> {
     assert!(
         matches!(patch.submit(&t), Err(EngineError::ReservationRejected(ref e)) if e.dimension=="accepted bytes" && e.required==admit_bytes)
     );
-    assert_eq!(t.progress()?.ingested(), receipt.revision());
+    assert_eq!(t.watermarks()?.committed(), receipt.commit_point());
     drop(short);
     let accepted = t.hold_accepted_for_test(admit_bytes);
     let history = t.hold_retained_for_test(limit - 7_124_320);
-    let ticket = patch.submit(&t)?;
-    let id = ticket.operation_id().clone();
-    let receipt = ticket.wait().await?;
+    let observer = patch.submit(&t)?;
+    let id = observer.operation_id().clone();
+    let receipt = observer.wait().await?;
     assert_eq!(receipt.original.affected_rows, 12);
-    t.await_queryable(receipt.revision()).await?;
-    assert_eq!(t.progress()?.ingested(), receipt.revision());
+    t.await_indexed(receipt.commit_point()).await?;
+    assert_eq!(t.watermarks()?.committed(), receipt.commit_point());
     drop(accepted);
     drop(history);
     assert!(db.close().await?.unresolved_operation.is_none());
@@ -326,7 +326,7 @@ async fn synchronous_update_at_original_history_balance() -> Result<()> {
         recovered.resolve_operation(id).await?.state,
         OperationState::Committed(_)
     ));
-    assert_eq!(recovered.progress()?.ingested(), receipt.revision());
+    assert_eq!(recovered.watermarks()?.committed(), receipt.commit_point());
     reopened.close().await?;
     Ok(())
 }
@@ -361,7 +361,7 @@ async fn synchronous_update_checks_both_retained_balances() -> Result<()> {
         let own_bytes = history - balance;
         let own = table.hold_retained_for_test(own_bytes);
         let foreign = (!local).then(|| other.hold_retained_for_test(global - balance - own_bytes));
-        let before = table.progress()?;
+        let before = table.watermarks()?;
         if balance < bound {
             let Err(EngineError::ReservationRejected(e)) = patch.submit(&table) else {
                 panic!("expected synchronous rejection")
@@ -370,13 +370,13 @@ async fn synchronous_update_checks_both_retained_balances() -> Result<()> {
                 (e.required, e.available, e.history.is_some()),
                 (bound, balance, local)
             );
-            assert_eq!(table.progress()?.ingested(), before.ingested());
-            assert_eq!(table.progress()?.queryable(), before.queryable());
+            assert_eq!(table.watermarks()?.committed(), before.committed());
+            assert_eq!(table.watermarks()?.indexed(), before.indexed());
             assert_eq!(table.golden_retained_bytes(), own_bytes);
         } else {
             let receipt = patch.submit(&table)?.wait().await?;
             assert_eq!(receipt.original.affected_rows, 0);
-            table.await_queryable(receipt.revision()).await?;
+            table.await_indexed(receipt.commit_point()).await?;
         }
         drop(foreign);
         drop(own);
@@ -458,7 +458,7 @@ async fn readings_stage_c_writes_commit_within_retained_budget() -> Result<()> {
     };
     let receipt = init_put.submit(&table)?.wait().await?;
     assert_eq!(receipt.original.affected_rows, 10);
-    reference.apply(Table::Readings, receipt.revision().revision, &init_put);
+    reference.apply(Table::Readings, receipt.commit_point().csn, &init_put);
     super::checkpoint(&table).await?;
     assert_eq!(table.golden_retained_bytes(), 0);
     let schema = oracle::schema(&table, Table::Readings).await?;
@@ -473,8 +473,8 @@ async fn readings_stage_c_writes_commit_within_retained_budget() -> Result<()> {
     };
     let receipt = put_four.submit(&table)?.wait().await?;
     assert_eq!(receipt.original.affected_rows, 4);
-    reference.apply(Table::Readings, receipt.revision().revision, &put_four);
-    table.await_queryable(receipt.revision()).await?;
+    reference.apply(Table::Readings, receipt.commit_point().csn, &put_four);
+    table.await_indexed(receipt.commit_point()).await?;
     drop(held);
     super::checkpoint(&table).await?;
     assert_eq!(table.golden_retained_bytes(), 0);
@@ -491,15 +491,15 @@ async fn readings_stage_c_writes_commit_within_retained_budget() -> Result<()> {
     .project(model::Kind::Update, &["id", "name", "value"]);
     let receipt = update_thirteen.submit(&table)?.wait().await?;
     assert_eq!(receipt.original.affected_rows, 13);
-    let final_revision = receipt.revision().revision;
-    reference.apply(Table::Readings, final_revision, &update_thirteen);
-    table.await_queryable(receipt.revision()).await?;
+    let final_csn = receipt.commit_point().csn;
+    reference.apply(Table::Readings, final_csn, &update_thirteen);
+    table.await_indexed(receipt.commit_point()).await?;
     drop(held);
 
     let request = QueryRequest::new("SELECT * FROM readings ORDER BY id");
     let (actual, error) = oracle::actual(&table, request.clone()).await;
     assert!(error.is_none(), "{error:?}");
-    let context = oracle::context(Table::Readings, schema, &reference.at(final_revision))?;
+    let context = oracle::context(Table::Readings, schema, &reference.at(final_csn))?;
     assert_eq!(actual, oracle::expected(&context, &request).await?);
 
     let view = table.read_view()?;
@@ -538,19 +538,19 @@ async fn ledger_realtime_aggregate_admits_unindexed_increment() -> Result<()> {
                 continue;
             }
             let receipt = operation.submit(&table)?.wait().await?;
-            reference.apply(Table::Ledger, receipt.revision().revision, &operation);
+            reference.apply(Table::Ledger, receipt.commit_point().csn, &operation);
         }
         if phase == 0 {
-            table.await_queryable(table.progress()?.ingested()).await?;
+            table.await_indexed(table.watermarks()?.committed()).await?;
         }
     }
 
-    let progress = table.progress()?;
+    let progress = table.watermarks()?;
     assert_eq!(
         (
-            progress.ingested().revision,
-            progress.queryable().revision,
-            progress.checkpoint().revision,
+            progress.committed().csn,
+            progress.indexed().csn,
+            progress.checkpointed().csn,
         ),
         (95, 61, 0)
     );
@@ -587,7 +587,7 @@ async fn ledger_realtime_aggregate_admits_unindexed_increment() -> Result<()> {
     );
 
     table.release_index_builds();
-    table.await_queryable(progress.ingested()).await?;
+    table.await_indexed(progress.committed()).await?;
     assert!(db.close().await?.unresolved_operation.is_none());
     Ok(())
 }

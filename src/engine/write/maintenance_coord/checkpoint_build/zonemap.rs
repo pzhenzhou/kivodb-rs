@@ -22,11 +22,12 @@ impl<S: DataObjects + 'static> Ready<S> {
     ) -> Result<Arc<zonemap::Snapshot>, EngineError> {
         let layout = zonemap::Layout::new(
             &previous.identity.table_id,
-            &previous.identity.history_epoch,
+            &previous.identity.history_id,
             metadata::statistics_schema(self.view.schema()),
             previous.format.layout().bloom_keys().to_vec(),
         )
-        .map_err(format_error)?;
+        .map_err(format_error)?
+        .for_table(self.view.schema().clone());
         let empty = zonemap::Directory::new(Vec::new()).map_err(format_error)?;
         let directory = previous
             .files
@@ -56,7 +57,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 })
                 .collect::<std::collections::HashSet<_>>();
             let references = std::iter::once(&previous.index)
-                .chain(std::iter::once(&previous.deletions))
+                .chain(self.ordinal.is_none().then_some(&previous.deletions))
                 .chain(
                     previous
                         .directory
@@ -122,7 +123,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         for object in [entry.file.data(), entry.file.metadata(), &entry.sparse] {
                             children.push(references::identity(object)?);
                         }
-                        for bloom in entry.blooms.values().chain(entry.overrides.objects()) {
+                        for bloom in entry.blooms.values().chain(entry.patches.objects()) {
                             children.push(references::identity(bloom)?);
                         }
                     }
@@ -171,21 +172,31 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .map(|shard| references::identity(&shard.object))
                 .collect::<Result<Vec<_>, _>>()?,
         )?;
-        let roots_vec = roots.values().cloned().collect::<Vec<_>>();
-        let bytes = zonemap::deletions(&layout, &roots_vec, caps).map_err(format_error)?;
-        let deletions = self
-            .object(state, "deletions", ObjectKind::FileMetadata, bytes, caps)
-            .await?;
-        let mut children = Vec::new();
-        for root in &roots_vec {
-            if let crate::storage::analytics::SelectionMode::Flat(object) = root.mode() {
-                children.push(references::identity(object)?);
+        let deletions = if self.ordinal.is_some() {
+            previous
+                .files
+                .as_ref()
+                .ok_or_else(|| corrupt("ordinal deletion root"))?
+                .deletions
+                .clone()
+        } else {
+            let roots_vec = roots.values().cloned().collect::<Vec<_>>();
+            let bytes = zonemap::deletions(&layout, &roots_vec, caps).map_err(format_error)?;
+            let deletions = self
+                .object(state, "deletions", ObjectKind::FileMetadata, bytes, caps)
+                .await?;
+            let mut children = Vec::new();
+            for root in &roots_vec {
+                if let crate::storage::analytics::SelectionMode::Flat(object) = root.mode() {
+                    children.push(references::identity(object)?);
+                }
             }
-        }
-        self.output.confirmed(
-            references::identity(&deletions)?,
-            references::unique(children)?,
-        )?;
+            self.output.confirmed(
+                references::identity(&deletions)?,
+                references::unique(children)?,
+            )?;
+            deletions
+        };
         let memory_bytes = directory.lookup_bytes() as u64
             + roots
                 .iter()

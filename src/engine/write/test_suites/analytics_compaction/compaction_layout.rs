@@ -6,7 +6,7 @@ use tokio::{task, time};
 
 use super::super::{analytics_tests, publication_tests};
 use super::*;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::catalog::{AnalyticsSpec, TableSpec};
 use crate::checkpoint;
 use crate::checkpoint::build::{Directory, Input};
@@ -14,7 +14,7 @@ use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::domain::error::EngineError;
 use crate::resources::Retained;
-use crate::wal::{LogIdentity, SchemaDefinition};
+use crate::wal::{SchemaDefinition, TableHistory};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
@@ -23,7 +23,7 @@ async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
     let (_service, table, _objects, reader) = setup(&config).await;
     for values in [vec![1, 100], vec![150], vec![201, 300], vec![1, 300]] {
         let result = table.put(batch(values)).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -122,24 +122,24 @@ async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_poten
     let files = fixture_files(&reader, snapshot.clone()).await;
     let entries: Vec<_> = files
         .iter()
-        .map(|file| crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap())
+        .map(|file| {
+            let entry = crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap();
+            entry
+                .closing
+                .set(crate::storage::analytics::file_write::ClosingReason::EarlyFlush)
+                .unwrap();
+            entry
+        })
         .collect();
     let selected: Vec<_> = entries
         .iter()
         .filter(|entry| inputs.contains(&entry.key))
         .cloned()
         .collect();
-    let candidate = select::evaluate(
-        selected,
-        &entries,
-        &config.compaction,
-        4,
-        false,
-        &select::references(&entries, 32),
-    )
-    .unwrap()
-    .candidate()
-    .unwrap();
+    let candidate = select::evaluate(selected, &entries, &config.compaction, 4, false)
+        .unwrap()
+        .candidate()
+        .unwrap();
     assert_eq!(candidate.estimated.len(), 2);
     assert!(candidate.cuts.is_empty());
     table
@@ -188,8 +188,9 @@ async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_poten
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
     config.compaction.target_rows = 8;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (service, table, _objects, reader) = setup(&config).await;
@@ -232,7 +233,13 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
     actual.rows_per_file = 4; // Force an encoding split that the estimate did not predict.
     let input = Input::IndexedView(view);
     let result = backend
-        .compact(input, local, actual, Some(readers.clone()))
+        .compact(
+            input,
+            local,
+            actual,
+            Some(readers.clone()),
+            &mut checkpoint::compaction::AttemptStage::Admission,
+        )
         .await;
     let failure = match result {
         Err(failure) => failure,
@@ -321,17 +328,10 @@ async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
                 snapshot.generation
             );
         } else {
-            let plan = select::evaluate(
-                vec![input],
-                &entries,
-                &config.compaction,
-                4,
-                false,
-                &select::references(&entries, 32),
-            )
-            .unwrap()
-            .candidate()
-            .unwrap();
+            let plan = select::evaluate(vec![input], &entries, &config.compaction, 4, false)
+                .unwrap()
+                .candidate()
+                .unwrap();
             let report = fixed_compaction(&table, plan).await;
             let evidence = report.compaction.unwrap();
             assert_eq!(
@@ -353,7 +353,7 @@ async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
 async fn analytics_compaction_outputs_never_cross_protected_gap() {
     use crate::checkpoint::compaction::select;
     let directory = tempfile::tempdir().unwrap();
-    let mut config = publication_tests::configured(&directory);
+    let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.target_rows = 8;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
@@ -371,7 +371,14 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
     let files = fixture_files(&reader, snapshot.clone()).await;
     let entries: Vec<_> = files
         .iter()
-        .map(|file| crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap())
+        .map(|file| {
+            let entry = crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap();
+            entry
+                .closing
+                .set(crate::storage::analytics::file_write::ClosingReason::EarlyFlush)
+                .unwrap();
+            entry
+        })
         .collect();
     let middle = entries[2].clone();
     let inputs = entries
@@ -379,17 +386,10 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
         .filter(|file| file.key != middle.key)
         .cloned()
         .collect();
-    let plan = select::evaluate(
-        inputs,
-        &entries,
-        &config.compaction,
-        4,
-        false,
-        &select::references(&entries, 32),
-    )
-    .unwrap()
-    .candidate()
-    .unwrap();
+    let plan = select::evaluate(inputs, &entries, &config.compaction, 4, false)
+        .unwrap()
+        .candidate()
+        .unwrap();
     assert_eq!(plan.protected.len(), 1);
     let gap = plan.protected[0].clone();
     table
@@ -424,7 +424,12 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
+    config.compaction.fan_in = 3;
     config.compaction.target_rows = 24576;
+    // Keep the 8,192-row pieces premature under the producer's own limits.
+    config.checkpoint.rows_per_file = 24576;
+    // Relocating 24,576 keys costs more than the smaller packing fixtures.
+    config.compaction.reference_ranges = 8192;
     config.compaction.memory_bytes = 128 << 20;
     // The existing Q admission model reserves worst-case tree copies for one
     // 8192-row revision. These are quota ceilings, not measured allocations.
@@ -447,9 +452,9 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
     });
     let definition = Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "partitioned".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             &Default::default(),
         )
@@ -496,6 +501,7 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
     compaction_flush_values(&table, (16384..24576).collect()).await;
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
     let files = fixture_files(&reader, snapshot.clone()).await;
+    let plan = super::fixtures::three_file_plan(&table, &files);
     assert_eq!(files.len(), 3);
     table
         .bind_analytics_compaction(Readers {
@@ -504,14 +510,8 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
         })
         .await
         .unwrap();
-    let evidence = table
-        .request_compaction()
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-        .compaction
-        .unwrap();
+    let evidence = fixed_compaction(&table, plan).await.compaction.unwrap();
+    assert_eq!(evidence.input_files, 3);
     assert_eq!(evidence.output_files, 1);
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
@@ -555,6 +555,6 @@ async fn analytics_compaction_unserviceable_fanout_is_health_not_put_admission()
     assert_eq!(health.max_fanout, 2);
     assert!(health.fanout_warning && health.unserviceable);
     let accepted = table.put(batch(vec![5000])).await.unwrap();
-    table.await_queryable(accepted.revision()).await.unwrap();
+    table.await_indexed(accepted.commit_point()).await.unwrap();
     table.close().await.unwrap();
 }

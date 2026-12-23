@@ -10,7 +10,7 @@ use super::index_tests::WorkspaceBarrier;
 use super::publication_tests::{Memory, configured, create_table};
 use super::query_tests::indexed;
 use super::tests::{batch, until};
-use crate::api::{QueryableTracker, Reader, RecordCursor, Writer};
+use crate::api::{IndexTracker, Reader, RecordCursor, Writer};
 use crate::database::Database;
 use crate::query::QueryCursor;
 
@@ -50,8 +50,8 @@ async fn captured_index_completes_during_publication() {
         .await
         .unwrap();
     let table = create_table(&db, "handoff").await;
-    let first = table.put(batch(vec![1, 2])).await.unwrap().revision();
-    table.await_queryable(first.clone()).await.unwrap();
+    let first = table.put(batch(vec![1, 2])).await.unwrap().commit_point();
+    table.await_indexed(first.clone()).await.unwrap();
     let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
     let query = indexed("SELECT id, variant_to_json(value) FROM handoff ORDER BY id");
     let old = table.query(query.clone()).await.unwrap();
@@ -61,27 +61,27 @@ async fn captured_index_completes_during_publication() {
         captured,
         release: held,
     });
-    let second = table.put(batch(vec![2, 3])).await.unwrap().revision();
+    let second = table.put(batch(vec![2, 3])).await.unwrap().commit_point();
     time::timeout(Duration::from_secs(5), reached)
         .await
         .unwrap()
         .unwrap();
-    let ticket = table.publish_checkpoint().unwrap();
-    assert_eq!(Some(&ticket.publication_id), ready.publication.as_ref());
+    let observer = table.publish_checkpoint().unwrap();
+    assert_eq!(Some(&observer.publication_id), ready.publication.as_ref());
     let service = &table.inner.service;
-    let installed = time::timeout(Duration::from_secs(5), ticket.wait())
+    let installed = time::timeout(Duration::from_secs(5), observer.wait())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(installed, first);
     assert!(!*table.inner.index_idle.borrow());
-    assert_eq!(table.progress().unwrap().queryable(), first);
+    assert_eq!(table.watermarks().unwrap().indexed(), first);
     check_installed(&table, ready.publication.as_ref());
     release.send(()).unwrap();
-    table.await_queryable(second.clone()).await.unwrap();
-    let p = table.progress().unwrap();
+    table.await_indexed(second.clone()).await.unwrap();
+    let p = table.watermarks().unwrap();
     assert_eq!(
-        (p.checkpoint(), p.queryable(), p.ingested()),
+        (p.checkpointed(), p.indexed(), p.committed()),
         (first, second.clone(), second)
     );
     check_rows(old, &[1, 2]).await;
@@ -98,15 +98,15 @@ async fn captured_index_completes_during_publication() {
     );
     println!(
         "original publication installed; C/Q/I={}/{}/{}; old and new rows verified; close={close:?}",
-        p.checkpoint().revision,
-        p.queryable().revision,
-        p.ingested().revision
+        p.checkpointed().csn,
+        p.indexed().csn,
+        p.committed().csn
     );
 }
 
 // A compaction and a checkpoint of different histories share one handoff slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
+async fn physical_compaction_leaves_handoff_for_advancing_checkpoint() {
     use std::sync::atomic::Ordering;
 
     use super::analytics_checkpoint_tests::compaction_flush_values;
@@ -123,8 +123,8 @@ async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
     let b = create_table(&db, "publish").await;
     compaction_flush_values(&a, vec![1, 2]).await;
     compaction_flush_values(&a, vec![2, 3]).await;
-    let first = b.put(batch(vec![7])).await.unwrap().revision();
-    b.await_queryable(first.clone()).await.unwrap();
+    let first = b.put(batch(vec![7])).await.unwrap().commit_point();
+    b.await_indexed(first.clone()).await.unwrap();
     let checkpoint = b.request_checkpoint().unwrap().wait().await.unwrap();
     a.set_compaction_enabled(true).unwrap();
     let compact = a.request_compaction().unwrap().wait().await.unwrap();
@@ -139,21 +139,21 @@ async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
     assert_eq!(Some(&holder.publication_id), compact.publication.as_ref());
     until(|| a.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let pool = &a.inner.service.handoff_workspace;
-    assert_eq!(pool.available_bytes().unwrap(), 0);
+    assert!(pool.available_bytes().unwrap() > 0);
     let waiter = b.publish_checkpoint().unwrap();
     assert_eq!(
         Some(&waiter.publication_id),
         checkpoint.publication.as_ref()
     );
-    until(|| pool.waiting_borrows() == 1).await;
-    drop(waiter.clone());
-    let next = b.put(batch(vec![8])).await.unwrap().revision();
-    time::timeout(Duration::from_secs(5), b.await_queryable(next.clone()))
+    assert_eq!(waiter.wait().await.unwrap(), first);
+    assert_eq!(pool.waiting_borrows(), 0);
+    let next = b.put(batch(vec![8])).await.unwrap().commit_point();
+    time::timeout(Duration::from_secs(5), b.await_indexed(next.clone()))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(b.progress().unwrap().checkpoint().revision, 0);
-    assert_eq!(pool.available_bytes().unwrap(), 0);
+    assert_eq!(b.watermarks().unwrap().checkpointed(), first);
+    assert!(pool.available_bytes().unwrap() > 0);
     a.inner.publication_hooks.release.notify_one();
     assert_eq!(holder.wait().await.unwrap(), compact.target);
     check_installed(&a, compact.publication.as_ref());
@@ -161,11 +161,11 @@ async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
         a.read_view().unwrap().directories().unwrap().generation,
         generation + 1
     );
-    assert_eq!(waiter.wait().await.unwrap(), first);
+
     check_installed(&b, checkpoint.publication.as_ref());
-    let p = b.progress().unwrap();
+    let p = b.watermarks().unwrap();
     assert_eq!(
-        (p.checkpoint(), p.queryable(), p.ingested()),
+        (p.checkpointed(), p.indexed(), p.committed()),
         (first, next.clone(), next)
     );
     check_rows(old, &[1, 2, 3]).await;
@@ -193,10 +193,10 @@ async fn compaction_and_checkpoint_share_handoff_without_blocking_index() {
         bytes
     );
     println!(
-        "shared publications {:?} and {:?}; compaction C={} generation {}->{}; second Q advanced with handoff full; pools restored to {bytes}; close={close:?}",
+        "shared publications {:?} and {:?}; compaction C={} generation {}->{}; second C advanced before physical publication; pools restored to {bytes}; close={close:?}",
         compact.publication,
         checkpoint.publication,
-        compact.target.revision,
+        compact.target.csn,
         generation,
         generation + 1
     );
@@ -213,8 +213,8 @@ async fn full_handoff_expires_before_index_pause() {
         .await
         .unwrap();
     let table = create_table(&db, "deadline").await;
-    let put = table.put(batch(vec![1])).await.unwrap().revision();
-    table.await_queryable(put).await.unwrap();
+    let put = table.put(batch(vec![1])).await.unwrap().commit_point();
+    table.await_indexed(put).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     let service = &table.inner.service;
     let bytes = service.config.write.index_workspace_bytes;
@@ -246,7 +246,7 @@ async fn full_handoff_expires_before_index_pause() {
             .pause
             .is_none()
     );
-    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
     drop(occupied);
     assert_eq!(service.handoff_workspace.available_bytes().unwrap(), bytes);
     table.discard_local_checkpoint().await.unwrap();
@@ -273,12 +273,16 @@ async fn directory_workspace_does_not_block_foreground_indexing() {
     let occupied = service.directory_workspace.try_borrow(dir_bytes).unwrap();
     assert_eq!(service.directory_workspace.available_bytes().unwrap(), 0);
     assert_eq!(service.q_workspace.available_bytes().unwrap(), q_bytes);
-    let rev = table.put(batch(vec![1, 2, 3])).await.unwrap().revision();
-    time::timeout(Duration::from_secs(5), table.await_queryable(rev.clone()))
+    let rev = table
+        .put(batch(vec![1, 2, 3]))
+        .await
+        .unwrap()
+        .commit_point();
+    time::timeout(Duration::from_secs(5), table.await_indexed(rev.clone()))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(table.progress().unwrap().queryable(), rev);
+    assert_eq!(table.watermarks().unwrap().indexed(), rev);
     assert_eq!(service.q_workspace.available_bytes().unwrap(), q_bytes);
     drop(occupied);
     assert_eq!(
@@ -301,8 +305,8 @@ async fn exact_lookup_completes_while_exact_work_held() {
         .await
         .unwrap();
     let table = create_table(&db, "exact_iso").await;
-    let first = table.put(batch(vec![1, 2])).await.unwrap().revision();
-    table.await_queryable(first).await.unwrap();
+    let first = table.put(batch(vec![1, 2])).await.unwrap().commit_point();
+    table.await_indexed(first).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     // Hold exact_work as checkpoint directory construction/installation does.
@@ -314,15 +318,12 @@ async fn exact_lookup_completes_while_exact_work_held() {
         .acquire_owned()
         .await
         .unwrap();
-    let second = table.put(batch(vec![1, 3])).await.unwrap().revision();
-    time::timeout(
-        Duration::from_secs(2),
-        table.await_queryable(second.clone()),
-    )
-    .await
-    .expect("foreground index exact lookup must not block on exact_work")
-    .unwrap();
-    assert_eq!(table.progress().unwrap().queryable(), second);
+    let second = table.put(batch(vec![1, 3])).await.unwrap().commit_point();
+    time::timeout(Duration::from_secs(2), table.await_indexed(second.clone()))
+        .await
+        .expect("foreground index exact lookup must not block on exact_work")
+        .unwrap();
+    assert_eq!(table.watermarks().unwrap().indexed(), second);
     drop(occupied);
     let close = time::timeout(Duration::from_secs(5), db.close())
         .await
@@ -341,16 +342,20 @@ async fn catch_up_shares_winners_and_revalidates_overwrites_deletes_and_reinsert
         .await
         .unwrap();
     let table = create_table(&db, "handoff").await;
-    let base = table.put(batch(vec![1, 2, 3])).await.unwrap().revision();
-    table.await_queryable(base.clone()).await.unwrap();
+    let base = table
+        .put(batch(vec![1, 2, 3]))
+        .await
+        .unwrap()
+        .commit_point();
+    table.await_indexed(base.clone()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.put(batch(vec![1, 4, 5])).await.unwrap();
     let keys = |ids| Delete::new(batch(ids).records.project(&[0]).unwrap());
-    let pre = table.delete(keys(vec![2])).await.unwrap().revision();
-    table.await_queryable(pre.clone()).await.unwrap();
+    let pre = table.delete(keys(vec![2])).await.unwrap().commit_point();
+    table.await_indexed(pre.clone()).await.unwrap();
     let hooks = &table.inner.publication_hooks;
     hooks.arm(crate::api::CheckpointPhase::Install);
-    let ticket = table.publish_checkpoint().unwrap();
+    let observer = table.publish_checkpoint().unwrap();
     until(|| hooks.entered.load(std::sync::atomic::Ordering::Acquire)).await;
     let query = indexed("SELECT id, variant_to_json(value) FROM handoff ORDER BY id");
     let pinned = table.query(query.clone()).await.unwrap();
@@ -363,29 +368,29 @@ async fn catch_up_shares_winners_and_revalidates_overwrites_deletes_and_reinsert
     table.delete(keys(vec![1, 4, 5])).await.unwrap();
     table.put(batch(vec![3, 1, 7])).await.unwrap();
     table.delete(keys(vec![7])).await.unwrap();
-    let end = table.delete(keys(vec![9999])).await.unwrap().revision();
-    table.await_queryable(end.clone()).await.unwrap();
+    let end = table.delete(keys(vec![9999])).await.unwrap().commit_point();
+    table.await_indexed(end.clone()).await.unwrap();
 
     let view = table.read_view().unwrap();
-    let oracle = view.roots().rebase_survivors(base.revision);
+    let oracle = view.roots().rebase_survivors(base.csn);
     hooks.release.notify_one();
-    assert_eq!(ticket.wait().await.unwrap(), base);
+    assert_eq!(observer.wait().await.unwrap(), base);
     let new_view = table.read_view().unwrap();
     let roots = new_view.roots();
-    assert!(table.checkpoint_sample().local.slices >= end.revision - pre.revision);
-    assert_eq!(roots.estimated_bytes, oracle.estimated_bytes);
-    assert_eq!(roots.primary().len(), oracle.primary().len());
-    for (key, expected) in oracle.primary() {
-        assert!(Arc::ptr_eq(roots.primary().get(key).unwrap(), expected));
+    assert!(table.checkpoint_sample().local.slices >= end.csn - pre.csn);
+    assert_eq!(roots.estimated_bytes(), oracle.estimated_bytes());
+    assert_eq!(roots.winners().len(), oracle.winners().len());
+    for (key, expected) in oracle.winners() {
+        assert!(Arc::ptr_eq(roots.winner(key.as_bytes()).unwrap(), expected));
     }
-    assert_eq!(roots.live().len(), oracle.live().len());
-    for (id, expected) in oracle.live() {
-        assert!(Arc::ptr_eq(roots.live().get(id).unwrap(), expected));
+    assert_eq!(roots.live_pages().len(), oracle.live_pages().len());
+    for (id, expected) in oracle.live_pages() {
+        assert!(Arc::ptr_eq(roots.live_page(id).unwrap(), expected));
     }
     drop((new_view, oracle, view));
-    let p = table.progress().unwrap();
+    let p = table.watermarks().unwrap();
     assert_eq!(
-        (p.checkpoint(), p.queryable(), p.ingested()),
+        (p.checkpointed(), p.indexed(), p.committed()),
         (base, end.clone(), end)
     );
     check_rows(pinned, &[1, 3, 4, 5]).await;

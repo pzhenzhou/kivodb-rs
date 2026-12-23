@@ -1,12 +1,15 @@
 //! Verified byte delivery. Flights owns requests; foyer owns resident entries.
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use datafusion::execution::memory_pool::MemoryReservation;
+use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBuffer};
+use vortex::error::{VortexResult, vortex_err};
 use vortex::file::Footer;
-use vortex::layout::segments::SegmentId;
+use vortex::layout::segments::{SegmentCache, SegmentFuture, SegmentId, SegmentSource};
 
 use super::store::{CacheValue, StoreKey};
 use super::verified::VerifiedBytes;
@@ -15,6 +18,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::objects::QueryReads;
 use crate::storage::analytics::ObjectRef;
+use crate::storage::segment_checksum;
 
 impl ReadCache {
     /// Maintenance owns its workspace. A miss never starts a query cache load.
@@ -250,5 +254,140 @@ impl vortex::io::VortexReadAt for CopyingReadAt {
                 slice, alignment,
             )))
         })
+    }
+}
+
+/// Installed on the initial open only. A refused reservation just loses a hint.
+pub(in crate::query) struct InitialSegments {
+    buffers: Mutex<Vec<(SegmentId, ByteBuffer)>>,
+    charge: MemoryReservation,
+}
+
+impl InitialSegments {
+    pub(in crate::query) fn new(charge: MemoryReservation) -> Self {
+        Self {
+            buffers: Mutex::default(),
+            charge,
+        }
+    }
+
+    fn take(&self) -> VortexResult<Vec<(SegmentId, ByteBuffer)>> {
+        let mut buffers = self
+            .buffers
+            .lock()
+            .map_err(|_| vortex_err!("initial segments poisoned"))?;
+        Ok(std::mem::take(&mut *buffers))
+    }
+}
+
+impl ReadCache {
+    pub(in crate::query) fn admit_initial(
+        &self,
+        initial: &InitialSegments,
+        object: &ObjectRef,
+        footer: &Footer,
+        checksums: &[u32],
+        reads: &QueryReads,
+    ) -> VortexResult<()> {
+        // A single block cannot benefit from block pruning. Keep payload
+        // admission demand-driven for these files and small patch objects.
+        if footer.layout().row_count() <= super::BLOCK_ROWS as u64 {
+            return Ok(());
+        }
+        let buffers = initial.take()?;
+        for (segment, bytes) in buffers {
+            let index = *segment as usize;
+            let Some(spec) = footer.segment_map().get(index) else {
+                continue;
+            };
+            let Some(&expected) = checksums.get(index) else {
+                continue;
+            };
+            if bytes.len() != spec.length as usize {
+                continue;
+            }
+            let key = CacheKey::Segment { object, segment }.stored();
+            if !self.store.can_admit_bytes(&key, bytes.len()) {
+                continue;
+            }
+            self.record_crc(reads.registration.read_owner(), bytes.len());
+            if segment_checksum::verify_segment(bytes.as_slice(), expected) {
+                self.admit_verified(key, bytes.as_slice(), spec.alignment);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SegmentCache for InitialSegments {
+    fn get<'a, 'b>(&'a self, _: SegmentId) -> BoxFuture<'b, VortexResult<Option<ByteBuffer>>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn put<'a, 'b>(&'a self, id: SegmentId, buffer: ByteBuffer) -> BoxFuture<'b, VortexResult<()>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(async move {
+            if self
+                .charge
+                .try_grow(buffer.len().saturating_add(256))
+                .is_ok()
+            {
+                self.buffers
+                    .lock()
+                    .map_err(|_| vortex_err!("initial segments poisoned"))?
+                    .push((id, buffer));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Never start a flight, disk read or origin request for a pruning hint.
+pub(in crate::query) struct ResidentSegments {
+    pub cache: Arc<ReadCache>,
+    pub object: Arc<ObjectRef>,
+    pub footer: Footer,
+    pub reads: QueryReads,
+}
+
+impl SegmentSource for ResidentSegments {
+    fn request(&self, segment: SegmentId) -> SegmentFuture {
+        let bytes = self
+            .footer
+            .segment_map()
+            .get(*segment as usize)
+            .and_then(|spec| {
+                self.cache
+                    .resident_segment(&self.object, segment, spec, &self.reads)
+            });
+        Box::pin(async move {
+            bytes
+                .map(BufferHandle::new_host)
+                .ok_or_else(|| vortex_err!("pruning segment unavailable"))
+        })
+    }
+}
+
+impl ReadCache {
+    fn resident_segment(
+        &self,
+        object: &ObjectRef,
+        segment: SegmentId,
+        spec: &vortex::file::SegmentSpec,
+        reads: &QueryReads,
+    ) -> Option<ByteBuffer> {
+        let key = CacheKey::Segment { object, segment }.stored();
+        let CacheValue::Verified(value) = self.store.memory(&key)? else {
+            return None;
+        };
+        let bytes = value.borrow(reads.registration.memory()).ok()?;
+        (bytes.len() == spec.length as usize).then(|| bytes.aligned(spec.alignment))
     }
 }

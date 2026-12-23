@@ -50,16 +50,16 @@ use std::collections::BTreeMap;
 use super::budget::ExactResources;
 use super::directory::BbtreeDirectory;
 use crate::common::config::ExactConfig;
-use crate::common::identity::{LogIdentity, VersionStamp};
+use crate::common::identity::{CommitSeq, MutationStamp, TableHistory};
 use crate::directory::{ExactDirectory, ExactLocation, ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::key::EncodedKey;
 use crate::format::page::FileKey;
 
-pub(super) fn history(table: usize) -> LogIdentity {
-    LogIdentity {
+pub(super) fn history(table: usize) -> TableHistory {
+    TableHistory {
         table_id: format!("t{table}"),
-        history_epoch: "h".into(),
+        history_id: "h".into(),
     }
 }
 pub(super) fn key(number: u64, width: usize) -> EncodedKey {
@@ -67,13 +67,13 @@ pub(super) fn key(number: u64, width: usize) -> EncodedKey {
     bytes[width - 8..].copy_from_slice(&number.to_be_bytes());
     EncodedKey::from_record(&bytes).unwrap()
 }
-pub(super) fn location(revision: u64, ordinal: u64) -> ExactLocation {
+pub(super) fn location(csn: CommitSeq, ordinal: u64) -> ExactLocation {
     ExactLocation {
-        stamp: VersionStamp {
-            revision,
+        stamp: MutationStamp {
+            csn,
             mutation_ordinal: ordinal,
         },
-        file: FileKey::new(vec![1], format!("file-{revision}")).unwrap(),
+        file: FileKey::new(vec![1], format!("file-{csn}")).unwrap(),
         ordinal,
     }
 }

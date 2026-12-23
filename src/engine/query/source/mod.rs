@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -34,8 +34,8 @@ use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
 use vortex::session::VortexSession;
 use vortex_datafusion::v2::VortexDataSource;
 
-mod assigned;
-use assigned::columns;
+mod patches;
+use patches::columns;
 pub(super) mod conform;
 #[cfg(test)]
 mod conform_tests;
@@ -48,10 +48,12 @@ pub(in crate::query) mod predicate;
 #[cfg(test)]
 mod predicate_tests;
 mod pushdown;
+#[path = "decoded/sizing.rs"]
+mod sizing;
 pub(super) use pushdown::Pushdown;
 
 use super::access::{FileProjection, ProjectionSlot};
-use super::cache::{CachedFooter, FileDeletions, FileSegments, ReadCache};
+use super::cache::{CachedFooter, FileDeletions, FileSegments, InitialSegments, ReadCache};
 use super::dynamic::extract::{self as dynamic_extract, ColumnExtraction, VirtualDynamicColumn};
 use super::error::{from_datafusion, from_vortex, to_datafusion};
 mod executor;
@@ -66,17 +68,22 @@ use crate::storage::segment_checksum;
 /// at multiples of 8192 rows, and a default file has at most 16384 rows.
 const TASK_SPLITS: usize = 2;
 
-/// Schema inference retains only the default Arrow plugins. The temporary
-/// Vortex session, including its runtime, never escapes initialization.
+/// The metadata reader needs array kernels and codecs only. It cannot spawn
+/// work, open files or retain a query's executor across requests.
 pub(super) struct SchemaInference {
     arrow: ArrowSession,
+    metadata: VortexSession,
 }
 
 impl Default for SchemaInference {
     fn default() -> Self {
         let defaults = VortexSession::default();
+        let metadata = vortex::array::array_session();
+        vortex::arrow::initialize(&metadata);
+        vortex::file::register_default_encodings(&metadata);
         Self {
             arrow: defaults.arrow().clone(),
+            metadata,
         }
     }
 }
@@ -109,11 +116,26 @@ pub(super) struct FileScan {
 }
 
 #[derive(Default)]
+struct ObjectInput {
+    cached: OnceCell<Arc<CachedFooter>>,
+    opened: OnceLock<()>,
+}
+
+#[derive(Default)]
+struct PatchInput {
+    footer: ObjectInput,
+    input: OnceCell<VortexFile>,
+}
+
+#[derive(Default)]
 struct FileFooters {
-    base: OnceCell<Arc<CachedFooter>>,
-    fixed: OnceCell<Arc<CachedFooter>>,
+    executed: OnceLock<()>,
+    packs: std::sync::OnceLock<Box<[PatchInput]>>,
+    base: ObjectInput,
+    fixed: ObjectInput,
     fixed_input: OnceCell<VortexFile>,
-    dynamic: OnceCell<Arc<CachedFooter>>,
+    dynamic: ObjectInput,
+    sparse: OnceCell<Arc<columns::SparseInput>>,
 }
 
 struct PreparedRows {
@@ -125,6 +147,12 @@ struct PreparedRows {
 }
 
 impl FileScan {
+    pub(super) fn start(&self, reads: &QueryReads) {
+        reads
+            .registration
+            .record_base_task(self.footers.executed.set(()).is_ok());
+    }
+
     pub(super) fn new(visibility: FileVisibility) -> Self {
         Self {
             visibility,
@@ -145,6 +173,10 @@ impl BaseScan {
         filter: &Arc<filter::ScanFilter>,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, EngineError> {
+        let options = ScanOptions {
+            fetch: options.fetch.filter(|_| !filter.has_residual),
+            ..options
+        };
         let output = options.output;
         if options.fetch == Some(0) {
             return Ok(empty(output));
@@ -259,7 +291,14 @@ impl BaseScan {
         if let Some(cache) = self.cache.decoded_for(options.output) {
             let filter = Arc::new(filter::ScanFilter::default());
             if let Some(stream) = self
-                .decoded(cache, file, &(first..end), &options, &filter, Some(&sorted))
+                .decoded(
+                    cache,
+                    file,
+                    &(first..end),
+                    &options,
+                    &filter,
+                    Some((sorted.clone(), charge.clone())),
+                )
                 .await?
             {
                 return Ok(stream);
@@ -409,7 +448,10 @@ impl BaseScan {
                 let charge = MemoryConsumer::new("Fixed input segments").register(pool);
                 let opened = self
                     .open_object(
-                        state.overrides().fixed().expect("dense projection"),
+                        state
+                            .patches()
+                            .legacy(crate::format::LegacyPatch::Fixed)
+                            .expect("dense projection"),
                         &file.footers.fixed,
                         Arc::new(charge),
                     )
@@ -425,26 +467,38 @@ impl BaseScan {
     async fn open_object(
         &self,
         object: &Arc<crate::format::ObjectRef>,
-        footer: &OnceCell<Arc<CachedFooter>>,
+        input: &ObjectInput,
         charge: Arc<MemoryReservation>,
     ) -> Result<VortexFile, EngineError> {
         self.reads.registration.record_scan_open();
-        let footer = footer
+        let footer = input
+            .cached
             .get_or_try_init(|| async {
                 let cached = self
                     .cache
                     .open_footer(object, &self.reads.registration, || async {
+                        let initial = Arc::new(InitialSegments::new(charge.new_empty()));
                         let opened = self
                             .executor
                             .session()
                             .open_options()
                             .with_file_size(object.length())
+                            .with_segment_cache(initial.clone())
                             .open_read(FileReader::new(object.clone(), self.reads.clone()))
                             .await
                             .map_err(from_vortex)?;
                         let checksums = segment_checksum::checksums(&opened).map_err(|error| {
                             failure::corrupt(format!("data object {}: {error}", object.key()))
                         })?;
+                        self.cache
+                            .admit_initial(
+                                &initial,
+                                object,
+                                opened.footer(),
+                                &checksums,
+                                &self.reads,
+                            )
+                            .map_err(from_vortex)?;
                         Ok(CachedFooter {
                             bytes: 0,
                             pins: None,
@@ -454,7 +508,7 @@ impl BaseScan {
                         })
                     })
                     .await?;
-                self.reads.registration.record_scan_file();
+                self.reads.registration.record_footer_init();
                 Ok::<_, EngineError>(Arc::new(cached))
             })
             .await?;
@@ -468,6 +522,9 @@ impl BaseScan {
             .open_read(direct.clone())
             .await
             .map_err(from_vortex)?;
+        if input.opened.set(()).is_ok() {
+            self.reads.registration.record_scan_file(object);
+        }
         let segments = FileSegments::for_footer(
             self.cache.file(object.clone()),
             opened.segment_source(),
@@ -491,7 +548,7 @@ fn empty(schema: &SchemaRef) -> SendableRecordBatchStream {
 struct VisibleFileSource {
     ordered: bool,
     #[cfg(test)]
-    history: Option<crate::common::identity::LogIdentity>,
+    history: Option<crate::common::identity::TableHistory>,
     path_filter: Option<Expression>,
     projection: Option<Expression>,
     dtype: Option<DType>,
@@ -619,12 +676,12 @@ fn build_virtual_vortex_plan(
             ProjectionSlot::Virtual(v) => (v.source_index, Some(v)),
         };
         let f = &visibility.schema.fields()[src];
-        let refs = visibility.file().overrides();
+        let refs = visibility.file().patches();
         if refs.fields().contains(&f.id) {
             output_builds.push(OutputBuild::Dense(f.id, path.cloned()));
             continue;
         }
-        if refs.dynamic().is_some()
+        if refs.legacy(crate::format::LegacyPatch::Dynamic).is_some()
             && matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)
         {
             let pos = select_vortex_column(&mut vortex_projection, src);
@@ -709,7 +766,7 @@ fn build_virtual_vortex_plan(
         }
     }
 
-    let ordinal = slots.iter().any(|s| visibility.assigned(s)).then(|| {
+    let ordinal = slots.iter().any(|s| visibility.patched(s)).then(|| {
         let index = pack_fields.len();
         pack_fields.push((
             "__kivo_ordinal".into(),
@@ -757,7 +814,7 @@ fn materialize_virtual_batch(
     persisted: &columns::Persisted,
     ordinals: Option<&ArrayRef>,
     schema: &SchemaRef,
-    #[cfg(test)] history: &crate::common::identity::LogIdentity,
+    #[cfg(test)] history: &crate::common::identity::TableHistory,
 ) -> Result<RecordBatch, EngineError> {
     let mut decoded_roots: Vec<(usize, ArrayRef)> = Vec::new();
     let mut columns = Vec::with_capacity(output_builds.len());

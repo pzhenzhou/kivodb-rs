@@ -91,9 +91,9 @@ fn prepared_authority_rechecks_slot_and_releases_the_last_pin_after_commit() {
     let current = crate::authority::Current {
         format: 1,
         index_format: Some("analytics-1".into()),
-        history: crate::common::identity::LogIdentity {
+        history: crate::common::identity::TableHistory {
             table_id: "table".into(),
-            history_epoch: "epoch".into(),
+            history_id: "epoch".into(),
         },
         generation: 2,
         checkpoint: 8,

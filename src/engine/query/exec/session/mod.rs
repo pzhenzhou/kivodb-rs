@@ -66,9 +66,10 @@ pub(in crate::query) async fn plan(
             .build()
             .map_err(from_datafusion)?,
     );
-    let table = Arc::new(KivoTable::new(context.clone()));
+    let work = Arc::<plan_cache::PlanningWork>::default();
     let minimum = QueryConfig::default().operator_min_bytes as usize;
-    let defaults = PlanningDefaults::new(1, minimum, &table.work)?;
+    let defaults = PlanningDefaults::new(1, minimum, &work)?;
+    let table = Arc::new(KivoTable::observed(context.clone(), work));
     let mut frame = bind(
         &defaults,
         table,
@@ -126,7 +127,7 @@ pub(in crate::query) async fn bind(
         .with_allow_dml(false)
         .with_allow_statements(false);
     #[cfg(test)]
-    let access = access.filter(|_| !provider.work.reference());
+    let access = access.filter(|_| !provider.reference());
     let lookup = match &access {
         Some(access) if !params.is_empty() => access.cache.lookup(table_def, sql)?,
         _ => Lookup::Bypass,
@@ -147,7 +148,7 @@ pub(in crate::query) async fn bind(
         }
         other => {
             #[cfg(test)]
-            provider.work.parsed();
+            provider.parsed();
             // Use the public sql_with_options stages so the parsed FROM clause
             // can exclude derived tables before binding erases their boundary.
             defaults::install_table(&mut state, table_def.name(), &provider)?;
@@ -229,7 +230,7 @@ pub(in crate::query) async fn bind(
     let plan = ordering::plan(plan).map_err(from_sql)?;
     let stateful = stateful(&plan)?;
     #[cfg(test)]
-    let direct_table = direct_table && !provider.work.reference();
+    let direct_table = direct_table && !provider.reference();
     let single_scan = stateful && direct_table && single_scan(&plan, &provider)?;
     Ok(BoundFrame {
         _template: template,
@@ -305,10 +306,10 @@ impl BoundFrame {
     fn optimize(&mut self) -> Result<(), EngineError> {
         #[cfg(test)]
         {
-            if self.provider.work.reference() {
+            if self.provider.reference() {
                 return Ok(());
             }
-            self.provider.work.optimized();
+            self.provider.optimized();
         }
         self.plan = self.state.optimize(&self.plan).map_err(from_sql)?;
         Ok(())
@@ -317,9 +318,9 @@ impl BoundFrame {
     async fn build(&self) -> Result<Arc<dyn ExecutionPlan>, EngineError> {
         #[cfg(test)]
         {
-            self.provider.work.built();
-            if self.provider.work.reference() {
-                self.provider.work.optimized();
+            self.provider.built();
+            if self.provider.reference() {
+                self.provider.optimized();
                 return self
                     .state
                     .create_physical_plan(&self.plan)
@@ -399,7 +400,7 @@ pub(in crate::query) async fn execute(
         return Err(registration.stop_reason());
     }
     #[cfg(test)]
-    bound.provider.work.record_tree(plan.as_ref());
+    bound.provider.record_tree(plan.as_ref());
     let stream = execute_stream(plan, bound.task_context()).map_err(from_sql)?;
     let charge = MemoryConsumer::new("canonical query output").register(registration.memory());
     let provenance = memory::provenance(registration.memory()).expect("query memory view");

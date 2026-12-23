@@ -422,7 +422,7 @@ pub(super) fn effect_digest(
     hash.update(b"kivodb.logical-put/1");
     hash.update(def.fingerprint());
     bytes(&mut hash, def.identity().table_id.as_bytes());
-    bytes(&mut hash, def.identity().history_epoch.as_bytes());
+    bytes(&mut hash, def.identity().history_id.as_bytes());
     hash.update(def.schema_version().to_le_bytes());
     hash.update((batch.num_rows() as u64).to_le_bytes());
     // Bind once, then visit values in schema/row order. Dictionaries resolve to
@@ -888,7 +888,7 @@ pub(super) fn partial(
     });
     hash.update(definition.fingerprint());
     bytes(&mut hash, definition.identity().table_id.as_bytes());
-    bytes(&mut hash, definition.identity().history_epoch.as_bytes());
+    bytes(&mut hash, definition.identity().history_id.as_bytes());
     hash.update(definition.schema_version().to_le_bytes());
     hash.update((batch.num_rows() as u64).to_le_bytes());
     let primary = definition

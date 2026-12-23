@@ -1,29 +1,31 @@
-//! Fill consecutive missing blocks with the same input projection in one ordered scan.
-use std::collections::{BTreeMap, VecDeque};
+//! Fill the missing physical fields of one block in source order.
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
-use datafusion::execution::memory_pool::MemoryConsumer;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use futures_util::StreamExt;
+use tokio::sync::OnceCell;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::StructArray;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::expr::pack;
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
 use vortex::file::VortexFile;
 use vortex::layout::scan::split_by::SplitBy;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use super::{BaseScan, FieldRead, FileScan, WINDOW, sizing};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::query::cache::columns::{
-    BorrowedColumn, ColumnCache, ColumnFill, ColumnKey, PhysicalColumn,
-};
+use crate::query::cache::columns::{BorrowedColumn, ColumnFill, PhysicalColumn};
 use crate::query::cache::observation::ColumnPhase;
 use crate::query::cache::strings::private_strings;
-use crate::query::error::from_vortex;
+use crate::query::error::{from_datafusion, from_vortex};
+use crate::query::memory;
 
 type Elected = (usize, ColumnFill, FieldRead);
 type Filled = (usize, BorrowedColumn);
@@ -47,95 +49,120 @@ fn conversion_space(dtype: &DataType, rows: usize) -> Option<usize> {
     }
 }
 
+// Only variable-width sizing inspects offsets, masks and dictionary codes.
+fn metadata_space(target: &DataType, rows: usize) -> usize {
+    if target.primitive_width().is_some() || target == &DataType::Boolean {
+        1024
+    } else {
+        rows * 96 + 1024
+    }
+}
+
 impl BaseScan {
     pub(super) async fn fill_elected(
         &self,
         file: &FileScan,
-        cache: Arc<ColumnCache>,
         elected: Vec<Elected>,
         input: Arc<tokio::sync::OnceCell<VortexFile>>,
         phase: ColumnPhase,
-    ) -> Result<Option<Vec<Filled>>, EngineError> {
-        let pool = self.reads.registration.memory();
-        let charge = Arc::new(MemoryConsumer::new("decoded input segments").register(pool));
-        let refs = file.visibility.file().overrides();
-        let mut groups = BTreeMap::<(bool, u64), Vec<Elected>>::new();
+    ) -> Result<Vec<Filled>, EngineError> {
         let mut result = Vec::new();
-        for (index, owner, read) in elected {
+        let mut groups = std::collections::BTreeMap::new();
+        for item in elected {
             groups
-                .entry((refs.fields().contains(&read.key.field), read.key.block))
-                .or_default()
-                .push((index, owner, read));
+                .entry((item.2.key.digest, item.2.key.block))
+                .or_insert_with(Vec::new)
+                .push(item);
         }
-        if groups.is_empty() {
-            return Ok(Some(result));
-        }
-        let mut groups: VecDeque<_> = groups.into_iter().collect();
-        while let Some(((overridden, first), group)) = groups.pop_front() {
-            let opened = if overridden {
-                self.open_fixed(file).await?
+        for ((digest, block), group) in groups {
+            let first = &group[0].2;
+            let start = block * WINDOW as u64;
+            let pack = file.visibility.file().patches().packs().find(|p| {
+                p.dense() && p.field() == first.key.field && *p.source().0.digest() == digest
+            });
+            let dense = pack.is_some() || first.fixed(file);
+            let (opened, end) = if let Some(p) = pack {
+                (
+                    self.pack_input(file, p).await?,
+                    (start + WINDOW as u64).min(p.rows()),
+                )
             } else {
-                input
-                    .get_or_try_init(|| self.open(file, charge.clone()))
-                    .await?
+                (
+                    self.block_input(file, &input, dense).await?,
+                    (start + WINDOW as u64).min(file.visibility.file().data().row_count()),
+                )
             };
-            if opened.row_count() != file.visibility.file().data().row_count() {
-                return Err(failure::corrupt("dense row count"));
+
+            #[cfg(test)]
+            if dense {
+                crate::query::dynamic::probe::fixed_projection(
+                    file.visibility.schema.identity(),
+                    (end - start) as usize,
+                );
             }
-            let mut span = vec![group];
-            while groups.front().is_some_and(|((other, block), next)| {
-                *other == overridden
-                    && *block == first + span.len() as u64
-                    && next
-                        .iter()
-                        .map(|(_, _, r)| r.field.name())
-                        .eq(span[0].iter().map(|(_, _, r)| r.field.name()))
-            }) {
-                if let Some((_, next)) = groups.pop_front() {
-                    span.push(next);
+            let columns = self
+                .fill_span(
+                    opened,
+                    &group,
+                    start..end,
+                    phase,
+                    file.visibility.schema.identity(),
+                )
+                .await?;
+            for ((i, owner, _), column) in group.into_iter().zip(columns) {
+                if let Some(column) = column {
+                    match owner.publish(column) {
+                        Ok(c) => result.push((i, c)),
+                        Err(EngineError::ResourceExhausted { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
-            }
-            let total = file.visibility.file().data().row_count();
-            let end = ((first + span.len() as u64) * WINDOW as u64).min(total);
-            let range = first * WINDOW as u64..end;
-            let reads: Vec<_> = span[0].iter().map(|(_, _, r)| r.clone()).collect();
-            let promotion = span[0]
-                .first_mut()
-                .and_then(|(_, owner, _)| owner.speculative().then_some(owner));
-            let Some(columns) = self
-                .fill_span(opened, &reads, range, &cache, phase, promotion)
-                .await?
-            else {
-                return Ok(None);
-            };
-            for ((i, mut owner, _), column) in span.into_iter().flatten().zip(columns) {
-                if !owner.admit_column(&column)? {
-                    return Ok(None);
-                }
-                result.push((i, owner.publish(column)?));
             }
         }
-        Ok(Some(result))
+        Ok(result)
+    }
+
+    pub(super) async fn block_input<'a>(
+        &self,
+        file: &'a FileScan,
+        input: &'a OnceCell<VortexFile>,
+        dense: bool,
+    ) -> Result<&'a VortexFile, EngineError> {
+        if dense {
+            return self.open_fixed(file).await;
+        }
+        let opened = input
+            .get_or_try_init(|| async {
+                let charge = MemoryConsumer::new("decoded input segments")
+                    .register(self.reads.registration.memory());
+                self.open(file, Arc::new(charge)).await
+            })
+            .await?;
+        if opened.row_count() != file.visibility.file().data().row_count() {
+            return Err(failure::corrupt("base row count"));
+        }
+        Ok(opened)
     }
 
     async fn fill_span(
         &self,
         opened: &VortexFile,
-        fields: &[FieldRead],
+        fields: &[Elected],
         range: Range<u64>,
-        cache: &ColumnCache,
         phase: ColumnPhase,
-        mut promotion: Option<&mut ColumnFill>,
-    ) -> Result<Option<Vec<PhysicalColumn>>, EngineError> {
+        _history: &crate::common::identity::TableHistory,
+    ) -> Result<Vec<Option<PhysicalColumn>>, EngineError> {
         let staging =
             MemoryConsumer::new("ordered block fill").register(self.reads.registration.memory());
         let _fill_timer = self.cache.column_fill(phase);
         let projection = pack(
             fields
                 .iter()
-                .map(|f| (f.field.name().as_str(), f.expr.clone())),
+                .map(|(_, _, f)| (f.field.name().as_str(), f.expr.clone())),
             Nullability::NonNullable,
         );
+        #[cfg(test)]
+        crate::query::dynamic::probe::physical_projection(_history, &projection);
         let mut stream = opened
             .scan()
             .map_err(from_vortex)?
@@ -149,11 +176,13 @@ impl BaseScan {
             .into_array_stream()
             .map_err(from_vortex)?;
         let total = usize::try_from(range.end - range.start).map_err(failure::corrupt)?;
-        let mut columns: Vec<_> = (0..total.div_ceil(WINDOW))
-            .flat_map(|_| {
-                fields
-                    .iter()
-                    .map(|_| PhysicalColumn::new(self.reads.registration.memory(), &staging))
+        let mut columns: Vec<_> = fields
+            .iter()
+            .map(|_| {
+                Some(PhysicalColumn::new(
+                    self.reads.registration.memory(),
+                    &staging,
+                ))
             })
             .collect();
         let mut pos = 0usize;
@@ -173,62 +202,54 @@ impl BaseScan {
             let record = chunk
                 .execute::<StructArray>(&mut ctx)
                 .map_err(from_vortex)?;
-            for (i, (read, input)) in fields.iter().zip(record.iter_unmasked_fields()).enumerate() {
-                let work = staging.new_empty();
-                if work.try_grow(count * 96 + 1024).is_err() {
-                    return Ok(None);
-                }
-                let Some(bytes) = sizing::payload(
-                    input,
-                    read.field.data_type(),
-                    self.executor.session(),
-                    &mut ctx,
-                )?
-                else {
-                    return Ok(None);
+            if record.iter_unmasked_fields().count() != fields.len() {
+                return Err(failure::corrupt("block projection width"));
+            }
+            for (i, ((_, owner, read), input)) in
+                fields.iter().zip(record.iter_unmasked_fields()).enumerate()
+            {
+                let Some(column) = &mut columns[i] else {
+                    continue;
                 };
-                if bytes > cache.entry_limit {
-                    cache.exclude(&ColumnKey {
-                        block: range.start / WINDOW as u64 + (pos / WINDOW) as u64,
-                        ..read.key.clone()
-                    })?;
-                    return Ok(None);
-                }
-                if let Some(owner) = promotion.as_deref_mut() {
-                    let Some(headers) = conversion_space(read.field.data_type(), count) else {
-                        return Ok(None);
+                let work = staging.new_empty();
+                let target = read.field.data_type();
+                let limit = owner.payload_limit();
+                let accepted = (|| -> Result<bool, EngineError> {
+                    if work.try_grow(metadata_space(target, count)).is_err() {
+                        return Ok(false);
+                    }
+                    let Some(bytes) =
+                        sizing::payload(input, target, self.executor.session(), &mut ctx)?
+                    else {
+                        return Ok(false);
                     };
-                    // Export, canonical strings and the owned physical copy may coexist.
-                    let bound = columns[0]
-                        .weight()
-                        .saturating_add(read.key.resident_bytes())
-                        .saturating_add(bytes.saturating_add(headers).saturating_mul(3));
-                    if !owner.reserve_promotion(bound)? {
-                        return Ok(None);
+                    #[cfg(test)]
+                    if crate::query::dynamic::probe::unknown_exact_size(_history) {
+                        return Ok(false);
                     }
-                }
-                if work.try_grow(bytes.saturating_mul(4)).is_err() {
-                    return Ok(None);
-                }
-                let a = self
-                    .executor
-                    .session()
-                    .arrow()
-                    .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
-                    .map_err(from_vortex)?;
-                let a = private_strings(a)?;
-                let mut offset = 0;
-                while offset < count {
-                    let row = pos + offset;
-                    let len = (WINDOW - row % WINDOW).min(count - offset);
-                    let column = &mut columns[row / WINDOW * fields.len() + i];
-                    if !self
-                        .cache
-                        .append_column(column, &a.slice(offset, len), phase)?
+                    let Some(headers) = conversion_space(target, count) else {
+                        return Ok(false);
+                    };
+                    if bytes.saturating_add(column.weight()) > limit
+                        || work
+                            .try_grow(bytes.saturating_add(headers).saturating_mul(4))
+                            .is_err()
                     {
-                        return Ok(None);
+                        return Ok(false);
                     }
-                    offset += len;
+                    let a = self
+                        .executor
+                        .session()
+                        .arrow()
+                        .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
+                        .map_err(from_vortex)?;
+                    self.cache
+                        .append_column(column, &private_strings(a)?, phase, limit)
+                })();
+                match accepted {
+                    Ok(true) => {}
+                    Ok(false) | Err(EngineError::ResourceExhausted { .. }) => columns[i] = None,
+                    Err(e) => return Err(e),
                 }
             }
             pos += count;
@@ -236,12 +257,152 @@ impl BaseScan {
         if pos != total {
             return Err(failure::corrupt("short ordered block fill"));
         }
-        Ok(Some(columns))
+        Ok(columns)
+    }
+
+    /// Read only unresolved ordinals. No cache publication or recursive retry.
+    pub(super) async fn stream_field(
+        &self,
+        opened: &VortexFile,
+        read: &FieldRead,
+        ids: Vec<u64>,
+        target: &DataType,
+        work: &MemoryReservation,
+    ) -> Result<ArrayRef, EngineError> {
+        let mut fields = self
+            .stream_fields(
+                opened,
+                &[(read, target)],
+                ids,
+                work,
+                #[cfg(test)]
+                None,
+            )
+            .await?;
+        fields
+            .pop()
+            .ok_or_else(|| failure::corrupt("missing selected column"))
+    }
+
+    pub(super) async fn stream_fields(
+        &self,
+        opened: &VortexFile,
+        fields: &[(&FieldRead, &DataType)],
+        ids: Vec<u64>,
+        work: &MemoryReservation,
+        #[cfg(test)] history: Option<&crate::common::identity::TableHistory>,
+    ) -> Result<Vec<ArrayRef>, EngineError> {
+        let expected = ids.len();
+        let projection = pack(
+            fields
+                .iter()
+                .map(|(f, _)| (f.field.name().as_str(), f.expr.clone())),
+            Nullability::NonNullable,
+        );
+        #[cfg(test)]
+        if let Some(history) = history {
+            crate::query::dynamic::probe::physical_projection(history, &projection);
+        }
+        let selection = StrictSortedBuffer::try_new(Buffer::from(ids)).map_err(failure::corrupt)?;
+        let mut stream = opened
+            .scan()
+            .map_err(from_vortex)?
+            .with_projection(projection.bind(opened.dtype()).map_err(from_vortex)?)
+            .with_row_indices(selection)
+            .with_ordered(true)
+            .with_concurrency(1)
+            .with_split_by(SplitBy::LayoutSubSplitting {
+                max_rows: WINDOW as u64,
+            })
+            .into_array_stream()
+            .map_err(from_vortex)?;
+        let mut parts = vec![Vec::new(); fields.len()];
+        let mut rows = 0;
+        let provenance = memory::provenance(self.reads.registration.memory());
+        while let Some(chunk) = stream.next().await {
+            if self.reads.registration.is_cancelled() {
+                return Err(self.reads.registration.stop_reason());
+            }
+            let chunk = chunk.map_err(from_vortex)?;
+            let count = chunk.len();
+            if count == 0 {
+                continue;
+            }
+            rows += count;
+            if rows > expected {
+                return Err(failure::corrupt("long selected read"));
+            }
+            let mut ctx = self.executor.session().create_execution_ctx();
+            let record = chunk
+                .execute::<StructArray>(&mut ctx)
+                .map_err(from_vortex)?;
+            if record.iter_unmasked_fields().count() != fields.len() {
+                return Err(failure::corrupt("selected projection width"));
+            }
+            for (((read, target), input), chunks) in fields
+                .iter()
+                .zip(record.iter_unmasked_fields())
+                .zip(&mut parts)
+            {
+                let stage = work.new_empty();
+                stage
+                    .try_grow(metadata_space(read.field.data_type(), count))
+                    .map_err(from_datafusion)?;
+                let session = self.executor.session();
+                let bytes =
+                    sizing::exact_payload(input, read.field.data_type(), session, &mut ctx)?
+                        .ok_or(EngineError::ResourceExhausted {
+                            resource: "selected column conversion",
+                        })?;
+                stage
+                    .try_grow(bytes.saturating_mul(4))
+                    .map_err(from_datafusion)?;
+                let array = session
+                    .arrow()
+                    .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
+                    .map_err(from_vortex)?;
+                chunks.push(super::materialize::exported(
+                    array,
+                    read,
+                    target,
+                    work,
+                    &self.cache,
+                    provenance.as_ref(),
+                )?);
+            }
+        }
+        if rows != expected {
+            return Err(failure::corrupt("short selected read"));
+        }
+        parts
+            .into_iter()
+            .map(|chunks| Self::combine(chunks, work, provenance.as_ref()))
+            .collect()
+    }
+
+    fn combine(
+        mut chunks: Vec<ArrayRef>,
+        work: &MemoryReservation,
+        provenance: Option<&Arc<crate::storage::Provenance>>,
+    ) -> Result<ArrayRef, EngineError> {
+        if chunks.len() == 1 {
+            return Ok(chunks.pop().unwrap());
+        }
+        let charge = work.new_empty();
+        let bytes = chunks.iter().fold(4096usize, |n, a| {
+            n.saturating_add(a.get_array_memory_size())
+        });
+        charge
+            .try_grow(bytes.saturating_mul(2))
+            .map_err(from_datafusion)?;
+        let arrays = chunks.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+        let output = arrow_select::concat::concat(&arrays).map_err(failure::corrupt)?;
+        super::selection::own(output, charge, provenance)
     }
 }
 
 #[cfg(test)]
 #[test]
-fn promotion_reserves_view_descriptors_even_for_an_empty_string_payload() {
+fn fill_reserves_view_descriptors_even_for_an_empty_string_payload() {
     assert!(conversion_space(&DataType::Utf8, WINDOW).unwrap() >= WINDOW * 16);
 }

@@ -5,14 +5,14 @@ use std::sync::atomic::AtomicBool;
 
 use super::tests::{batch, config, until};
 use super::*;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::index::base::*;
 use crate::resources::Retained;
 use crate::storage::analytics::*;
-use crate::wal::{LogIdentity, WalStorage, WalStore};
+use crate::wal::{TableHistory, WalStorage, WalStore};
 
 pub(super) struct Source {
     values: Mutex<BTreeMap<crate::index::EncodedKey, BaseLocation>>,
@@ -96,9 +96,9 @@ pub(super) async fn fixture_with_executors(
     spec.analytics = Some(crate::catalog::AnalyticsSpec { layout, limits });
     let definition = Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "analytics".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             &Default::default(),
         )
@@ -149,14 +149,14 @@ async fn analytics_unrepresentable_row_is_rejected_before_decision() {
     c.analytics_write.target_bytes = 1;
     c.analytics_write.file_bytes = 1;
     let (service, table, _) = fixture(&c).await;
-    let before = table.progress().unwrap().ingested();
+    let before = table.watermarks().unwrap().committed();
     assert!(matches!(
         table.put(batch(vec![7])).await,
         Err(EngineError::ResourceExhausted {
             resource: "analytics single-row representation"
         })
     ));
-    assert_eq!(table.progress().unwrap().ingested(), before);
+    assert_eq!(table.watermarks().unwrap().committed(), before);
     // Outcome observation does not join the preparation task's final owner.
     table.close().await.unwrap();
     assert_eq!(
@@ -197,7 +197,7 @@ fn location(def: &TableDef) -> BaseLocation {
     let deleted = Arc::new(
         SelectionRoot::new(
             def.identity().table_id.clone(),
-            def.identity().history_epoch.clone(),
+            def.identity().history_id.clone(),
             "file".into(),
             3,
             0,
@@ -206,14 +206,14 @@ fn location(def: &TableDef) -> BaseLocation {
         .unwrap(),
     );
     BaseLocation {
-        stamp: crate::common::identity::VersionStamp {
-            revision: 1,
+        stamp: crate::common::identity::MutationStamp {
+            csn: 1,
             mutation_ordinal: 0,
         },
         file_key: FileKey::from_file(&data),
         state: FileState::new(
             &def.identity().table_id,
-            &def.identity().history_epoch,
+            &def.identity().history_id,
             data,
             deleted,
         )
@@ -229,10 +229,16 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     c.checkpoint.retry_backoff_max = Duration::from_millis(20);
     let (service, table, source) = fixture(&c).await;
     let first = table.put(batch(vec![7])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     let before = table.read_view().unwrap();
     assert!(before.history_format().is_some());
-    let key = before.roots().primary().keys().next().unwrap().clone();
+    let key = before
+        .roots()
+        .winners()
+        .map(|(key, _)| key)
+        .next()
+        .unwrap()
+        .clone();
     let base_location = location(&table.inner.definition);
     let file_key = base_location.file_key.clone();
     source
@@ -251,7 +257,7 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
         view.directories = Some(Arc::new(dirs));
         view.roots = Arc::new(crate::index::IndexSnapshot::empty(&view.schema));
         view.tail = p.runs.pin(table.identity().clone(), 1, 1).unwrap();
-        view.epoch += 1;
+        view.view_generation += 1;
         p.runs.set_covered_for_test(1);
         p.index.view = Arc::new(view);
     }
@@ -261,29 +267,35 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     let second = table.put(batch(vec![7, 7, 9])).await.unwrap();
     source.entered.acquire().await.unwrap().forget();
     // Put completed at I while Q's base read remains blocked.
-    assert_eq!(table.progress().unwrap().ingested().revision, 2);
-    assert_eq!(table.read_view().unwrap().queryable(), 1);
-    assert!(old.roots().base_overlay().is_empty());
+    assert_eq!(table.watermarks().unwrap().committed().csn, 2);
+    assert_eq!(table.read_view().unwrap().indexed_csn(), 1);
+    assert!(old.roots().overlays().next().is_none());
     assert_eq!(source.requests.lock().unwrap()[0].len(), 2);
     source.hold.store(false, Ordering::Release);
     source.release.add_permits(1);
-    table.await_queryable(second.revision()).await.unwrap();
+    table.await_indexed(second.commit_point()).await.unwrap();
     let current = table.read_view().unwrap();
-    assert_eq!(current.roots().base_overlay()[&file_key].cardinality(), 1);
-    assert!(current.roots().base_overlay()[&file_key].page_mask(0)(0).unwrap());
     assert_eq!(
         current
             .roots()
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .overlay_for(&file_key)
+            .unwrap()
+            .cardinality(),
+        1
+    );
+    assert!(current.roots().overlay_for(&file_key).unwrap().page_mask(0)(0).unwrap());
+    assert_eq!(
+        current
+            .roots()
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         2
     );
-    assert!(old.roots().base_overlay().is_empty());
+    assert!(old.roots().overlays().next().is_none());
     let calls = source.requests.lock().unwrap().len();
     let third = table.put(batch(vec![7])).await.unwrap();
-    table.await_queryable(third.revision()).await.unwrap();
+    table.await_indexed(third.commit_point()).await.unwrap();
     assert_eq!(
         source.requests.lock().unwrap().len(),
         calls,
@@ -292,9 +304,8 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     assert_eq!(
         current
             .roots()
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         2
     );
@@ -304,12 +315,12 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     ));
     let fourth = table.put(batch(vec![11])).await.unwrap();
     until(|| table.index_sample().retry.rounds >= 2).await;
-    let failed = table.await_queryable(fourth.revision()).await;
+    let failed = table.await_indexed(fourth.commit_point()).await;
     assert!(failed.is_err());
-    assert_eq!(table.read_view().unwrap().queryable(), 3);
+    assert_eq!(table.read_view().unwrap().indexed_csn(), 3);
     assert_eq!(table.index_sample().failure_phase, Some("Q lookup"));
     *source.error.lock().unwrap() = None;
-    until(|| table.read_view().unwrap().queryable() == 4).await;
+    until(|| table.read_view().unwrap().indexed_csn() == 4).await;
     assert!(failed.is_err());
     assert!(table.index_sample().failed_interval.is_none());
     // The unavailable skeleton cannot turn a previously unseen PK into absence.
@@ -327,10 +338,17 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     ));
     *table.inner.pk_source.lock().unwrap() = source;
     table.resume_indexing_at(epoch).unwrap();
-    until(|| table.read_view().unwrap().queryable() == 5).await;
-    table.await_queryable(fifth.revision()).await.unwrap();
+    until(|| table.read_view().unwrap().indexed_csn() == 5).await;
+    table.await_indexed(fifth.commit_point()).await.unwrap();
     table.close().await.unwrap();
-    assert_eq!(current.roots().base_overlay()[&file_key].cardinality(), 1);
+    assert_eq!(
+        current
+            .roots()
+            .overlay_for(&file_key)
+            .unwrap()
+            .cardinality(),
+        1
+    );
     service.wal.close().await.unwrap();
 }
 
@@ -356,13 +374,13 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
         .unwrap();
     source.entered.acquire().await.unwrap().forget();
     source.release.add_permits(1);
-    until(|| table.read_view().unwrap().queryable() == 1).await;
+    until(|| table.read_view().unwrap().indexed_csn() == 1).await;
     assert_eq!(table.index_sample().failed_interval, Some((1, 2)));
     assert!(table.put(batch(vec![3])).await.is_err());
     source.entered.acquire().await.unwrap().forget();
     source.hold.store(false, Ordering::Release);
     source.release.add_permits(1);
-    until(|| table.read_view().unwrap().queryable() == 2).await;
+    until(|| table.read_view().unwrap().indexed_csn() == 2).await;
     assert!(table.index_sample().failed_interval.is_none());
 
     // Independent integer-key winner model. Revisions contain duplicate keys.
@@ -374,28 +392,26 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
             (round % 7) as i64,
         ];
         let result = table.put(batch(ids.clone())).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         let view = table.read_view().unwrap();
         for (ordinal, id) in ids.into_iter().enumerate() {
-            model.insert(id, (view.queryable(), ordinal as u64));
+            model.insert(id, (view.indexed_csn(), ordinal as u64));
         }
         let actual = view
             .roots()
-            .primary()
-            .iter()
+            .winners()
             .map(|(key, v)| {
                 let raw: [u8; 8] = key.as_bytes()[2..10].try_into().unwrap();
                 let id = (u64::from_be_bytes(raw) ^ (1 << 63)) as i64;
                 assert!(view.contains_tail(key, v.stamp, v.location.unwrap()));
-                (id, (v.stamp.revision, v.stamp.mutation_ordinal))
+                (id, (v.stamp.csn, v.stamp.mutation_ordinal))
             })
             .collect::<BTreeMap<_, _>>();
         assert_eq!(actual, model);
         assert_eq!(
             view.roots()
-                .live()
-                .values()
-                .map(|p| p.cardinality())
+                .live_pages()
+                .map(|(_, p)| p.cardinality())
                 .sum::<u64>(),
             model.len() as u64
         );
@@ -414,7 +430,7 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     }
     source.release.add_permits(1);
     source.entered.acquire().await.unwrap().forget();
-    assert_eq!(table.read_view().unwrap().queryable(), old.queryable());
+    assert_eq!(table.read_view().unwrap().indexed_csn(), old.indexed_csn());
     assert!(table.index_sample().stale_builds > 0);
     assert_eq!(table.inner.service.resources.used("Q retained"), reserved);
     let closing = table.clone();
@@ -424,7 +440,7 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     source.hold.store(false, Ordering::Release);
     source.release.add_permits(1);
     close.await.unwrap().unwrap();
-    assert_eq!(old.roots().primary().len(), model.len());
+    assert_eq!(old.roots().winners().len(), model.len());
     service.wal.close().await.unwrap();
 }
 
@@ -506,7 +522,7 @@ async fn t_resolve_base_looks_up_only_new_keys_and_rebased_resolves_all() {
     // Populate 50 existing keys in Q.
     let initial: Vec<i64> = (1..=50).collect();
     let first = table.put(batch(initial)).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     let first_count: usize = source.requests.lock().unwrap().iter().map(Vec::len).sum();
     assert_eq!(first_count, 50);
 
@@ -516,17 +532,17 @@ async fn t_resolve_base_looks_up_only_new_keys_and_rebased_resolves_all() {
         .put(batch(vec![1, 2, 3, 51, 52, 53, 54, 55]))
         .await
         .unwrap();
-    table.await_queryable(next.revision()).await.unwrap();
+    table.await_indexed(next.commit_point()).await.unwrap();
     let looked_up: usize = source.requests.lock().unwrap().iter().map(Vec::len).sum();
     assert_eq!(
         looked_up, 5,
-        "resolve_base must look up only the 5 keys absent from previous.primary()"
+        "resolve_base must look up only the 5 keys absent from the previous winners"
     );
 
     // A new base resolves all distinct winners, even those unchanged by the last turn.
     source.requests.lock().unwrap().clear();
     let view = table.read_view().unwrap();
-    let mut roots = view.roots.rebase_survivors(view.checkpoint());
+    let mut roots = view.roots.rebase_survivors(view.checkpoint_csn());
     let workspace = table
         .inner
         .service

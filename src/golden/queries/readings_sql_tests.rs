@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow_array::Array;
 use arrow_schema::DataType;
 
-use crate::api::{QueryRequest, QueryableTracker, Reader, RecordCursor};
+use crate::api::{IndexTracker, QueryRequest, Reader, RecordCursor};
 use crate::database::Database;
 use crate::golden::{Result, Table, config, create, model, queries};
 use crate::write::WriteTable;
@@ -48,7 +48,7 @@ async fn readings_sql_features_return_typed_values() -> Result<()> {
             .wait()
             .await?;
         assert_eq!(receipt.original.affected_rows, 1);
-        table.await_queryable(receipt.revision()).await?;
+        table.await_indexed(receipt.commit_point()).await?;
     }
     // The three tags lists are [], ["x", NULL], and NULL. The static columns
     // are required, so use a typed NULL expression separately for each function.

@@ -2,19 +2,19 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::common::identity::{LogIdentity, VersionStamp};
+use crate::common::identity::{MutationStamp, TableHistory};
 use crate::domain::error::EngineError;
 use crate::domain::key::EncodedKey;
 use crate::format::page::FileKey;
 
 /// Manifest generation, distinct from a WAL revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Generation(pub u64);
+pub struct Generation(pub crate::common::identity::ManifestGeneration);
 
 /// Persistent location without duplicated file metadata or business columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactLocation {
-    pub stamp: VersionStamp,
+    pub stamp: MutationStamp,
     pub file: FileKey,
     pub ordinal: u64,
 }
@@ -41,7 +41,7 @@ pub type ExactEntries<'a> = Box<dyn Iterator<Item = Result<ExactEntry, EngineErr
 /// installs a version or publishes a manifest. Failed construction leaves the
 /// input version unchanged. Implementations must bound construction allocations.
 pub trait ExactDirectory: Any + Send + Sync {
-    fn identity(&self) -> &LogIdentity;
+    fn identity(&self) -> &TableHistory;
     fn generation(&self) -> Generation;
 
     /// Return one value per key in input order, including repeated keys.

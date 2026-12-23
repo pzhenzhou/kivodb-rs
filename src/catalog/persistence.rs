@@ -18,7 +18,7 @@ pub(crate) const CURRENT: &str = "rust-v1/catalog/CURRENT.json";
 pub(crate) struct Snapshot {
     pub format: u32,
     pub database: String,
-    pub generation: u64,
+    pub generation: super::contracts::CatalogGeneration,
     pub tables: Vec<Definition>,
     pub receipts: Vec<DdlReceipt>,
     #[serde(default)]
@@ -31,7 +31,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct Pointer {
     pub format: u32,
     pub database: String,
-    pub generation: u64,
+    pub generation: super::contracts::CatalogGeneration,
     pub publication: String,
     pub fence: String,
     pub snapshot: ObjectIdentity,
@@ -126,7 +126,7 @@ pub(crate) fn definitions(
             .map_err(|e| CatalogError::Corruption(e.to_string()))?;
         if !names.insert(def.name().to_owned())
             || !ids.insert(def.identity().table_id.clone())
-            || !histories.insert(def.identity().history_epoch.clone())
+            || !histories.insert(def.identity().history_id.clone())
             || def.schema_version() != 1
         {
             return Err(CatalogError::Corruption(
@@ -142,7 +142,7 @@ pub(crate) fn definitions(
                 .map_err(|e| CatalogError::Corruption(e.to_string()))?;
         if !retired_ids.insert(def.identity().clone())
             || !ids.insert(def.identity().table_id.clone())
-            || !histories.insert(def.identity().history_epoch.clone())
+            || !histories.insert(def.identity().history_id.clone())
             || retired.operation.is_empty()
             || retired.publication.is_empty()
         {

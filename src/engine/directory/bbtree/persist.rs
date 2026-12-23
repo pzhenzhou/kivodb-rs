@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use super::shard::Shard;
 use super::value::Files;
 use crate::common::config::ArtifactCaps;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::directory::{ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -25,8 +25,11 @@ pub(crate) const RECOVERY_BYTES: u64 = 775_926_618;
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Remote {
     pub snapshot: Option<Arc<ObjectRef>>,
-    pub snapshot_generation: u64,
+    pub snapshot_generation: crate::common::identity::ManifestGeneration,
     pub deltas: Vec<Arc<ObjectRef>>,
+    /// Inclusive runs of unchanged exact state after the snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_generations: Vec<(u64, u64)>,
     /// Publication evidence already included in the snapshot; recovery does not replay it.
     pub covered_delta: Option<Arc<ObjectRef>>,
     #[serde(skip)]
@@ -56,7 +59,7 @@ impl Remote {
 }
 
 fn metadata(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     format: &str,
     generation: Generation,
     checkpoint: u64,
@@ -64,13 +67,13 @@ fn metadata(
     HashMap::from([
         ("kivodb.format".into(), format.into()),
         ("kivodb.table".into(), identity.table_id.clone()),
-        ("kivodb.history".into(), identity.history_epoch.clone()),
+        ("kivodb.history".into(), identity.history_id.clone()),
         ("kivodb.generation".into(), generation.0.to_string()),
         ("kivodb.checkpoint".into(), checkpoint.to_string()),
     ])
 }
 
-fn encode_error(error: FormatError) -> EngineError {
+pub(super) fn ipc_error(error: FormatError) -> EngineError {
     match error {
         FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
         other => failure::corrupt(other),
@@ -79,7 +82,7 @@ fn encode_error(error: FormatError) -> EngineError {
 
 #[cfg(test)]
 pub(crate) fn delta(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     parent: Generation,
     generation: Generation,
     checkpoint: u64,
@@ -100,9 +103,11 @@ pub(crate) fn delta(
         Arc::new(BooleanArray::from_iter(
             entries.iter().map(|entry| Some(entry.value.is_none())),
         )),
-        Arc::new(UInt64Array::from_iter(entries.iter().map(|entry| {
-            entry.value.as_ref().map(|value| value.stamp.revision)
-        }))),
+        Arc::new(UInt64Array::from_iter(
+            entries
+                .iter()
+                .map(|entry| entry.value.as_ref().map(|value| value.stamp.csn)),
+        )),
         Arc::new(UInt64Array::from_iter(entries.iter().map(|entry| {
             entry
                 .value
@@ -122,13 +127,13 @@ pub(crate) fn delta(
         )),
     ];
     let batch = RecordBatch::try_new(delta_schema(metadata), columns).map_err(failure::corrupt)?;
-    codec::encode(&batch, caps).map_err(encode_error)
+    codec::encode(&batch, caps).map_err(ipc_error)
 }
 
 /// Stream a strictly ordered, duplicate-free mutation iterator into one PK delta
 /// IPC object without materializing an intermediate `Vec<ExactMutation>`.
 pub(crate) fn delta_stream(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     parent: Generation,
     generation: Generation,
     checkpoint: u64,
@@ -177,7 +182,7 @@ pub(crate) fn delta_stream(
             }
             Some(value) => {
                 deleted.append_value(false);
-                revisions.append_value(value.stamp.revision);
+                revisions.append_value(value.stamp.csn);
                 ordinals.append_value(value.stamp.mutation_ordinal);
                 cluster_mins.append_value(value.file.cluster_min());
                 file_ids.append_value(value.file.file_id());
@@ -195,13 +200,13 @@ pub(crate) fn delta_stream(
         Arc::new(row_ordinals.finish()),
     ];
     let batch = RecordBatch::try_new(delta_schema(metadata), columns).map_err(failure::corrupt)?;
-    codec::encode(&batch, caps).map_err(encode_error)
+    codec::encode(&batch, caps).map_err(ipc_error)
 }
 
 pub(crate) use crate::format::exact::snapshot_schema;
 
 pub(super) fn snapshot_bytes(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     generation: Generation,
     checkpoint: u64,
     shards: &[StoredShard],
@@ -233,8 +238,9 @@ pub(super) fn snapshot_bytes(
                 .iter()
                 .map(|shard| {
                     Some(match shard.local.layout {
-                        super::shard::KeyLayout::Fixed16 => 1,
-                        super::shard::KeyLayout::Variable => 2,
+                        super::shard::ShardLayout::Fixed16 => 1,
+                        super::shard::ShardLayout::Variable => 2,
+                        super::shard::ShardLayout::Inline15 => 3,
                     })
                 })
                 .chain((0..file_count).map(|_| None)),
@@ -244,13 +250,13 @@ pub(super) fn snapshot_bytes(
         file_ids,
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(failure::corrupt)?;
-    codec::encode(&batch, caps).map_err(encode_error)
+    codec::encode(&batch, caps).map_err(ipc_error)
 }
 
 /// Limit a rewrite at the selected head to one recoverable PK delta.
 /// This only excludes impossible shapes. Longer keys still require the
 /// full IPC check at publication. A later delete can reduce the next plan.
-pub(crate) fn relocation_limit(max_rows: u64, object_bytes: u64) -> Result<u64, EngineError> {
+pub(crate) fn relocation_limit(max_rows: u64, caps: ArtifactCaps) -> Result<u64, EngineError> {
     let schema = delta_schema(HashMap::new());
     let mut low = 0;
     let mut high = max_rows.min(i32::MAX as u64);
@@ -266,8 +272,8 @@ pub(crate) fn relocation_limit(max_rows: u64, object_bytes: u64) -> Result<u64, 
             object_bytes: 0,
             selection_items: 0,
         };
-        let bound = crate::format::IpcBounds::for_schema(&schema, shape).map_err(encode_error)?;
-        if bound.fits(object_bytes, object_bytes.saturating_mul(3)) {
+        let bound = crate::format::IpcBounds::for_schema(&schema, shape).map_err(ipc_error)?;
+        if bound.fits(caps.encoded, caps.decoded) {
             low = rows;
         } else {
             high = rows - 1;
@@ -279,10 +285,22 @@ pub(crate) fn relocation_limit(max_rows: u64, object_bytes: u64) -> Result<u64, 
 #[cfg(test)]
 #[test]
 fn compaction_pk_delta_must_fit_one_recoverable_object() {
-    let limit = relocation_limit(500_000, 64 << 20).unwrap();
+    let caps = ArtifactCaps {
+        encoded: 64 << 20,
+        decoded: 192 << 20,
+    };
+    let limit = relocation_limit(500_000, caps).unwrap();
+    let small = ArtifactCaps {
+        encoded: 32 << 20,
+        decoded: 96 << 20,
+    };
+    assert!(relocation_limit(500_000, small).unwrap() < limit);
     assert!((181_800..225_900).contains(&limit));
-    assert_eq!(relocation_limit(8192, 64 << 20).unwrap(), 8192);
-    assert_eq!(relocation_limit(100, 1).unwrap(), 0);
+    assert_eq!(relocation_limit(8192, caps).unwrap(), 8192);
+    assert_eq!(
+        relocation_limit(100, ArtifactCaps { decoded: 1, ..caps }).unwrap(),
+        0
+    );
 }
 
 pub(super) fn delta_schema(metadata: HashMap<String, String>) -> SchemaRef {

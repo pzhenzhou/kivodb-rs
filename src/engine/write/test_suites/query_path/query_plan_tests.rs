@@ -13,7 +13,7 @@ use super::WriteTable;
 use super::maintenance_tests::create;
 use super::query_tests::{database, indexed, readers};
 use super::tests::{batch, until};
-use crate::api::{QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+use crate::api::{IndexTracker, QueryRequest, Reader, RecordCursor, Visibility, Writer};
 use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
 use crate::query::QueryCursor;
@@ -37,7 +37,7 @@ async fn rows(table: &WriteTable, sql: &str) -> Result<Vec<arrow_array::RecordBa
 /// Put rows and wait until Q covers them.
 async fn indexed_rows(table: &WriteTable, ids: Vec<i64>) {
     let result = table.put(batch(ids)).await.unwrap();
-    table.await_queryable(result.revision()).await.unwrap();
+    table.await_indexed(result.commit_point()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -285,8 +285,8 @@ async fn the_pk_operator_reads_the_tail_primary_index_in_order() {
     let key = snapshot
         .view()
         .roots
-        .primary()
-        .keys()
+        .winners()
+        .map(|(key, _)| key)
         .next()
         .unwrap()
         .clone();
@@ -408,7 +408,7 @@ mod plan_cache {
     use arrow_schema::SchemaRef;
     use datafusion::common::ScalarValue;
 
-    use crate::api::{QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+    use crate::api::{IndexTracker, QueryRequest, Reader, RecordCursor, Visibility, Writer};
     use crate::domain::error::EngineError;
     use crate::query::path_probe::Trace;
     use crate::query::tests::Registering;
@@ -481,7 +481,7 @@ mod plan_cache {
             .unwrap();
         let table = create(&db, "events").await;
         let token = table.put(batch(vec![1, 2, 3])).await.unwrap();
-        table.await_queryable(token.revision()).await.unwrap();
+        table.await_indexed(token.commit_point()).await.unwrap();
         let work = &table.inner.service.queries.hooks.work;
         let sql = "SELECT id FROM events WHERE id >= $1";
         let before = work.counts()[0];
@@ -521,7 +521,7 @@ mod plan_cache {
             .unwrap();
         let table = create(&db, "events").await;
         let token = table.put(batch(vec![1, 2, 3])).await.unwrap();
-        table.await_queryable(token.revision()).await.unwrap();
+        table.await_indexed(token.commit_point()).await.unwrap();
         let sql = "SELECT id,count(*) FROM events WHERE id >= $1 GROUP BY id ORDER BY id";
         let work = &table.inner.service.queries.hooks.work;
         let trace = Trace::new(table.identity());

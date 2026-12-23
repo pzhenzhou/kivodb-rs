@@ -8,7 +8,7 @@ use super::TableSpec;
 use super::contracts::*;
 use super::persistence::{self as disk, CURRENT, Limits, Pointer, View};
 use crate::common::config::CURRENT_POINTER_BYTES;
-use crate::common::identity::{LogIdentity, fresh_id};
+use crate::common::identity::{TableHistory, fresh_id};
 use crate::common::schema::TableDef;
 use crate::object_store::*;
 
@@ -157,9 +157,9 @@ impl Catalog {
         // Bound input before it occupies a service queue slot.
         spec.clone()
             .compile(
-                LogIdentity {
+                TableHistory {
                     table_id: "validation".into(),
-                    history_epoch: "validation".into(),
+                    history_id: "validation".into(),
                 },
                 &Default::default(),
             )
@@ -342,9 +342,9 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         }
         let definition = Arc::new(
             spec.compile(
-                LogIdentity {
+                TableHistory {
                     table_id: fresh_id(),
-                    history_epoch: fresh_id(),
+                    history_id: fresh_id(),
                 },
                 &self.limits.schema,
             )
@@ -612,9 +612,9 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         // A no-op DROP creates no history and persists only the optional-identity receipt.
         let control_receipt = DdlReceipt {
             operation_id: receipt.operation_id.clone(),
-            identity: receipt.identity.clone().unwrap_or(LogIdentity {
+            identity: receipt.identity.clone().unwrap_or(TableHistory {
                 table_id: "no-op".into(),
-                history_epoch: "no-op".into(),
+                history_id: "no-op".into(),
             }),
             generation,
             publication_id: receipt.publication_id.clone(),

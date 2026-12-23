@@ -83,16 +83,16 @@ impl HistoryLog {
                 }
             }
             let mut schemas = history.schemas.clone();
-            let mut last = history.metadata.last_revision;
+            let mut last = history.metadata.last_csn;
             for record in &prepared.bindings {
                 let expected = last
                     .checked_add(1)
                     .ok_or_else(|| invalid("revision overflow"))?;
-                if record.revision != expected {
+                if record.csn != expected {
                     return Err(WalError::RevisionMismatch {
                         identity: prepared.identity.clone(),
                         expected,
-                        actual: record.revision,
+                        actual: record.csn,
                     });
                 }
                 codec::apply_schema_binding(
@@ -100,10 +100,10 @@ impl HistoryLog {
                     record.schema_version,
                     record.definition.as_ref(),
                 )?;
-                last = record.revision;
+                last = record.csn;
             }
             let mut metadata = history.metadata.clone();
-            metadata.last_revision = last;
+            metadata.last_csn = last;
             let mut batch = LogBatch::default();
             batch
                 .add_entries::<Entries>(history.group, &prepared.entries)
@@ -123,8 +123,8 @@ impl HistoryLog {
             });
             let receipt = DurableReceipt {
                 identity: prepared.identity.clone(),
-                first_revision: prepared.bindings[0].revision,
-                last_revision: last,
+                first_csn: prepared.bindings[0].csn,
+                last_csn: last,
                 record_count: prepared.bindings.len(),
                 encoded_bytes: prepared.encoded_bytes,
             };
@@ -137,8 +137,8 @@ impl HistoryLog {
         if let Err(source) = result {
             return Err(AppendError::OutcomeUnknown {
                 identity: receipt.identity,
-                first_revision: receipt.first_revision,
-                last_revision: receipt.last_revision,
+                first_csn: receipt.first_csn,
+                last_csn: receipt.last_csn,
                 source: Box::new(source),
             });
         }

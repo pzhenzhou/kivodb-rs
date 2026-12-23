@@ -155,14 +155,14 @@ fn a3_conform_canonical_types_and_corruption() {
 fn a3_file_schema_uses_field_ids_and_storage_types() {
     use crate::catalog::TableSpec;
     use crate::common::config::SchemaLimits;
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
     use crate::storage::relation;
     let spec:TableSpec=serde_json::from_value(serde_json::json!({"name":"schema","columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
     let table = spec
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &SchemaLimits::default(),
         )

@@ -4,9 +4,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{batch, s3_setup};
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::common::config::AnalyticsFormatLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::format::page::LeafValue;
 use crate::format::page::gc_graph::GraphValue;
 use crate::gc::owner;
@@ -24,14 +24,14 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
     let directory = tempfile::tempdir().unwrap();
     let (config, table, store) = s3_setup(&format!("http://{address}"), &directory).await;
     let first = table.put(batch(vec![1, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     let old = table.read_view().unwrap();
     let old_manifest = old.base_manifest().unwrap().clone();
     let second = table.put(batch(vec![2, 3])).await.unwrap();
-    table.await_queryable(second.revision()).await.unwrap();
+    table.await_indexed(second.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -40,9 +40,9 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
         table.inner.service.resources.clone(),
         config.analytics_write.clone(),
         directory.path().join("gc-graph"),
-        LogIdentity {
+        TableHistory {
             table_id: "graph".into(),
-            history_epoch: "metadata".into(),
+            history_id: "metadata".into(),
         },
     )
     .unwrap();

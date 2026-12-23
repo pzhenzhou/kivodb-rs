@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{self, Instant};
 
 use super::fixtures;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::directory::{ExactDirectory, ExactLocation, ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, PkRequest, PkSnapshot};
@@ -24,13 +24,13 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
     let config = publication_tests::configured(&dir);
     let (service, table, _, reader) = fixtures::setup(&config).await;
     let first = table.put(tests::batch(vec![7, 9])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     let keys: Vec<_> = table
         .read_view()
         .unwrap()
         .roots()
-        .primary()
-        .keys()
+        .winners()
+        .map(|(key, _)| key)
         .cloned()
         .collect();
     table.request_checkpoint().unwrap().wait().await.unwrap();
@@ -125,7 +125,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
         Err(EngineError::Unsupported { .. })
     ));
     let mut wrong_history = (*snapshot).clone();
-    wrong_history.identity.history_epoch = "different-history".into();
+    wrong_history.identity.history_id = "different-history".into();
     assert!(matches!(
         source
             .lookup_batch(request(Arc::new(wrong_history), keys.clone(), 1 << 20))
@@ -177,31 +177,29 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
     }
     *table.inner.pk_source.lock().unwrap() = source.clone();
     let second = table.put(tests::batch(vec![7, 7, 11])).await.unwrap();
-    table.await_queryable(second.revision()).await.unwrap();
+    table.await_indexed(second.commit_point()).await.unwrap();
     let current = table.read_view().unwrap();
-    let winner = current.roots().primary().get(&keys[0]).unwrap();
+    let winner = current.roots().winner(keys[0].as_bytes()).unwrap();
     assert_eq!(winner.stamp.mutation_ordinal, 1);
     assert_eq!(
         current
             .roots()
-            .live()
-            .values()
-            .map(|page| page.cardinality())
+            .live_pages()
+            .map(|(_, page)| page.cardinality())
             .sum::<u64>(),
         2
     );
     assert_eq!(
         current
             .roots()
-            .base_overlay()
-            .values()
-            .map(|file| file.cardinality())
+            .overlays()
+            .map(|(_, file)| file.cardinality())
             .sum::<u64>(),
         1
     );
     let calls = lookups.load(Ordering::Relaxed);
     let third = table.put(tests::batch(vec![7])).await.unwrap();
-    table.await_queryable(third.revision()).await.unwrap();
+    table.await_indexed(third.commit_point()).await.unwrap();
     assert_eq!(
         lookups.load(Ordering::Relaxed),
         calls,
@@ -212,10 +210,10 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
             .as_ref()
             .unwrap()
             .stamp
-            .revision,
+            .csn,
         1
     );
-    assert!(view.roots().base_overlay().is_empty());
+    assert!(view.roots().overlays().next().is_none());
     // Cancellation drops the waiter, not the accepted lookup or its resources.
     let hold = Arc::new(LookupHold::default());
     let mut blocked =

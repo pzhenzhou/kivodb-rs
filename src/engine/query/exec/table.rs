@@ -2,6 +2,11 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use arrow_schema::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
@@ -25,13 +30,81 @@ use crate::query::dynamic::projection as path_projection;
 use crate::query::error::to_datafusion;
 use crate::query::source::FileScan;
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct PlanningWork {
+    pub(crate) state_builds: AtomicUsize,
+    pub(crate) table_registrations: AtomicUsize,
+    counts: [AtomicUsize; 4],
+    pub(crate) grant: AtomicUsize,
+    pub(crate) trace_tree: std::sync::atomic::AtomicBool,
+    pub(crate) tree: Mutex<Vec<(String, usize)>>,
+    pub(crate) legacy: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl PlanningWork {
+    pub(crate) fn counts(&self) -> [usize; 4] {
+        self.counts.each_ref().map(|v| v.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+impl KivoTable {
+    pub(super) fn record_registration(&self) {
+        self.work
+            .table_registrations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_tree(&self, plan: &dyn datafusion::physical_plan::ExecutionPlan) {
+        if self.work.trace_tree.load(Ordering::Relaxed) {
+            fn visit(
+                plan: &dyn datafusion::physical_plan::ExecutionPlan,
+                tree: &mut Vec<(String, usize)>,
+            ) {
+                tree.push((
+                    plan.name().into(),
+                    plan.properties().partitioning.partition_count(),
+                ));
+                for child in plan.children() {
+                    visit(child.as_ref(), tree);
+                }
+            }
+            let mut tree = Vec::new();
+            visit(plan, &mut tree);
+            *self.work.tree.lock().unwrap() = tree;
+        }
+    }
+
+    pub(super) fn reference(&self) -> bool {
+        self.work.legacy.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn parsed(&self) {
+        self.work.counts[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn optimized(&self) {
+        self.work.counts[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn built(&self) {
+        self.work.counts[2].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn selected(&self) {
+        self.work.counts[3].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The table at one snapshot. Every reference to the table in one query uses
 /// this snapshot.
 #[derive(Debug)]
 pub(in crate::query) struct KivoTable {
     schema: SchemaRef,
     #[cfg(test)]
-    pub(super) work: Arc<crate::query::plan_cache::PlanningWork>,
+    work: Arc<PlanningWork>,
     views: OnceLock<()>,
     defer_filtered: OnceLock<Arc<TableDef>>,
     pending: OnceLock<()>,
@@ -42,10 +115,18 @@ pub(in crate::query) struct KivoTable {
 
 impl KivoTable {
     pub(in crate::query) fn unbound(schema: SchemaRef) -> Self {
+        Self::from_schema(
+            schema,
+            #[cfg(test)]
+            Arc::default(),
+        )
+    }
+
+    fn from_schema(schema: SchemaRef, #[cfg(test)] work: Arc<PlanningWork>) -> Self {
         Self {
             schema,
             #[cfg(test)]
-            work: Arc::default(),
+            work,
             paths: OnceLock::new(),
             defer_filtered: OnceLock::new(),
             pending: OnceLock::new(),
@@ -56,10 +137,7 @@ impl KivoTable {
     }
 
     #[cfg(test)]
-    pub(in crate::query) fn with_work(
-        mut self,
-        work: Arc<crate::query::plan_cache::PlanningWork>,
-    ) -> Self {
+    pub(in crate::query) fn with_work(mut self, work: Arc<PlanningWork>) -> Self {
         self.work = work;
         self
     }
@@ -122,7 +200,12 @@ impl KivoTable {
 
     #[cfg(test)]
     pub(in crate::query) fn new(context: Arc<ScanContext>) -> Self {
-        let table = Self::unbound(context.schema.clone());
+        Self::observed(context, Arc::default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn observed(context: Arc<ScanContext>, work: Arc<PlanningWork>) -> Self {
+        let table = Self::from_schema(context.schema.clone(), work);
         table.context.set(context).expect("new query table");
         table
     }
@@ -292,7 +375,7 @@ impl KivoTable {
             partitions: context.partitions,
         };
         #[cfg(test)]
-        self.work.selected();
+        self.selected();
         let selected = description
             .select(&context.snapshot, &blooms)
             .await
@@ -322,6 +405,7 @@ impl KivoTable {
                 })
             })
             .collect();
+        context.base.reads.registration.record_selected(tasks.len());
         let tail_pages = tail::prune_pages(&context.snapshot, rows.tail(), &tail_filter);
         let tail = tail::groups(tail_pages);
         if let Some(limit) = limit {

@@ -10,7 +10,7 @@ use super::super::publication_tests::Memory;
 use super::super::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
 use super::super::{analytics_tests, compaction, publication_tests};
 use super::*;
-use crate::api::{QueryableTracker, Writer};
+use crate::api::{IndexTracker, Writer};
 use crate::catalog::PhysicalLayoutSpec;
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::LocalReady;
@@ -26,7 +26,7 @@ use crate::index::base::{
 use crate::object_store::{S3Credentials, S3Store};
 use crate::resources::Retained;
 use crate::storage::analytics::{DirectoryKind, FileState, ObjectKind, ObjectRef};
-use crate::wal::{AppendGroup, DecidedRecord, SchemaDefinition};
+use crate::wal::{AppendGroup, CommitRecord, SchemaDefinition};
 use crate::{authority, lifecycle};
 
 pub(in crate::write) async fn setup(
@@ -184,7 +184,7 @@ pub(super) async fn wait_s3(mut ready: impl FnMut() -> bool) {
     .expect("S6 S3 condition deadline");
 }
 
-pub(super) async fn persist_and_replay(table: &WriteTable, record: DecidedRecord) {
+pub(super) async fn persist_and_replay(table: &WriteTable, record: CommitRecord) {
     table
         .inner
         .service
@@ -382,7 +382,7 @@ impl CompactionSource for RepeatedRowSource {
 
 pub(in crate::write) async fn compaction_flush_values(table: &WriteTable, values: Vec<i64>) {
     let result = table.put(batch(values)).await.unwrap();
-    table.await_queryable(result.revision()).await.unwrap();
+    table.await_indexed(result.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -455,6 +455,28 @@ impl CompactionSource for HeldCompactionSource {
             CompactionSource::open(self.reader.as_ref(), request).await
         })
     }
+}
+
+/// Exercise the whole three-file mapping even when a cheaper pair ranks first.
+pub(super) fn three_file_plan(table: &WriteTable, files: &[FileState]) -> Candidate {
+    use crate::checkpoint::compaction::{catalog, select};
+    assert_eq!(files.len(), 3);
+    let entries: Vec<_> = files
+        .iter()
+        .map(|f| {
+            let entry = catalog::entry(f.clone(), None).unwrap();
+            entry
+                .closing
+                .set(crate::storage::analytics::file_write::ClosingReason::EarlyFlush)
+                .unwrap();
+            entry
+        })
+        .collect();
+    let cfg = table.compaction_config();
+    select::evaluate(entries.clone(), &entries, &cfg, cfg.fan_in, false)
+        .unwrap()
+        .candidate()
+        .expect("three eligible inputs")
 }
 
 pub(super) async fn fixed_compaction(table: &WriteTable, candidate: Candidate) -> LocalReady {

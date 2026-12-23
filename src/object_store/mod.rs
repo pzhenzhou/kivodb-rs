@@ -11,7 +11,7 @@ pub(crate) mod hash_probe;
 pub(crate) use retry_quota::RETRY_QUOTA_TOKENS;
 pub use retry_quota::RetryQuota;
 #[cfg(test)]
-pub(crate) use s3::version_token_bound;
+pub(crate) use s3::version_tag_bound;
 pub use s3::{S3Credentials, S3Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,7 +55,7 @@ impl From<ObjectKey> for String {
     }
 }
 
-/// Adapter-owned opaque condition token, not an ordering counter or digest.
+/// Adapter-owned opaque condition tag, not an ordering counter or digest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ObjectVersion(pub(crate) String);

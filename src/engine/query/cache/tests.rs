@@ -146,6 +146,7 @@ pub(crate) fn hold_capacity(service: &QueryService, headroom: usize) -> Vec<arro
     for block in 0..store.capacity.saturating_sub(headroom).div_ceil(payload) {
         let array: ArrayRef = Arc::new(StringArray::from(vec!["p".repeat(payload)]));
         let key = ColumnKey {
+            sparse: None,
             digest: [91; 32],
             length: 1,
             schema: [92; 32],
@@ -1005,9 +1006,21 @@ async fn disk_disabled_verified_ram_hits_skip_crc_until_eviction() {
     cache.close().await;
 }
 
-/// Preserve admission hints and immutable metadata while cooling Arrow blocks.
+/// Preserve immutable metadata while cooling Arrow blocks.
 pub(crate) async fn clear_columns(service: &QueryService) {
-    service.cache.store.clear_columns().await;
+    service
+        .cache
+        .store
+        .remove_if(|value| matches!(value, super::store::CacheValue::Column(_)))
+        .await;
+}
+
+pub(crate) async fn clear_verified(service: &QueryService) {
+    service
+        .cache
+        .store
+        .remove_if(|value| matches!(value, super::store::CacheValue::Verified(_)))
+        .await;
 }
 
 #[path = "lease_tests.rs"]

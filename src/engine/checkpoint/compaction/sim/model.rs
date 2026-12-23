@@ -190,9 +190,9 @@ pub(super) fn policy_step(
         Phase::Draining => config.quiet_fan_in,
     };
     let rejected = &state.rejected;
-    let selection = select::choose(
+    let selection = select::choose_for_rewrite(
         catalog,
-        config,
+        select::test_limits(config, matches!(phase, Phase::Draining)),
         threshold,
         state.dead_rounds >= DEAD_WAIT_ROUNDS,
         u64::MAX,
@@ -360,7 +360,7 @@ impl Model {
                 if file.override_bytes == 0 {
                     entry
                 } else {
-                    tests::with_override(&entry, file.override_bytes)
+                    tests::with_patch(&entry, file.override_bytes)
                 }
             })
             .collect();
@@ -790,7 +790,7 @@ impl WriteCost {
 }
 
 #[test]
-fn compaction_override_only_drain_reduces_potential_and_terminates() {
+fn compaction_override_only_drain_leaves_physical_layout_alone() {
     let mut model = Model::new(CompactionConfig::default(), 16);
     model.flush(&[Operation::Put(1), Operation::Put(2)]);
     model.files.values_mut().next().unwrap().override_bytes = 32;
@@ -803,14 +803,7 @@ fn compaction_override_only_drain_reduces_potential_and_terminates() {
         &mut policy,
         Phase::Draining,
     );
-    assert_eq!(step.candidate.unwrap().reason, Reason::Overrides);
-    assert!(model.compact_once(Phase::Draining, &mut policy));
-    let after = model.potential();
-    assert!(after < before);
-    assert_eq!(
-        (after.dead_rows, after.files, after.live_fanout),
-        (before.dead_rows, before.files, before.live_fanout)
-    );
-    assert_eq!((after.override_files, after.override_bytes), (0, 0));
+    assert!(step.candidate.is_none());
+    assert_eq!(model.potential(), before);
     assert!(!model.compact_once(Phase::Draining, &mut policy));
 }

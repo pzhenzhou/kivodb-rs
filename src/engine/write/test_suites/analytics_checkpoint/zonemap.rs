@@ -1,7 +1,7 @@
 //! Zone map publication accounting uses real Put and checkpoint construction.
 use super::super::publication_tests;
 use super::*;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zonemap_32k_random_mutations_report_uploaded_bytes_and_preserve_old_view() {
@@ -29,7 +29,7 @@ async fn zonemap_32k_random_mutations_report_uploaded_bytes_and_preserve_old_vie
                 .put(batch((offset..offset + 1024).collect()))
                 .await
                 .unwrap();
-            table.await_queryable(result.revision()).await.unwrap();
+            table.await_indexed(result.commit_point()).await.unwrap();
         }
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
@@ -67,7 +67,7 @@ async fn zonemap_32k_random_mutations_report_uploaded_bytes_and_preserve_old_vie
     }
     for keys in keys.chunks(1024) {
         let result = table.put(batch(keys.to_vec())).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
     }
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();

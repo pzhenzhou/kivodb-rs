@@ -202,7 +202,7 @@ impl PkSnapshot for ExactPkSource {
                                     resource: "exact PK results",
                                 })?;
                             if value.ordinal >= state.data().row_count()
-                                || value.stamp.revision > request.snapshot.checkpoint
+                                || value.stamp.csn > request.snapshot.checkpoint
                             {
                                 return Err(corrupt("exact PK row domain"));
                             }

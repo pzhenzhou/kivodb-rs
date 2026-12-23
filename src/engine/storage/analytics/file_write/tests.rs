@@ -56,9 +56,9 @@ fn writer(
         ledger,
         config,
         directory,
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
     )
     .unwrap()
@@ -274,8 +274,8 @@ async fn cancellation_drains_encoding_and_source_mutation_is_detected_before_net
         FileWriteConfig::default(),
         ledger.clone(),
     );
-    let ticket = writer.encode(batch(64, 64 << 10)).unwrap();
-    drop(ticket);
+    let observer = writer.encode(batch(64, 64 << 10)).unwrap();
+    drop(observer);
     writer.close().await.unwrap();
     assert_eq!(ledger.used("file encoding jobs"), 0);
     assert_eq!(ledger.used("file temporary"), 0);
@@ -637,9 +637,9 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
             ledger.clone(),
             FileWriteConfig::default(),
             dir.path().join(sub),
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
         )
         .unwrap()
@@ -662,7 +662,7 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
             .wait()
             .await
             .unwrap();
-        let ticket = compaction_writer
+        let observer = compaction_writer
             .upload_object_owned(
                 file,
                 ObjectKey::new(format!("rust-analytics-1/compaction-{i}")).unwrap(),
@@ -671,7 +671,7 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
                 None,
             )
             .unwrap();
-        held_tickets.push(ticket);
+        held_tickets.push(observer);
     }
     tokio::time::timeout(Duration::from_secs(5), store.entered.acquire_many(4))
         .await
@@ -728,8 +728,8 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
     ));
 
     store.release.add_permits(5);
-    for ticket in held_tickets {
-        ticket.wait().await.unwrap();
+    for observer in held_tickets {
+        observer.wait().await.unwrap();
     }
     fifth_ticket.wait().await.unwrap();
     compaction_writer.close().await.unwrap();
@@ -760,7 +760,7 @@ fn t3_encode_artifact_offloads_closure_off_async_worker_and_detects_tamper() {
             );
             let barrier = Arc::new(Barrier::new(2));
             let worker_barrier = barrier.clone();
-            let ticket = writer
+            let observer = writer
                 .encode_artifact(1024, 4096, move || {
                     // If this closure ran on the single-threaded Tokio worker, this wait
                     // would deadlock because the sibling async task could never be polled.
@@ -775,7 +775,7 @@ fn t3_encode_artifact_offloads_closure_off_async_worker_and_detects_tamper() {
                 tokio::task::yield_now().await;
                 barrier.wait();
             });
-            let EncodedArtifact { file, .. } = ticket.wait().await.unwrap();
+            let EncodedArtifact { file, .. } = observer.wait().await.unwrap();
             unblocker.await.unwrap();
 
             // Tampering with the encoded temp file must still be rejected on reread SHA-256.
@@ -863,7 +863,11 @@ async fn compaction_split_cap_releases_partial_files_and_leases() {
         ledger.clone(),
     );
     let result = owner
-        .encode_with_stats(batch(16, 64 << 10), 8, Some(2))
+        .encode_with_stats(
+            batch(16, 64 << 10),
+            8,
+            Some(RewritePolicy::new(2, 200 << 10)),
+        )
         .unwrap()
         .wait()
         .await;
@@ -890,7 +894,7 @@ async fn compaction_packs_three_files_without_an_extra_split() {
         ledger.clone(),
     );
     let files = owner
-        .encode_with_stats(batch(100, 4096), 8, Some(3))
+        .encode_with_stats(batch(100, 4096), 8, Some(RewritePolicy::new(3, 150 << 10)))
         .unwrap()
         .wait()
         .await
@@ -924,7 +928,7 @@ async fn compaction_front_loaded_skew_preserves_order_and_leases() {
     let binary = BinaryArray::from_iter_values(payloads.iter().map(Vec::as_slice));
     let input = RecordBatch::try_from_iter([("bytes", Arc::new(binary) as ArrayRef)]).unwrap();
     let encoded = owner
-        .encode_with_stats(input.clone(), 8, Some(2))
+        .encode_with_stats(input.clone(), 8, Some(RewritePolicy::new(2, 128 << 10)))
         .unwrap()
         .wait()
         .await
@@ -991,4 +995,88 @@ async fn compaction_publication_uses_checkpoint_artifact_cap_and_shared_leases()
     drop(encoded);
     data.close().await.unwrap();
     assert_eq!(ledger.used("file temporary"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_canonical_and_encoded_boundaries_are_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let input = batch(1024, 1024);
+    // Packing measures the compact take, not the original array capacity.
+    let indices = arrow_array::UInt64Array::from_iter_values(0..input.num_rows() as u64);
+    let compact = arrow_select::take::take_record_batch(&input, &indices).unwrap();
+    let canonical = DataInput::inspect(&compact).unwrap().canonical_bytes();
+    let owner = writer(
+        dir.path().join("packed"),
+        FileWriteConfig {
+            target_bytes: 128 << 10,
+            file_bytes: 128 << 10,
+            ..Default::default()
+        },
+        ledger.clone(),
+    );
+    assert!(canonical > 128 << 10);
+    for target in [canonical, canonical - 1] {
+        let result = owner
+            .encode_with_stats(input.clone(), 8, Some(RewritePolicy::new(1, target)))
+            .unwrap()
+            .wait()
+            .await;
+        if target == canonical {
+            let files = result.unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(files[0].length() <= 128 << 10);
+        } else {
+            assert!(matches!(result, Err(EngineError::CompactionNoBenefit)));
+        }
+    }
+    // One highly compressible list exceeds the encoded limit in canonical form.
+    let list = arrow_array::ListArray::from_iter_primitive::<arrow_array::types::Int64Type, _, _>(
+        [Some(vec![Some(7); 32768])],
+    );
+    let nested = RecordBatch::try_from_iter([("list", Arc::new(list) as ArrayRef)]).unwrap();
+    assert!(DataInput::inspect(&nested).unwrap().canonical_bytes() > 128 << 10);
+    let packed = owner
+        .encode_with_stats(nested, 8, Some(RewritePolicy::new(1, 2 << 20)))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(packed.len(), 1);
+    assert!(packed[0].length() <= 128 << 10);
+    drop(packed);
+    let single = noise_batch(1, 64 << 10);
+    let files = owner.encode(single.clone()).unwrap().wait().await.unwrap();
+    let encoded = files[0].length();
+    drop(files);
+    owner.close().await.unwrap();
+    for limit in [encoded, encoded - 1] {
+        let writer = writer(
+            dir.path().join(limit.to_string()),
+            FileWriteConfig {
+                target_bytes: limit,
+                file_bytes: limit,
+                ..Default::default()
+            },
+            ledger.clone(),
+        );
+        let result = writer
+            .encode_with_stats(single.clone(), 8, Some(RewritePolicy::new(1, canonical)))
+            .unwrap()
+            .wait()
+            .await;
+        if limit == encoded {
+            assert_eq!(result.unwrap()[0].length(), encoded);
+        } else {
+            assert!(matches!(
+                result,
+                Err(EngineError::ResourceExhausted {
+                    resource: "single analytics row"
+                })
+            ));
+        }
+        writer.close().await.unwrap();
+    }
+    assert_eq!(ledger.used("file temporary"), 0);
+    assert_eq!(ledger.used("file scratch"), 0);
 }

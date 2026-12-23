@@ -7,12 +7,12 @@ use arrow_schema::{DataType, Field, Schema};
 use tokio::sync::oneshot;
 use tokio::task;
 
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::domain::error::EngineError;
 use crate::domain::key::KeyCodec;
 use crate::domain::record::{
-    DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+    CommitBody, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
 };
 use crate::query::cache_tests;
 use crate::query::tests::ResolutionHold;
@@ -78,7 +78,7 @@ async fn put(
         model.insert(key, value);
     }
     if indexed {
-        table.await_queryable(outcome.revision()).await.unwrap();
+        table.await_indexed(outcome.commit_point()).await.unwrap();
     }
 }
 
@@ -91,21 +91,21 @@ async fn checkpoint(table: &WriteTable) {
 // Delete has no public write API. Supply a decided WAL record and replay it,
 // as the recovery fixtures do. No Put is in flight and index is paused.
 async fn delete(table: &WriteTable, model: &mut BTreeMap<i64, i64>, keys: &[i64]) {
-    let revision = table.progress().unwrap().ingested().revision + 1;
+    let csn = table.watermarks().unwrap().committed().csn + 1;
     let definition = &table.inner.definition;
     let payload = batch(&keys.iter().map(|key| (*key, 0)).collect::<Vec<_>>());
     let codec = KeyCodec::new(definition.limits());
     let bound = codec.bind(definition, &payload).unwrap();
-    let record = DecidedRecord {
-        revision,
+    let record = CommitRecord {
+        csn,
         schema_version: definition.schema_version(),
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             effect_digest: None,
-            operation_id: format!("delete-{revision}"),
+            operation_id: format!("delete-{csn}"),
             request_digest: [0; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,
-                revision,
+                csn,
                 observed_checkpoint: 0,
                 affected_rows: keys.len() as u64,
             },
@@ -506,12 +506,12 @@ async fn compound_primary_model(kind: MutationKind) {
             .await
             .unwrap();
         model.insert((1, 10), 1);
-        table.await_queryable(first.revision()).await.unwrap();
+        table.await_indexed(first.commit_point()).await.unwrap();
         checkpoint(&table).await;
         let at_q = model.clone();
         table.inner.publication.lock().unwrap().index.pause = Some("PK order model".into());
         match kind {
-            MutationKind::Assign => unreachable!("model enumerates Put and Delete"),
+            MutationKind::Patch => unreachable!("model enumerates Put and Delete"),
             MutationKind::Put => {
                 table
                     .put(Put {
@@ -524,21 +524,21 @@ async fn compound_primary_model(kind: MutationKind) {
             }
             MutationKind::Delete => {
                 // Delete has no public API. Replay a decided logical PK while index is paused.
-                let revision = table.progress().unwrap().ingested().revision + 1;
+                let csn = table.watermarks().unwrap().committed().csn + 1;
                 let definition = &table.inner.definition;
                 let payload = compound_batch(1, 10, 0);
                 let codec = KeyCodec::new(definition.limits());
                 let bound = codec.bind(definition, &payload).unwrap();
-                let record = DecidedRecord {
-                    revision,
+                let record = CommitRecord {
+                    csn,
                     schema_version: definition.schema_version(),
-                    body: RecordBody::Data {
+                    body: CommitBody::Data {
                         effect_digest: None,
-                        operation_id: format!("delete-{revision}"),
+                        operation_id: format!("delete-{csn}"),
                         request_digest: [0; 32],
                         result: OperationResult {
                             status: OperationStatus::Succeeded,
-                            revision,
+                            csn,
                             observed_checkpoint: 0,
                             affected_rows: 1,
                         },
@@ -726,12 +726,12 @@ async fn fixed_projection_follows_surviving_base_ordinals() {
     checkpoint(&table).await;
     let trace = crate::query::path_probe::Trace::new(table.identity());
     let update = batch(&[(100, -1)]).project(&[0, 1]).unwrap();
-    let revision = table
+    let csn = table
         .update(crate::api::Update::new(update))
         .await
         .unwrap()
-        .revision();
-    table.await_queryable(revision).await.unwrap();
+        .commit_point();
+    table.await_indexed(csn).await.unwrap();
     let one = "SELECT version FROM realtime_model WHERE id > 99 AND id < 101";
     let result = collect(&table, QueryRequest::new(one)).await;
     assert_eq!(integers(&result[0], "version"), [-1]);
@@ -764,11 +764,7 @@ async fn fixed_projection_follows_surviving_base_ordinals() {
         assert_eq!(work.1, 0, "{sql}");
         assert_eq!(
             work.0,
-            if expected == 0 {
-                vec![]
-            } else {
-                vec![expected]
-            },
+            if expected == 0 { vec![] } else { vec![1] },
             "{sql}"
         );
         assert_eq!(

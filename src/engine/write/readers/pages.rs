@@ -51,7 +51,7 @@ impl<S: MetadataObjects> Reader<S> {
             .map_err(corrupt)?;
         let binding = PageSchema {
             table: self.schema.identity().table_id.clone(),
-            history: self.schema.identity().history_epoch.clone(),
+            history: self.schema.identity().history_id.clone(),
             directory: kind,
             level,
             comparator: match kind {

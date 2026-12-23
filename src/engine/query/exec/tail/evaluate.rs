@@ -126,7 +126,7 @@ impl<'a> Window<'a> {
             let view = self.snapshot.view();
             let span = view.roots().updates().overlay_range(
                 view.schema().fields()[index].id,
-                &crate::index::Container::Tail(page.raw.record.revision),
+                &crate::index::Container::Tail(page.raw.record.csn),
                 span,
                 page.start..page.end,
             )?;

@@ -5,7 +5,7 @@ use vortex::io::runtime::tokio::TokioRuntime;
 
 use super::super::{analytics_tests, input, publication_tests};
 use super::*;
-use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, OperationState, OperationTracker, ServiceLifecycle, Writer};
 use crate::common::config::{AnalyticsFormatLimits, ArtifactCaps, StorageLimits};
 use crate::common::identity::OperationId;
 use crate::domain::error::EngineError;
@@ -15,7 +15,7 @@ use crate::storage::VortexCodec;
 use crate::storage::analytics::{
     IpcBounds, OBJECT_STRING_CAP, ObjectKind, PageShape, SubtreeSummary, result_schema,
 };
-use crate::wal::{Mutation, MutationKind, RecordBody, RevisionToken};
+use crate::wal::{CommitBody, CommitPoint, Mutation, MutationKind};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_checkpoint_unavailable_result_reader_cannot_authorize_reclamation() {
@@ -43,12 +43,12 @@ async fn analytics_checkpoint_unavailable_result_reader_cannot_authorize_reclama
         Err(EngineError::Unsupported { .. })
     ));
     let put = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     assert!(matches!(
         table.request_checkpoint().unwrap().wait().await,
         Err(EngineError::Unsupported { .. })
     ));
-    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
     assert_eq!(table.maintenance_sample().reclaimed_through, 0);
     assert!(memory.attempts.lock().unwrap().is_empty());
     assert!(matches!(
@@ -86,7 +86,7 @@ async fn analytics_checkpoint_splits_result_segments_at_history_caps() {
         results.push(table.put(batch(vec![i % 3])).await.unwrap());
     }
     table
-        .await_queryable(results.last().unwrap().revision())
+        .await_indexed(results.last().unwrap().commit_point())
         .await
         .unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
@@ -101,7 +101,7 @@ async fn analytics_checkpoint_splits_result_segments_at_history_caps() {
         .collect::<Vec<_>>();
     assert!(segments.len() > 2, "{segments:?}");
     assert!(segments.iter().all(|n| *n <= limits.result_segment.encoded));
-    let checkpoint = table.read_view().unwrap().checkpoint();
+    let checkpoint = table.read_view().unwrap().checkpoint_csn();
     drop(
         table
             .inner
@@ -130,17 +130,17 @@ async fn analytics_checkpoint_reclamation_requires_install_and_consumer_floor() 
     c.checkpoint.retry_round_timeout = Duration::from_secs(30);
     let (_service, table, memory, reader) = setup(&c).await;
     let consumer = table
-        .retain_wal(RevisionToken {
-            identity: table.identity().clone(),
-            revision: 0,
+        .retain_wal(CommitPoint {
+            history: table.identity().clone(),
+            csn: 0,
         })
         .unwrap();
     let first = table.put(batch(vec![1, 1, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     let old = table.read_view().unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(table.maintenance_sample().reclaimed_through, 0);
-    assert_eq!(table.read_view().unwrap().checkpoint(), 0);
+    assert_eq!(table.read_view().unwrap().checkpoint_csn(), 0);
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     table.request_maintenance().unwrap();
@@ -148,8 +148,8 @@ async fn analytics_checkpoint_reclamation_requires_install_and_consumer_floor() 
     assert_eq!(table.maintenance_sample().reclaimed_through, 0);
     assert_eq!(old.tail().records().count(), 1);
     let publications = memory.attempts.lock().unwrap().len();
-    consumer.advance(first.revision()).unwrap();
-    wait_s3(|| table.maintenance_sample().reclaimed_through == first.original.revision).await;
+    consumer.advance(first.commit_point()).unwrap();
+    wait_s3(|| table.maintenance_sample().reclaimed_through == first.original.csn).await;
     assert_eq!(memory.attempts.lock().unwrap().len(), publications);
     let resolved = table
         .resolve_operation(first.operation.clone())
@@ -175,19 +175,25 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     c.checkpoint.retry_round_timeout = Duration::from_secs(30);
     let (_service, table, memory, reader) = setup(&c).await;
     let first = table.put(batch(vec![3, 1, 3, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     let old = table.read_view().unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     let survivor = table.put(batch(vec![2, 4])).await.unwrap();
-    table.await_queryable(survivor.revision()).await.unwrap();
+    table.await_indexed(survivor.commit_point()).await.unwrap();
     let published = table.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(published, first.revision());
+    assert_eq!(published, first.commit_point());
     let view = table.read_view().unwrap();
-    assert_eq!(view.queryable(), survivor.original.revision);
-    assert_eq!(view.roots().base_overlay().len(), 1);
-    assert_eq!(old.checkpoint(), 0);
+    assert_eq!(view.indexed_csn(), survivor.original.csn);
+    assert_eq!(view.roots().overlays().len(), 1);
+    assert_eq!(old.checkpoint_csn(), 0);
     let base = view.directories().unwrap().clone();
-    let old_key = view.roots().base_overlay().keys().next().unwrap().clone();
+    let old_key = view
+        .roots()
+        .overlays()
+        .map(|(key, _)| key)
+        .next()
+        .unwrap()
+        .clone();
     let first_file = base
         .files
         .as_ref()
@@ -195,14 +201,8 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
         .file(&old_key)
         .unwrap()
         .unwrap();
-    let payload = match &old
-        .tail()
-        .record(first.original.revision)
-        .unwrap()
-        .record
-        .body
-    {
-        RecordBody::Data {
+    let payload = match &old.tail().record(first.original.csn).unwrap().record.body {
+        CommitBody::Data {
             payload: Some(p), ..
         } => p.clone(),
         _ => panic!("missing original payload"),
@@ -212,7 +212,7 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     let expected = crate::checkpoint::analytics::data::physical(
         old.schema(),
         &logical,
-        UInt64Array::from(vec![first.original.revision; 3]),
+        UInt64Array::from(vec![first.original.csn; 3]),
         UInt64Array::from(vec![1, 3, 2]),
     )
     .unwrap();
@@ -234,12 +234,12 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let next = table.read_view().unwrap();
-    assert_eq!(next.checkpoint(), survivor.original.revision);
-    assert!(next.roots().primary().is_empty());
+    assert_eq!(next.checkpoint_csn(), survivor.original.csn);
+    assert!(next.roots().has_no_winners());
     assert_ne!(base.files, next.directories().unwrap().files);
     table.discard_local_checkpoint().await.unwrap();
     let third = table.put(batch(vec![1, 1])).await.unwrap();
-    table.await_queryable(third.revision()).await.unwrap();
+    table.await_indexed(third.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let last = table.read_view().unwrap();
@@ -268,7 +268,7 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     assert!(!reader.reads.lock().unwrap().contains(&ObjectKind::Data));
     {
         let mut p = table.inner.publication.lock().unwrap();
-        drop(p.runs.trim_results(last.checkpoint()));
+        drop(p.runs.trim_results(last.checkpoint_csn()));
     }
     let resolved = table
         .resolve_operation(first.operation.clone())
@@ -291,18 +291,18 @@ async fn analytics_checkpoint_unknown_keeps_original_prepared_state() {
     c.checkpoint.retry_round_timeout = Duration::from_secs(10);
     let (_service, table, memory, _reader) = setup(&c).await;
     let first = table.put(batch(vec![1, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     let survivor = table.put(batch(vec![2, 3])).await.unwrap();
-    table.await_queryable(survivor.revision()).await.unwrap();
+    table.await_indexed(survivor.commit_point()).await.unwrap();
     memory.mode.store(1, Ordering::Release);
-    let ticket = table.publish_checkpoint().unwrap();
-    let id = ticket.publication_id.clone();
+    let waiter = table.publish_checkpoint().unwrap();
+    let id = waiter.publication_id.clone();
     assert!(matches!(
-        ticket.wait().await,
+        waiter.wait().await,
         Err(EngineError::PublicationUnknown { .. })
     ));
-    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
     assert!(matches!(
         table.try_submit_put(batch(vec![4])),
         Err(EngineError::PublicationUnknown { .. })
@@ -310,8 +310,14 @@ async fn analytics_checkpoint_unknown_keeps_original_prepared_state() {
     let before = memory.attempts.lock().unwrap().clone();
     memory.mode.store(0, Ordering::Release);
     table.resume_publication(&id).unwrap().wait().await.unwrap();
-    assert_eq!(table.progress().unwrap().checkpoint(), first.revision());
-    assert_eq!(table.progress().unwrap().queryable(), survivor.revision());
+    assert_eq!(
+        table.watermarks().unwrap().checkpointed(),
+        first.commit_point()
+    );
+    assert_eq!(
+        table.watermarks().unwrap().indexed(),
+        survivor.commit_point()
+    );
     let after = memory.attempts.lock().unwrap().clone();
     assert!(after.iter().all(|(bytes,condition)| bytes.as_slice()==before[0].0.as_slice() && matches!((condition,&before[0].1),(WriteCondition::IfVersion(a),WriteCondition::IfVersion(b)) if a==b)));
     table.discard_local_checkpoint().await.unwrap();
@@ -326,10 +332,10 @@ async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
     c.checkpoint.retry_round_timeout = Duration::from_secs(10);
     let (_service, table, memory, reader) = setup(&c).await;
     let first = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     let survivor = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(survivor.revision()).await.unwrap();
+    table.await_indexed(survivor.commit_point()).await.unwrap();
     // Inject at the PK consumer boundary. Covered exact lookup no longer reads
     // the legacy Primary page fixture, so its I/O flag alone cannot fail rebase.
     let installed = std::mem::replace(&mut *table.inner.pk_source.lock().unwrap(), reader.clone());
@@ -341,7 +347,7 @@ async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
         })
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
-    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
     assert!(
         table
             .inner
@@ -357,7 +363,10 @@ async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
     table.discard_local_checkpoint().await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(table.progress().unwrap().checkpoint(), survivor.revision());
+    assert_eq!(
+        table.watermarks().unwrap().checkpointed(),
+        survivor.commit_point()
+    );
     table.discard_local_checkpoint().await.unwrap();
     let report = table.close().await.unwrap();
     assert!(report.failures.is_empty(), "{report:?}");
@@ -365,7 +374,7 @@ async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_coverage() {
-    use crate::wal::{DecidedRecord, OperationResult, OperationStatus, SchemaDefinition};
+    use crate::wal::{CommitRecord, OperationResult, OperationStatus, SchemaDefinition};
     let dir = tempfile::tempdir().unwrap();
     let c = publication_tests::configured(&dir);
     let (service, initial, _) = analytics_tests::fixture(&c).await;
@@ -374,10 +383,10 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     let table = WriteTable::prepared(def.clone(), service);
     persist_and_replay(
         &table,
-        DecidedRecord {
-            revision: 1,
+        CommitRecord {
+            csn: 1,
             schema_version: 1,
-            body: RecordBody::Schema {
+            body: CommitBody::Schema {
                 definition: SchemaDefinition {
                     format_version: 1,
                     definition: serde_json::to_value(def.as_ref()).unwrap(),
@@ -388,16 +397,16 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     .await;
     let original = OperationResult {
         status: OperationStatus::ConditionNotMet,
-        revision: 2,
+        csn: 2,
         observed_checkpoint: 0,
         affected_rows: 0,
     };
     persist_and_replay(
         &table,
-        DecidedRecord {
-            revision: 2,
+        CommitRecord {
+            csn: 2,
             schema_version: 1,
-            body: RecordBody::Data {
+            body: CommitBody::Data {
                 operation_id: "condition".into(),
                 effect_digest: None,
                 request_digest: [7; 32],
@@ -413,16 +422,16 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     let pk = mutations[0].primary_key.clone();
     persist_and_replay(
         &table,
-        DecidedRecord {
-            revision: 3,
+        CommitRecord {
+            csn: 3,
             schema_version: 1,
-            body: RecordBody::Data {
+            body: CommitBody::Data {
                 operation_id: "put".into(),
                 effect_digest: None,
                 request_digest,
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
-                    revision: 3,
+                    csn: 3,
                     observed_checkpoint: 0,
                     affected_rows: 1,
                 },
@@ -434,16 +443,16 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     .await;
     persist_and_replay(
         &table,
-        DecidedRecord {
-            revision: 4,
+        CommitRecord {
+            csn: 4,
             schema_version: 1,
-            body: RecordBody::Data {
+            body: CommitBody::Data {
                 operation_id: "delete".into(),
                 effect_digest: None,
                 request_digest: [8; 32],
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
-                    revision: 4,
+                    csn: 4,
                     observed_checkpoint: 0,
                     affected_rows: 1,
                 },
@@ -478,9 +487,9 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
         .unwrap();
     table.activate().unwrap();
     table
-        .await_queryable(RevisionToken {
-            identity: table.identity().clone(),
-            revision: 4,
+        .await_indexed(CommitPoint {
+            history: table.identity().clone(),
+            csn: 4,
         })
         .await
         .unwrap();
@@ -540,10 +549,10 @@ async fn incremental_anchors_checkpoint_multiple_bounded_rounds_and_release_memo
                 }
             })
             .collect();
-        last_rev = Some(table.put(batch(keys)).await.unwrap().revision());
+        last_rev = Some(table.put(batch(keys)).await.unwrap().commit_point());
     }
     let final_rev = last_rev.unwrap();
-    table.await_queryable(final_rev.clone()).await.unwrap();
+    table.await_indexed(final_rev.clone()).await.unwrap();
 
     let anchor_count = table.inner.publication.lock().unwrap().index.anchors.len();
     assert!(
@@ -556,12 +565,12 @@ async fn incremental_anchors_checkpoint_multiple_bounded_rounds_and_release_memo
     // Drain incremental rounds until C catches up to Q.
     let mut rounds = 0usize;
     let mut prev_c = 0u64;
-    while table.progress().unwrap().checkpoint().revision < final_rev.revision {
+    while table.watermarks().unwrap().checkpointed().csn < final_rev.csn {
         let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
         let published = table.publish_checkpoint().unwrap().wait().await.unwrap();
-        assert_eq!(published.revision, ready.target.revision);
-        assert!(published.revision > prev_c);
-        prev_c = published.revision;
+        assert_eq!(published.csn, ready.target.csn);
+        assert!(published.csn > prev_c);
+        prev_c = published.csn;
         rounds += 1;
         table.discard_local_checkpoint().await.unwrap();
         if rounds == 1 {
@@ -581,8 +590,8 @@ async fn incremental_anchors_checkpoint_multiple_bounded_rounds_and_release_memo
         "expected >= 4 bounded incremental checkpoint rounds, got {rounds}"
     );
     let view = table.read_view().unwrap();
-    assert_eq!(view.checkpoint(), final_rev.revision);
-    assert!(view.roots().primary().is_empty());
+    assert_eq!(view.checkpoint_csn(), final_rev.csn);
+    assert!(view.roots().has_no_winners());
     assert!(view.directories().unwrap().generation >= 4);
     assert!(
         table
@@ -617,23 +626,23 @@ async fn checkpoint_resets_anchor_counters_and_preresolves_survivors_without_tin
         .put(batch((1..=8).collect()))
         .await
         .unwrap()
-        .revision();
-    table.await_queryable(first.clone()).await.unwrap();
+        .commit_point();
+    table.await_indexed(first.clone()).await.unwrap();
     let ready_a = table.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(ready_a.target.revision, first.revision);
+    assert_eq!(ready_a.target.csn, first.csn);
 
     // While checkpoint A is ready (before publication), write 3 more batches:
     // overlapping keys (1, 2) plus fresh keys (9, 10, 11) so two-phase survivor
     // pre-resolution resolves base overrides and Q > C when A installs.
     let mut latest = first.clone();
     for keys in [vec![1, 9], vec![2, 10], vec![11]] {
-        latest = table.put(batch(keys)).await.unwrap().revision();
+        latest = table.put(batch(keys)).await.unwrap().commit_point();
     }
-    table.await_queryable(latest.clone()).await.unwrap();
+    table.await_indexed(latest.clone()).await.unwrap();
 
     // Publish checkpoint A (`c = first`, `q = latest > c`).
     let published_a = table.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(published_a.revision, first.revision);
+    assert_eq!(published_a.csn, first.csn);
     table.discard_local_checkpoint().await.unwrap();
 
     // Verify anchor counters reset to surviving tail instead of keeping pre-C rows.
@@ -649,21 +658,25 @@ async fn checkpoint_resets_anchor_counters_and_preresolves_survivors_without_tin
 
     // Write 3 more rows (total surviving = 8 <= batch_rows = 10) and confirm the
     // next checkpoint advances directly to Q in a single round with no tiny slice.
-    let final_rev = table.put(batch(vec![12, 13, 14])).await.unwrap().revision();
-    table.await_queryable(final_rev.clone()).await.unwrap();
+    let final_rev = table
+        .put(batch(vec![12, 13, 14]))
+        .await
+        .unwrap()
+        .commit_point();
+    table.await_indexed(final_rev.clone()).await.unwrap();
 
     let ready_b = table.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(
-        ready_b.target.revision, final_rev.revision,
+        ready_b.target.csn, final_rev.csn,
         "next checkpoint must not slice to a stale tiny anchor"
     );
     let published_b = table.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(published_b.revision, final_rev.revision);
+    assert_eq!(published_b.csn, final_rev.csn);
     table.discard_local_checkpoint().await.unwrap();
 
     let view = table.read_view().unwrap();
-    assert_eq!(view.checkpoint(), final_rev.revision);
-    assert!(view.roots().primary().is_empty());
+    assert_eq!(view.checkpoint_csn(), final_rev.csn);
+    assert!(view.roots().has_no_winners());
     drop(view);
     assert_eq!(table.golden_retained_bytes(), 0);
     let report = table.close().await.unwrap();
@@ -695,13 +708,13 @@ async fn vectorized_materializer_packs_full_file_without_fragmentation() {
         } else {
             (start..start + 100).rev().collect()
         };
-        latest = Some(table.put(batch(keys)).await.unwrap().revision());
+        latest = Some(table.put(batch(keys)).await.unwrap().commit_point());
     }
     let last_rev = latest.expect("at least one batch written");
-    table.await_queryable(last_rev.clone()).await.unwrap();
+    table.await_indexed(last_rev.clone()).await.unwrap();
 
     let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(ready.target.revision, last_rev.revision);
+    assert_eq!(ready.target.csn, last_rev.csn);
     assert_eq!(ready.utilization.winners, 6_000);
     assert_eq!(
         ready.utilization.artifact_count, 1,
@@ -710,7 +723,7 @@ async fn vectorized_materializer_packs_full_file_without_fragmentation() {
     );
 
     let published = table.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(published.revision, last_rev.revision);
+    assert_eq!(published.csn, last_rev.csn);
     table.discard_local_checkpoint().await.unwrap();
 
     let view = table.read_view().unwrap();

@@ -1,16 +1,18 @@
 //! Abrupt child-process exits bypass Drop at protocol boundaries. This proves
 //! process restart behavior, not power-loss durability of the test object store.
+mod ordinal;
+
 use std::sync::Mutex;
 
 use super::publication_tests::configured;
 use super::tests::{batch, until};
 use super::*;
-use crate::api::{CheckpointTracker, OperationState, OperationTracker, QueryableTracker, Writer};
+use crate::api::{CheckpointTracker, IndexTracker, OperationState, OperationTracker, Writer};
 use crate::catalog::{CreateOptions, MetadataObjects, TableSpec};
 use crate::common::config::KivoConfig;
 use crate::database::Database;
 use crate::object_store::*;
-use crate::wal::LogIdentity;
+use crate::wal::TableHistory;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stored {
@@ -147,14 +149,18 @@ async fn recovery_crash_child() {
     let root = std::path::PathBuf::from(root);
     let c: KivoConfig =
         serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
-    let id: LogIdentity =
+    let id: TableHistory =
         serde_json::from_slice(&std::fs::read(root.join("identity.json")).unwrap()).unwrap();
     let db = Database::open(Disk::new(&root), c, "db".into())
         .await
         .unwrap();
     let t = db.writer(&id).unwrap();
-    let target = t.progress().unwrap().ingested().clone();
-    t.await_queryable(target).await.unwrap();
+    let target = t.watermarks().unwrap().committed().clone();
+    t.await_indexed(target).await.unwrap();
+    if root.join("ordinal").exists() {
+        ordinal::crash_publish(&t).await;
+        panic!("ordinal crash hook not reached");
+    }
     t.request_maintenance().unwrap();
     tokio::time::sleep(Duration::from_secs(20)).await;
     panic!("crash hook not reached");
@@ -162,7 +168,7 @@ async fn recovery_crash_child() {
 pub(in crate::write) async fn crash_on_open(
     dir: &tempfile::TempDir,
     c: &KivoConfig,
-    id: &LogIdentity,
+    id: &TableHistory,
     point: &'static str,
 ) {
     std::fs::write(
@@ -217,11 +223,11 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
             .unwrap();
         let t = create(&db).await;
         let first = t.put(batch(vec![8, 8])).await.unwrap();
-        t.await_queryable(first.revision()).await.unwrap();
+        t.await_indexed(first.commit_point()).await.unwrap();
         let is_recovery = point.ends_with("finish") || point == "during_replay";
         if is_recovery {
             t.request_maintenance().unwrap();
-            t.await_checkpoint(first.revision()).await.unwrap();
+            t.await_checkpointed(first.commit_point()).await.unwrap();
             until(|| t.maintenance_sample().reclaimed_through == 1).await;
             t.put(batch(vec![9])).await.unwrap();
             t.put(batch(vec![10])).await.unwrap();
@@ -231,24 +237,24 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
         crash_on_open(&dir, &c, &id, point).await;
         let reopened = Database::open(objects, c, "db".into()).await.unwrap();
         let t = reopened.writer(&id).unwrap();
-        let p = t.progress().unwrap();
+        let p = t.watermarks().unwrap();
         assert_eq!(
-            p.checkpoint().revision,
+            p.checkpointed().csn,
             u64::from(point != "before_cas"),
             "{point}"
         );
         assert_eq!(
-            p.ingested().revision,
+            p.committed().csn,
             if is_recovery { 3 } else { 1 },
             "{point}"
         );
         assert!(
             matches!(t.resolve_operation(first.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original == first.original)
         );
-        t.await_queryable(p.ingested().clone()).await.unwrap();
+        t.await_indexed(p.committed().clone()).await.unwrap();
         assert_eq!(
-            t.put(batch(vec![10])).await.unwrap().original.revision,
-            p.ingested().revision + 1
+            t.put(batch(vec![10])).await.unwrap().original.csn,
+            p.committed().csn + 1
         );
         reopened.close().await.unwrap();
     }

@@ -10,14 +10,14 @@ use arrow_schema::{DataType, Field, Schema};
 
 use super::database::Database;
 use super::exact;
-use crate::api::{Put, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, Put, ServiceLifecycle, Writer};
 use crate::catalog::{CreateOptions, PhysicalLayoutSpec, TableSpec};
 use crate::common::config::AnalyticsFormatLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::{
     Definition, Field as DeclaredField, FieldPath, KeyDef, LogicalType, TableDef, ValueMode,
 };
-use crate::domain::record::RecordBody;
+use crate::domain::record::CommitBody;
 use crate::index::{EncodedKey, KeyCodec};
 use crate::object_store::ObjectKey;
 use crate::storage::{pk_columns, relation};
@@ -83,9 +83,9 @@ impl Fixture {
         let definition = TableDef::new(
             Definition {
                 format_version: 1,
-                identity: LogIdentity {
+                identity: TableHistory {
                     table_id: "nested_pk".into(),
-                    history_epoch: "history".into(),
+                    history_id: "history".into(),
                 },
                 name: "nested_pk".into(),
                 definition_version: 1,
@@ -216,15 +216,12 @@ async fn update_base(column: serde_json::Value, values: ArrayRef) {
     let first = fixture.table.put(batch(values.clone())).await.unwrap();
     fixture
         .table
-        .await_queryable(first.revision())
+        .await_indexed(first.commit_point())
         .await
         .unwrap();
     fixture.checkpoint().await;
     let view = fixture.table.read_view().unwrap();
-    assert!(
-        view.roots().primary().is_empty(),
-        "the old PK must be in base"
-    );
+    assert!(view.roots().has_no_winners(), "the old PK must be in base");
     let directory = view.directories().unwrap();
     directory.validate_pk_coverage().unwrap();
     let incomplete = exact::changed_files(directory, false, false);
@@ -237,7 +234,7 @@ async fn update_base(column: serde_json::Value, values: ArrayRef) {
     let second = fixture.table.put(batch(values)).await.unwrap();
     fixture
         .table
-        .await_queryable(second.revision())
+        .await_indexed(second.commit_point())
         .await
         .unwrap();
     fixture.close().await.unwrap();
@@ -266,25 +263,25 @@ async fn check_types(column: serde_json::Value, values: ArrayRef, primary: &str)
     let fixture = Fixture::new(column, primary).await;
     let definition = fixture.table.inner.definition.clone();
     let result = fixture.table.put(batch(values)).await.unwrap();
-    let token = result.revision();
+    let token = result.commit_point();
     let pin = fixture
         .table
-        .pin_ingested(token.revision - 1, token.revision)
+        .pin_committed(token.csn - 1, token.csn)
         .unwrap();
     let mut expected = BTreeMap::new();
     for raw in pin.records() {
-        let RecordBody::Data { mutations, .. } = &raw.record.body else {
+        let CommitBody::Data { mutations, .. } = &raw.record.body else {
             panic!("Put must produce a Data record");
         };
         for (ordinal, mutation) in mutations.iter().enumerate() {
             expected.insert(
-                (raw.record.revision, ordinal as u64),
+                (raw.record.csn, ordinal as u64),
                 EncodedKey::from_record(&mutation.primary_key).unwrap(),
             );
         }
     }
     drop(pin);
-    fixture.table.await_queryable(token).await.unwrap();
+    fixture.table.await_indexed(token).await.unwrap();
     fixture.checkpoint().await;
     let view = fixture.table.read_view().unwrap();
     let layout = view.history_format().unwrap().layout().clone();
@@ -538,8 +535,11 @@ async fn correctness_nested_dictionary_key_is_persisted_as_declared() {
         .unwrap();
     assert_eq!(keys.column(0).data_type(), &DataType::Utf8);
     let r = fixture.table.put(input).await.unwrap();
-    fixture.table.await_queryable(r.revision()).await.unwrap();
+    fixture.table.await_indexed(r.commit_point()).await.unwrap();
     fixture.checkpoint().await;
-    assert_eq!(fixture.table.progress().unwrap().checkpoint(), r.revision());
+    assert_eq!(
+        fixture.table.watermarks().unwrap().checkpointed(),
+        r.commit_point()
+    );
     fixture.close().await.unwrap();
 }

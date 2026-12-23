@@ -13,29 +13,29 @@
 //!
 //! # Prepare an owned append group
 //!
-//! The caller assigns the revision and preserves the original operation result.
+//! The caller assigns the CSN and preserves the original operation result.
 //! Keep a clone of the batch when ingestion publication also needs its buffers.
 //!
 //! ```no_run
 //! use arrow_array::RecordBatch;
 //! use kivodb::wal::{
-//!     AppendGroup, DecidedRecord, LogIdentity, Mutation, MutationKind, OperationResult,
-//!     OperationStatus, RecordBody,
+//!     AppendGroup, CommitBody, CommitRecord, Mutation, MutationKind, OperationResult,
+//!     OperationStatus, TableHistory,
 //! };
 //!
-//! fn prepare_group(identity: LogIdentity, one_row_batch: RecordBatch) -> AppendGroup {
+//! fn prepare_group(identity: TableHistory, one_row_batch: RecordBatch) -> AppendGroup {
 //!     AppendGroup {
 //!         identity,
-//!         records: vec![DecidedRecord {
-//!             revision: 1,
+//!         records: vec![CommitRecord {
+//!             csn: 1,
 //!             schema_version: 1,
-//!             body: RecordBody::Data {
+//!             body: CommitBody::Data {
 //!                 operation_id: "operation-1".into(),
 //!                 effect_digest: None,
 //!                 request_digest: [1; 32], // Supplied by the commit owner.
 //!                 result: OperationResult {
 //!                     status: OperationStatus::Succeeded,
-//!                     revision: 1,
+//!                     csn: 1,
 //!                     observed_checkpoint: 0,
 //!                     affected_rows: 1,
 //!                 },
@@ -63,7 +63,7 @@ mod history;
 mod measure;
 mod storage;
 mod store;
-pub use executor::{AppendTicket, ExecutionError, MeasuredReceipt, WalExecutor};
+pub use executor::{ExecutionError, MeasuredReceipt, PendingAppend, WalExecutor};
 pub use measure::AppendTimings;
 
 #[cfg(test)]
@@ -74,7 +74,7 @@ mod tests;
 pub use self::error::{AppendError, WalError};
 pub use self::storage::{RecoveryReader, WalStorage};
 pub use self::store::{WalRecoveryReader, WalStore};
-pub use crate::common::identity::{LogIdentity, RevisionToken};
+pub use crate::common::identity::{CommitPoint, CommitSeq, ManifestGeneration, TableHistory};
 
 /// A nonempty group of consecutive decided records for one history.
 ///
@@ -83,13 +83,13 @@ pub use crate::common::identity::{LogIdentity, RevisionToken};
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendGroup {
     /// Identity shared by every record in the group.
-    pub identity: LogIdentity,
-    /// Records in strictly increasing, consecutive revision order.
-    pub records: Vec<DecidedRecord>,
+    pub identity: TableHistory,
+    /// Records in strictly increasing, consecutive CSN order.
+    pub records: Vec<CommitRecord>,
 }
 
 pub use crate::domain::record::{
-    DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+    CommitBody, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
     SchemaDefinition,
 };
 
@@ -99,11 +99,11 @@ pub use crate::domain::record::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DurableReceipt {
     /// History whose group completed.
-    pub identity: LogIdentity,
-    /// First revision in the group, inclusive.
-    pub first_revision: u64,
-    /// Last revision in the group, inclusive.
-    pub last_revision: u64,
+    pub identity: TableHistory,
+    /// First CSN in the group, inclusive.
+    pub first_csn: CommitSeq,
+    /// Last CSN in the group, inclusive.
+    pub last_csn: CommitSeq,
     /// Number of records in the completed group.
     pub record_count: usize,
     /// Sum of logical envelope sizes, including their checksums.
@@ -118,10 +118,10 @@ pub struct DurableReceipt {
 /// schema snapshots needed by its tail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryBaseline {
-    /// Confirmed checkpoint identity and inclusive revision C.
-    pub checkpoint: RevisionToken,
+    /// Confirmed checkpoint identity and inclusive CSN C.
+    pub checkpoint: CommitPoint,
     /// Remote manifest generation supplied for recovery context.
-    pub manifest_generation: u64,
+    pub manifest_generation: ManifestGeneration,
     /// Known schema versions. Conflicting definitions for one version are invalid.
     pub schemas: Vec<SchemaSnapshot>,
 }
@@ -140,15 +140,15 @@ pub struct SchemaSnapshot {
 /// No summary is available before successful WAL EOF. These statistics do not
 /// confirm Engine replay or permit append. [`WalStorage::finish_recovery`] returns
 /// them after the caller explicitly confirms replay. An empty tail has
-/// `recovered_revision == checkpoint_revision` and zero replayed records.
+/// `recovered_csn == checkpoint_csn` and zero replayed records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoverySummary {
     /// Recovered history.
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     /// Baseline C supplied by the caller.
-    pub checkpoint_revision: u64,
+    pub checkpoint_csn: CommitSeq,
     /// End of the validated range. This is not proof of arbitrary suffix loss detection.
-    pub recovered_revision: u64,
+    pub recovered_csn: CommitSeq,
     /// Number of delivered records after C, including Schema and result-only Data.
     pub replayed_records: u64,
 }
@@ -160,17 +160,17 @@ pub struct RecoverySummary {
 /// facts. Every later recovery must have a valid checkpoint covering this prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimBoundary {
-    /// History and inclusive revision that the caller authorizes WAL to release.
+    /// History and inclusive CSN that the caller authorizes WAL to release.
     /// Future reclamation must validate local durable coverage and preserve a
     /// monotonic reclaimed prefix. Repeating an older boundary is a no-op.
-    pub safe_through: RevisionToken,
+    pub safe_through: CommitPoint,
 }
 
 /// Logical reclamation result. It does not report physical disk space release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimReport {
-    /// Last revision removed from the logical history, inclusive.
-    pub reclaimed_through: RevisionToken,
+    /// Last CSN removed from the logical history, inclusive.
+    pub reclaimed_through: CommitPoint,
 }
 
 /// Physical storage observations for a purge operation.
@@ -185,9 +185,9 @@ pub struct PurgeReport {
 /// Read-only durable mapping metadata for startup authority checks.
 #[derive(Clone, Debug)]
 pub struct WalHistory {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub initial_schema: SchemaDefinition,
-    pub last_revision: u64,
+    pub last_csn: CommitSeq,
     pub reclaimed_through: u64,
     /// Permanent identity tombstone; new histories cannot reuse it.
     pub retired: bool,

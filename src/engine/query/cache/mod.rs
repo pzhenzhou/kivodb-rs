@@ -10,6 +10,7 @@ mod entry;
 mod flight;
 mod metadata;
 pub(in crate::query) mod observation;
+pub(in crate::query) use delivery::{InitialSegments, ResidentSegments};
 mod verified;
 pub use crate::query::sample::CacheWorkSample;
 use crate::query::sample::ReadOwner;
@@ -156,8 +157,9 @@ impl ReadCache {
         column: &mut block::PhysicalColumn,
         array: &arrow_array::ArrayRef,
         phase: observation::ColumnPhase,
+        limit: usize,
     ) -> Result<bool, EngineError> {
-        let appended = column.append(array, self.store.entry_limit())?;
+        let appended = column.append(array, limit.min(self.store.entry_limit()))?;
         if appended {
             self.work.filled(phase, array.len());
         }

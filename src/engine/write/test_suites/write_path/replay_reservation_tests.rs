@@ -7,18 +7,17 @@ use arrow_schema::{DataType, Field, Schema};
 use tokio::task;
 
 use super::{WriteService, WriteTable, input, tests};
-use crate::api::QueryableTracker;
+use crate::api::IndexTracker;
 use crate::catalog::TableSpec;
 use crate::common::config::{KivoConfig, SchemaLimits, WriteConfig};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::{CommitSeq, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::format::SELECTION_PAGE_ROWS;
 use crate::index::{EncodedKey, IndexSnapshot, KeyCodec, LivePage, snapshot};
 use crate::wal::{
-    AppendGroup, DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus,
-    RecordBody, RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage,
-    WalStore,
+    AppendGroup, CommitBody, CommitPoint, CommitRecord, Mutation, MutationKind, OperationResult,
+    OperationStatus, RecoveryBaseline, RecoveryReader, SchemaDefinition, WalStorage, WalStore,
 };
 
 struct Recovered {
@@ -37,7 +36,7 @@ impl Recovered {
 async fn recover(
     config: &KivoConfig,
     definition: Arc<TableDef>,
-    records: Vec<DecidedRecord>,
+    records: Vec<CommitRecord>,
 ) -> Recovered {
     let (store, service, tables) = tests::fixture(config, &[]).await;
     service
@@ -78,9 +77,9 @@ async fn recover(
     let result = task::spawn_blocking(move || {
         let mut reader = store
             .recover(RecoveryBaseline {
-                checkpoint: RevisionToken {
-                    identity: recovered.identity().clone(),
-                    revision: 0,
+                checkpoint: CommitPoint {
+                    history: recovered.identity().clone(),
+                    csn: 0,
                 },
                 manifest_generation: 1,
                 schemas: vec![],
@@ -112,17 +111,17 @@ fn keys(definition: &TableDef, batch: &RecordBatch) -> Vec<EncodedKey> {
         .collect()
 }
 
-fn delete(definition: &TableDef, revision: u64, keys: Vec<EncodedKey>) -> DecidedRecord {
-    DecidedRecord {
-        revision,
+fn delete(definition: &TableDef, csn: CommitSeq, keys: Vec<EncodedKey>) -> CommitRecord {
+    CommitRecord {
+        csn,
         schema_version: definition.schema_version(),
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             effect_digest: None,
-            operation_id: format!("delete-{revision}"),
+            operation_id: format!("delete-{csn}"),
             request_digest: [0; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,
-                revision,
+                csn,
                 observed_checkpoint: 0,
                 affected_rows: keys.len() as u64,
             },
@@ -157,9 +156,9 @@ fn string_fixture(count: usize) -> (Arc<TableDef>, RecordBatch) {
     .unwrap();
     let definition = Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "long_keys".into(),
-                history_epoch: "long_keys_history".into(),
+                history_id: "long_keys_history".into(),
             },
             &SchemaLimits::default(),
         )
@@ -209,7 +208,7 @@ async fn replay_delete_new_keys_fit_retained_reservation() {
             let record = delete(&definition, 1, keys(&definition, &batch));
             let recovered = recover(&config, definition.clone(), vec![record]).await;
             assert!(recovered.result.is_ok(), "replay: {:?}", recovered.result);
-            let pin = recovered.table.pin_ingested(0, 1).unwrap();
+            let pin = recovered.table.pin_committed(0, 1).unwrap();
             let raw = pin.records().next().unwrap();
             let retained = raw.q_lease.as_ref().unwrap().amount("Q retained");
             let workspace = raw.q_workspace;
@@ -226,11 +225,11 @@ async fn replay_delete_new_keys_fit_retained_reservation() {
             let built =
                 result.expect("recovered workspace must admit the complete Delete revision");
             assert_eq!(built.through, 1);
-            assert_eq!(built.roots.primary().len(), count);
+            assert_eq!(built.roots.winners().len(), count);
             let growth = built
                 .roots
-                .estimated_bytes
-                .saturating_sub(previous.estimated_bytes);
+                .estimated_bytes()
+                .saturating_sub(previous.estimated_bytes());
             println!(
                 "A1 count={count} long_key={long_key} growth={growth} retained={retained} workspace={workspace}"
             );
@@ -245,21 +244,21 @@ async fn replay_delete_new_keys_fit_retained_reservation() {
 fn put_record(
     config: &KivoConfig,
     definition: &TableDef,
-    revision: u64,
+    csn: CommitSeq,
     ids: Vec<i64>,
-) -> DecidedRecord {
+) -> CommitRecord {
     let (payload, mutations, request_digest) =
         input::prepare(definition, tests::batch(ids).records, &config.dynamic).unwrap();
-    DecidedRecord {
-        revision,
+    CommitRecord {
+        csn,
         schema_version: definition.schema_version(),
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             effect_digest: None,
-            operation_id: format!("put-{revision}"),
+            operation_id: format!("put-{csn}"),
             request_digest,
             result: OperationResult {
                 status: OperationStatus::Succeeded,
-                revision,
+                csn,
                 observed_checkpoint: 0,
                 affected_rows: mutations.len() as u64,
             },
@@ -292,7 +291,7 @@ async fn replay_delete_old_pages_fit_workspace_reservation() {
     records.push(delete(&definition, 4, deleted.clone()));
     let recovered = recover(&config, definition.clone(), records).await;
     assert!(recovered.result.is_ok(), "replay: {:?}", recovered.result);
-    let old = recovered.table.pin_ingested(0, 3).unwrap();
+    let old = recovered.table.pin_committed(0, 3).unwrap();
     let workspace = old.records().map(|raw| raw.q_workspace).sum();
     let previous = snapshot::build(
         &IndexSnapshot::empty(&definition),
@@ -304,16 +303,16 @@ async fn replay_delete_old_pages_fit_workspace_reservation() {
     .unwrap()
     .roots;
     assert_eq!(
-        previous.live().len(),
+        previous.live_pages().len(),
         deleted.len(),
         "one distinct page per Delete"
     );
     let maximum = LivePage::allocation_bytes(SELECTION_PAGE_ROWS as u64, 0).unwrap();
     assert_eq!(
-        previous.live().values().map(|page| page.bytes()).max(),
+        previous.live_pages().map(|(_, page)| page.bytes()).max(),
         Some(maximum)
     );
-    let delta = recovered.table.pin_ingested(3, 4).unwrap();
+    let delta = recovered.table.pin_committed(3, 4).unwrap();
     let workspace = delta.records().next().unwrap().q_workspace;
     let result = snapshot::build(
         &previous,
@@ -326,14 +325,14 @@ async fn replay_delete_old_pages_fit_workspace_reservation() {
     recovered.close().await;
     println!(
         "A2 old_pages={} maximum_page_bytes={maximum} workspace={workspace}",
-        previous.live().len()
+        previous.live_pages().len()
     );
     let built = result.expect("A2 workspace must cover every old live page copy");
     assert_eq!(built.through, 4);
-    assert!(built.roots.live().is_empty());
+    assert!(built.roots.live_pages().next().is_none());
     for key in deleted {
         assert_eq!(
-            built.roots.primary().get(&key).unwrap().kind,
+            built.roots.winner(key.as_bytes()).unwrap().kind,
             MutationKind::Delete
         );
     }
@@ -351,7 +350,7 @@ async fn replay_delete_rejects_workspace_above_limit() {
     let config = tests::config(&first_dir);
     let recovered = recover(&config, definition.clone(), vec![record.clone()]).await;
     assert!(recovered.result.is_ok(), "replay: {:?}", recovered.result);
-    let pin = recovered.table.pin_ingested(0, 1).unwrap();
+    let pin = recovered.table.pin_committed(0, 1).unwrap();
     let workspace = pin.records().next().unwrap().q_workspace;
     drop(pin);
     recovered.close().await;
@@ -378,7 +377,7 @@ async fn replay_delete_rejects_workspace_above_limit() {
             .lock()
             .unwrap()
             .runs
-            .ingested_revision(),
+            .committed_csn(),
         0
     );
     assert_eq!(rejected.service.resources.used("Q retained"), 0);
@@ -401,7 +400,7 @@ async fn replay_checks_materialized_effect_digest_for_updates_and_deletes() {
                 keys(&definition, &tests::batch(vec![1, 2]).records),
             )
         };
-        let RecordBody::Data { effect_digest, .. } = &mut record.body else {
+        let CommitBody::Data { effect_digest, .. } = &mut record.body else {
             unreachable!()
         };
         *effect_digest = Some([0xff; 32]);
@@ -410,12 +409,12 @@ async fn replay_checks_materialized_effect_digest_for_updates_and_deletes() {
             recovered.result,
             Err(EngineError::Corruption { .. })
         ));
-        assert_eq!(recovered.table.progress().unwrap().ingested().revision, 0);
+        assert_eq!(recovered.table.watermarks().unwrap().committed().csn, 0);
         recovered.close().await;
     }
 }
 
-async fn append_suffix(table: &WriteTable, record: DecidedRecord) {
+async fn append_suffix(table: &WriteTable, record: CommitRecord) {
     table
         .inner
         .service
@@ -450,13 +449,13 @@ async fn private_replay_shrinks_before_the_next_reservation() {
         let t = availability::create(&db, "pressure").await;
         if base > 0 {
             let put = t.put(tests::batch(vec![11])).await.unwrap();
-            t.await_queryable(put.revision()).await.unwrap();
+            t.await_indexed(put.commit_point()).await.unwrap();
             t.request_checkpoint().unwrap().wait().await.unwrap();
             t.publish_checkpoint().unwrap().wait().await.unwrap();
         }
         let id = t.identity().clone();
-        for revision in base + 1..=base + 256 {
-            append_suffix(&t, delete(&t.inner.definition, revision, vec![])).await;
+        for csn in base + 1..=base + 256 {
+            append_suffix(&t, delete(&t.inner.definition, csn, vec![])).await;
         }
         db.close().await.unwrap();
         drop(t);
@@ -465,7 +464,10 @@ async fn private_replay_shrinks_before_the_next_reservation() {
         let db = Database::open(store, c, "db".into()).await.unwrap();
         let t = db.writer(&id).unwrap();
         let view = t.read_view().unwrap();
-        assert_eq!((view.checkpoint(), view.queryable()), (base, base + 256));
+        assert_eq!(
+            (view.checkpoint_csn(), view.indexed_csn()),
+            (base, base + 256)
+        );
         let suffix: u64 = view
             .tail()
             .records()
@@ -477,14 +479,13 @@ async fn private_replay_shrinks_before_the_next_reservation() {
         assert_eq!(total == suffix, base == 0);
         eprintln!(
             "zero-row base={base} Q={} elapsed={:?}",
-            view.queryable(),
+            view.indexed_csn(),
             started.elapsed()
         );
-        for revision in [base + 1, base + 256] {
-            let op =
-                crate::common::identity::OperationId::new(format!("delete-{revision}")).unwrap();
+        for csn in [base + 1, base + 256] {
+            let op = crate::common::identity::OperationId::new(format!("delete-{csn}")).unwrap();
             assert!(
-                matches!(t.resolve_operation(op).await.unwrap().state,OperationState::Committed(r) if r.result.original.affected_rows==0 && r.result.original.revision==revision)
+                matches!(t.resolve_operation(op).await.unwrap().state,OperationState::Committed(r) if r.result.original.affected_rows==0 && r.result.original.csn==csn)
             );
         }
         drop(view);
@@ -528,7 +529,7 @@ async fn full_revision_admits_put_then_delete() {
     let put = tests::batch((0..65536).collect());
     let keys = put.records.project(&[0]).unwrap();
     let first = t.put(put).await.unwrap();
-    t.await_queryable(first.revision()).await.unwrap();
+    t.await_indexed(first.commit_point()).await.unwrap();
     let next = t
         .delete(Delete {
             keys,
@@ -536,15 +537,14 @@ async fn full_revision_admits_put_then_delete() {
         })
         .await
         .unwrap();
-    t.await_queryable(next.revision()).await.unwrap();
-    assert_eq!(t.read_view().unwrap().roots().primary().len(), 65536);
+    t.await_indexed(next.commit_point()).await.unwrap();
+    assert_eq!(t.read_view().unwrap().roots().winners().len(), 65536);
     assert_eq!(
         t.read_view()
             .unwrap()
             .roots()
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         0
     );
@@ -574,7 +574,7 @@ async fn legacy_wal_partial_drain() {
         let t = availability::create(&db, "legacy").await;
         if base == 1 {
             let receipt = t.put(tests::batch(vec![0])).await.unwrap();
-            t.await_queryable(receipt.revision()).await.unwrap();
+            t.await_indexed(receipt.commit_point()).await.unwrap();
             t.request_checkpoint().unwrap().wait().await.unwrap();
             t.publish_checkpoint().unwrap().wait().await.unwrap();
         }
@@ -595,18 +595,18 @@ async fn legacy_wal_partial_drain() {
         let start = std::time::Instant::now();
         let db = Database::open(store, c, "db".into()).await.unwrap();
         let t = db.writer(&id).unwrap();
-        let progress = t.progress().unwrap();
-        let end = progress.ingested();
-        assert_eq!(end.revision, base + count);
-        assert_eq!(progress.queryable(), end);
+        let progress = t.watermarks().unwrap();
+        let end = progress.committed();
+        assert_eq!(end.csn, base + count);
+        assert_eq!(progress.indexed(), end);
         eprintln!(
             "base={base} revisions={count} recovery={:?} Q retained={} keys={}",
             start.elapsed(),
             t.inner.service.resources.used("Q retained"),
-            t.read_view().unwrap().roots().primary().len()
+            t.read_view().unwrap().roots().winners().len()
         );
         assert_eq!(
-            t.read_view().unwrap().roots().primary().len(),
+            t.read_view().unwrap().roots().winners().len(),
             if disjoint {
                 count as usize * 65536
             } else {
@@ -614,12 +614,12 @@ async fn legacy_wal_partial_drain() {
             }
         );
         t.request_maintenance().unwrap();
-        tokio::time::timeout(Duration::from_secs(300), t.await_checkpoint(end.clone()))
+        tokio::time::timeout(Duration::from_secs(300), t.await_checkpointed(end.clone()))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(t.progress().unwrap().ingested(), end);
-        assert_eq!(t.progress().unwrap().checkpoint(), end);
+        assert_eq!(t.watermarks().unwrap().committed(), end);
+        assert_eq!(t.watermarks().unwrap().checkpointed(), end);
         eprintln!("base={base} through first drain={:?}", start.elapsed());
         db.close().await.unwrap();
     }
@@ -638,26 +638,26 @@ async fn low_fanout_admits_over_four_hundred_thousand_distinct_keys() {
             .put(tests::batch((start..start + 10000).collect()))
             .await
             .unwrap();
-        t.await_queryable(put.revision()).await.unwrap();
+        t.await_indexed(put.commit_point()).await.unwrap();
     }
     let held = t.inner.service.resources.used("Q retained");
     let raw = t.inner.publication.lock().unwrap().runs.bytes;
     let view = t.read_view().unwrap();
     eprintln!(
         "checkpoint={} Q={} keys={} Q retained={held} raw={raw}",
-        view.checkpoint(),
-        view.queryable(),
-        view.roots().primary().len()
+        view.checkpoint_csn(),
+        view.indexed_csn(),
+        view.roots().winners().len()
     );
-    assert_eq!(view.checkpoint(), 0);
-    assert_eq!(view.roots().primary().len(), 400000);
+    assert_eq!(view.checkpoint_csn(), 0);
+    assert_eq!(view.roots().winners().len(), 400000);
     assert!(held < 480 << 20 && raw < 256 << 20);
-    let ticket = t
+    let observer = t
         .try_submit_put(tests::batch((400000..400100).collect()))
         .unwrap();
-    let last = ticket.wait().await.unwrap();
-    t.await_queryable(last.revision()).await.unwrap();
-    assert_eq!(t.read_view().unwrap().roots().primary().len(), 400100);
+    let last = observer.wait().await.unwrap();
+    t.await_indexed(last.commit_point()).await.unwrap();
+    assert_eq!(t.read_view().unwrap().roots().winners().len(), 400100);
     tests::close(&service, &tables).await;
 }
 
@@ -668,7 +668,7 @@ async fn assignment_after_delete_is_corrupt_even_before_another_put() {
     let def = tests::definition("assignment_liveness");
     let first = put_record(&config, &def, 1, vec![1]);
     let mut assign = put_record(&config, &def, 3, vec![1]);
-    let RecordBody::Data {
+    let CommitBody::Data {
         payload,
         mutations,
         effect_digest,
@@ -678,11 +678,11 @@ async fn assignment_after_delete_is_corrupt_even_before_another_put() {
         unreachable!()
     };
     let deleted = delete(&def, 2, keys(&def, payload.as_ref().unwrap()));
-    mutations[0].kind = MutationKind::Assign;
+    mutations[0].kind = MutationKind::Patch;
     let checked = crate::storage::ValidatedBatch::try_new(payload.take().unwrap()).unwrap();
     *payload = Some(
         checked
-            .assignment(&def, arrow_array::UInt64Array::from(vec![0]))
+            .patch(&def, arrow_array::UInt64Array::from(vec![0]))
             .unwrap()
             .into_batch(),
     );

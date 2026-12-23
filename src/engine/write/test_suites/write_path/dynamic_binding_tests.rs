@@ -8,7 +8,7 @@ use parquet_variant::Variant;
 use serde_json::Value;
 
 use super::{cells, checkpoint, encoded_json, put, released, run, variant_at};
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, Writer};
 use crate::domain::error::EngineError;
 use crate::storage;
 use crate::write::analytics_checkpoint_tests::database::Database;
@@ -45,11 +45,11 @@ async fn direct_and_typed_dynamic_fields_across_visibility_boundaries() {
     let token = put(&table, vec![6, 7], encoded_json(&[None, Some(Value::Null)])).await;
     for source in ["increment", "tail", "base"] {
         match source {
-            "increment" => assert!(table.progress().unwrap().queryable().revision < token.revision),
+            "increment" => assert!(table.watermarks().unwrap().indexed().csn < token.csn),
             "tail" => {
                 table.inner.publication.lock().unwrap().index.pause = None;
                 table.inner.service.index_lane.request(&table.inner);
-                table.await_queryable(token.clone()).await.unwrap();
+                table.await_indexed(token.clone()).await.unwrap();
             }
             _ => checkpoint(&table).await,
         }

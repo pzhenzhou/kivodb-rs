@@ -17,6 +17,7 @@ pub(in crate::write) struct ConfirmedLocal {
 /// suspended drive leaves progress in the confirmed owner's continuation.
 #[derive(Default)]
 pub(in crate::write) struct LocalProgress {
+    pub physical_h: u64,
     pub slices: u64,
     pub switch_races: u64,
     pub lock_yields: u64,
@@ -27,11 +28,11 @@ pub(in crate::write) struct LocalProgress {
 
 impl LocalProgress {
     pub(in crate::write) fn sample(&self, state: Option<&CatchUp>) -> LocalSample {
-        let completed_h = state.map_or(0, |s| s.completed_h);
+        let completed_h = state.map_or(self.physical_h, |s| s.completed_h);
         let work = state.and_then(|s| s.work.as_ref());
         LocalSample {
             completed_h,
-            pinned_source_q: work.map_or(completed_h, |w| w.source.queryable()),
+            pinned_source_q: work.map_or(completed_h, |w| w.source.indexed_csn()),
             completed_rev: work.map_or(completed_h, |w| w.cursor.completed_rev),
             mutation_offset: work.map_or(0, |w| w.cursor.in_rev_mutation_offset),
             slices: self.slices,

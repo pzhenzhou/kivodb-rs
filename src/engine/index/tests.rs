@@ -11,7 +11,7 @@ use serde_json::json;
 use super::*;
 use crate::catalog::TableSpec;
 use crate::common::config::SchemaLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 
 fn definition(column: serde_json::Value) -> TableDef {
@@ -22,9 +22,9 @@ fn definition(column: serde_json::Value) -> TableDef {
     )
     .unwrap()
     .compile(
-        LogIdentity {
+        TableHistory {
             table_id: "table".into(),
-            history_epoch: "history".into(),
+            history_id: "history".into(),
         },
         &SchemaLimits::default(),
     )
@@ -249,7 +249,7 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
     use crate::common::schema::LogicalType;
     use crate::domain::key::KeyCodec;
     use crate::domain::record::{
-        DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+        CommitBody, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
     };
     use crate::storage::Retention;
     use crate::storage::runs::{RawRecord, RunPin};
@@ -261,9 +261,9 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         )
         .unwrap()
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "table".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             &SchemaLimits::default(),
         )
@@ -386,16 +386,16 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         .key;
     let raw_bytes = 256_u64;
     let record = Arc::new(RawRecord {
-        record: DecidedRecord {
-            revision: 1,
+        record: CommitRecord {
+            csn: 1,
             schema_version: eight_definition.schema_version(),
-            body: RecordBody::Data {
+            body: CommitBody::Data {
                 operation_id: "eight-1".into(),
                 effect_digest: None,
                 request_digest: [0; 32],
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
-                    revision: 1,
+                    csn: 1,
                     observed_checkpoint: 0,
                     affected_rows: 1,
                 },
@@ -415,7 +415,7 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         cumulative_mutations: 1,
         cumulative_results: 1,
         retention: Arc::new(Retention::new(None)),
-        ingested_at: Instant::now(),
+        committed_at: Instant::now(),
         tail_bounds: std::sync::OnceLock::new(),
     });
     let pin = RunPin::from_records(eight_definition.identity().clone(), 0, [record]);
@@ -433,8 +433,8 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
     .unwrap();
     assert_eq!(built.through, 1);
     assert!(
-        built.roots.estimated_bytes <= eight_state,
+        built.roots.estimated_bytes() <= eight_state,
         "estimated_bytes {} exceeded eight_state {eight_state}",
-        built.roots.estimated_bytes
+        built.roots.estimated_bytes()
     );
 }

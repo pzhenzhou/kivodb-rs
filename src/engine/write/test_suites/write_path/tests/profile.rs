@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use arrow_array::StructArray;
 
 use super::*;
-use crate::api::{Put, QueryableTracker};
+use crate::api::{IndexTracker, Put};
 use crate::wal::{OperationResult, OperationStatus, PutPayload};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -191,7 +191,7 @@ async fn profile_put_to_i() {
         let encoded = payload
             .finalize(OperationResult {
                 status: OperationStatus::Succeeded,
-                revision: 1,
+                csn: 1,
                 affected_rows: rows as u64,
                 observed_checkpoint: 0,
             })
@@ -213,10 +213,8 @@ async fn profile_put_to_i() {
             times.push((now.elapsed(), t.last_write_sample()));
         }
         report(name, &times, start.elapsed().as_secs_f64());
-        assert_eq!(t.progress().unwrap().ingested().revision, 72);
-        assert!(
-            t.progress().unwrap().queryable().revision <= t.progress().unwrap().ingested().revision
-        );
+        assert_eq!(t.watermarks().unwrap().committed().csn, 72);
+        assert!(t.watermarks().unwrap().indexed().csn <= t.watermarks().unwrap().committed().csn);
         close(&service, &tables).await;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -259,8 +257,8 @@ async fn profile_put_to_i() {
     let tickets = (0..16)
         .map(|_| t.try_submit_put(workload(8, true, false)).unwrap())
         .collect::<Vec<_>>();
-    for ticket in tickets {
-        ticket.wait().await.unwrap();
+    for observer in tickets {
+        observer.wait().await.unwrap();
     }
     let sample = t.last_write_sample();
     eprintln!(

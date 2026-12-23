@@ -29,7 +29,9 @@ use crate::storage::analytics::file_write::{
 use crate::storage::analytics::tree::scheduler::Scheduler;
 use crate::storage::analytics::{ObjectKind, ObjectRef, PageRef, pack};
 use crate::visibility::ReadView;
-pub(crate) use crate::write::proposal::{Backend, Bundle, Frozen, Proposal, Relocation};
+pub(crate) use crate::write::proposal::{
+    Backend, Bundle, Frozen, Proposal, ProposalMode, Relocation,
+};
 use crate::write::table_core::{Table, check_compaction_enabled, compaction_commit_limits};
 
 /// Per-generation hints only. Published reachability remains the GC authority.
@@ -130,7 +132,7 @@ pub(crate) struct Builder<S: DataObjects> {
     pub deletions: Arc<dyn DeletionSource>,
 }
 struct FreezeState {
-    commit_lease: Option<Arc<Lease>>,
+    commit_lease: Option<crate::checkpoint::compaction::catalog::CommitLease>,
     exact: Option<Arc<crate::directory::checkpoint::PendingVersion>>,
     data: LocalData,
     columns: BTreeMap<String, Arc<EncodedFile>>,
@@ -145,6 +147,7 @@ struct FreezeState {
 }
 struct Ready<S: DataObjects> {
     cut: Option<cut::Cut>,
+    ordinal: Option<columns::Changes>,
     exact_resources: Arc<ExactResources>,
     exact_work: Arc<Semaphore>,
     exact_directory: PathBuf,
@@ -250,6 +253,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let limit = concurrency.max(1);
         loop {
             if check_compaction {
+                tokio::task::yield_now().await;
                 check_compaction_enabled(self.table()?.as_ref())?;
             }
             let mut uploads = FuturesUnordered::new();
@@ -260,6 +264,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                     let object = if kind == ObjectKind::Data {
                         writer
                             .upload_before(
+                                if matches!(target, Target::Override) {
+                                    file_write::DataRole::Patch
+                                } else {
+                                    file_write::DataRole::Base
+                                },
                                 file,
                                 self.key(&name)?,
                                 deadline,
@@ -323,6 +332,10 @@ impl<S: DataObjects + 'static> Ready<S> {
         let deadline = Instant::now() + self.config.retry_round_timeout;
         let mut checkout = self.checkout()?;
         let state = checkout.state.as_mut().expect("checked out freeze state");
+        let limits = compaction_commit_limits(self.table()?.as_ref())?;
+        let work = Arc::new(WorkLimit::new("compaction rolling IO budget", limits.bytes));
+        writer.limit_upload_work(work.clone())?;
+        state.upload_work = Some(work);
         self.upload_files(state, writer, deadline, COMPACTION_UPLOADS, true)
             .await
     }
@@ -400,8 +413,19 @@ impl<S: DataObjects + 'static> Ready<S> {
     }
 }
 impl<S: DataObjects + 'static> Proposal for Ready<S> {
-    fn physical_rewrite(&self) -> bool {
-        !self.removed.is_empty()
+    fn mode(&self) -> ProposalMode {
+        if self.ordinal.is_some() {
+            ProposalMode::OrdinalMaintenance
+        } else if self.mapping.is_some() {
+            ProposalMode::PhysicalRewrite
+        } else {
+            ProposalMode::Checkpoint
+        }
+    }
+
+    #[cfg(test)]
+    fn stage_ordinal_fixture(&mut self) {
+        self.ordinal = Some(columns::ordinal_fixture(&self.view));
     }
 
     fn view(&self) -> &Arc<ReadView> {
@@ -426,20 +450,36 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
             let deadline = state.deadline.map_or(deadline, |old| old.min(deadline));
             self.round.publishing(deadline)?;
             state.deadline = Some(deadline);
-            if let Some(mapping) = &self.mapping
-                && state.page_work.is_none()
-            {
+            if self.compacting() && state.page_work.is_none() {
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
                 let limits = compaction_commit_limits(&table)?;
-                let rows = mapping.counts.iter().sum();
-                bound("compaction commit rows", rows, limits.rows)?;
+                if let Some(mapping) = &self.mapping {
+                    bound(
+                        "compaction commit rows",
+                        mapping.counts.iter().sum(),
+                        limits.rows,
+                    )?;
+                }
                 state.page_work = Some(Arc::new(WorkLimit::new(
                     "compaction directory page work",
                     limits.pages,
                 )));
+                let previous = self.writer.upload_stats();
+                let remaining = limits
+                    .bytes
+                    .checked_sub(
+                        previous
+                            .attempt_bytes
+                            .saturating_add(previous.read_bytes)
+                            .saturating_add(previous.attempts_by_class[0])
+                            .saturating_add(previous.attempts_by_class[1]),
+                    )
+                    .ok_or(EngineError::ResourceExhausted {
+                        resource: "compaction directory upload bytes",
+                    })?;
                 let uploads = Arc::new(WorkLimit::new(
                     "compaction directory upload bytes",
-                    limits.bytes,
+                    remaining,
                 ));
                 self.writer.limit_upload_work(uploads.clone())?;
                 state.upload_work = Some(uploads);

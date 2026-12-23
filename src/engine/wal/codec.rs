@@ -11,10 +11,11 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DecidedRecord, LogIdentity, Mutation, MutationKind, OperationResult, OperationStatus,
-    RecordBody, SchemaDefinition, WalError,
+    CommitBody, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
+    SchemaDefinition, TableHistory, WalError,
 };
 use crate::common::config::WalConfig;
+use crate::common::identity::CommitSeq;
 use crate::storage::ValidatedBatch;
 
 #[path = "codec/decode.rs"]
@@ -56,7 +57,7 @@ pub(super) fn invalid(reason: impl Into<String>) -> WalError {
 pub(super) fn corrupt(reason: impl Into<String>) -> WalError {
     WalError::Corruption {
         identity: None,
-        revision: None,
+        csn: None,
         reason: reason.into(),
     }
 }
@@ -73,8 +74,8 @@ pub(super) fn limit(resource: &'static str, requested: u64, limit: u64) -> Resul
     }
 }
 
-pub(super) fn identity(id: &LogIdentity) -> Result<(), WalError> {
-    if id.table_id.is_empty() || id.history_epoch.is_empty() {
+pub(super) fn identity(id: &TableHistory) -> Result<(), WalError> {
+    if id.table_id.is_empty() || id.history_id.is_empty() {
         return Err(invalid("empty table or history identity"));
     }
     Ok(())
@@ -95,14 +96,14 @@ pub(super) fn schema(schema: &SchemaDefinition) -> Result<(), WalError> {
 
 pub(super) fn apply_schema(
     schemas: &mut HashMap<u64, SchemaDefinition>,
-    record: &DecidedRecord,
+    record: &CommitRecord,
 ) -> Result<(), WalError> {
     apply_schema_binding(
         schemas,
         record.schema_version,
         match &record.body {
-            RecordBody::Schema { definition } => Some(definition),
-            RecordBody::Data { .. } => None,
+            CommitBody::Schema { definition } => Some(definition),
+            CommitBody::Data { .. } => None,
         },
     )
 }
@@ -134,8 +135,10 @@ pub(super) fn apply_schema_binding(
 #[serde(deny_unknown_fields)]
 struct DataMetadata {
     table_id: String,
-    history_epoch: String,
-    revision: u64,
+    #[serde(rename = "history_epoch")]
+    history_id: String,
+    #[serde(rename = "revision")]
+    csn: CommitSeq,
     schema_version: u64,
     operation_id: String,
     request_digest: String,
@@ -149,8 +152,10 @@ struct DataMetadata {
 #[serde(deny_unknown_fields)]
 struct SchemaMetadata {
     table_id: String,
-    history_epoch: String,
-    revision: u64,
+    #[serde(rename = "history_epoch")]
+    history_id: String,
+    #[serde(rename = "revision")]
+    csn: CommitSeq,
     schema_version: u64,
     schema_definition: SchemaDefinition,
 }
@@ -175,8 +180,10 @@ fn required_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>
 #[derive(Serialize)]
 struct DataMetadataRef<'a> {
     table_id: &'a str,
-    history_epoch: &'a str,
-    revision: u64,
+    #[serde(rename = "history_epoch")]
+    history_id: &'a str,
+    #[serde(rename = "revision")]
+    csn: CommitSeq,
     schema_version: u64,
     operation_id: &'a str,
     request_digest: Hex<'a>,
@@ -347,29 +354,23 @@ pub(super) fn parse_json<T: DeserializeOwned>(
 }
 
 fn validate(
-    record: &DecidedRecord,
+    record: &CommitRecord,
     config: &WalConfig,
     version: EnvelopeVersion,
 ) -> Result<(), WalError> {
-    if record.revision == 0 || record.schema_version == 0 {
+    if record.csn == 0 || record.schema_version == 0 {
         return Err(invalid("zero revision or schema version"));
     }
     match &record.body {
-        RecordBody::Schema { definition } => schema(definition)?,
-        RecordBody::Data {
+        CommitBody::Schema { definition } => schema(definition)?,
+        CommitBody::Data {
             operation_id,
             result,
             mutations,
             payload,
             ..
         } => {
-            validate_result(
-                version,
-                record.revision,
-                result,
-                mutations,
-                payload.as_ref(),
-            )?;
+            validate_result(version, record.csn, result, mutations, payload.as_ref())?;
             validate_data(operation_id, mutations, payload.as_ref(), config, version)?;
         }
     }
@@ -378,12 +379,12 @@ fn validate(
 
 fn validate_result(
     version: EnvelopeVersion,
-    revision: u64,
+    csn: CommitSeq,
     result: &OperationResult,
     mutations: &[Mutation],
     payload: Option<&RecordBatch>,
 ) -> Result<(), WalError> {
-    if revision == 0 || result.revision != revision || result.observed_checkpoint > revision {
+    if csn == 0 || result.csn != csn || result.observed_checkpoint > csn {
         return Err(invalid("invalid result revision"));
     }
     if version == EnvelopeVersion::Assignment && result.affected_rows != mutations.len() as u64 {
@@ -430,7 +431,7 @@ fn validate_data_shape(
     if version == EnvelopeVersion::Assignment {
         if rows != mutations.len()
             || mutations.iter().enumerate().any(|(i, m)| {
-                m.kind != MutationKind::Assign
+                m.kind != MutationKind::Patch
                     || m.primary_key.is_empty()
                     || m.payload_row != Some(i as u64)
             })
@@ -493,7 +494,7 @@ fn validate_arrays(payload: Option<&RecordBatch>) -> Result<(), WalError> {
 /// Immutable Data input before the table commit owner assigns a revision/result.
 /// It contains every ordered mutation, including repeated keys.
 pub(crate) struct DataInput<Payload = RecordBatch> {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub schema_version: u64,
     pub operation_id: String,
     pub request_digest: [u8; 32],
@@ -518,7 +519,7 @@ impl PreparedData {
         &self.input.mutations
     }
 
-    pub(super) fn binding(&self) -> (LogIdentity, u64) {
+    pub(super) fn binding(&self) -> (TableHistory, u64) {
         (self.input.identity.clone(), self.input.schema_version)
     }
 
@@ -535,7 +536,7 @@ impl PreparedData {
                 .map(|m| m.primary_key.capacity() as u64 + 128)
                 .sum::<u64>()
             + (self.input.identity.table_id.capacity()
-                + self.input.identity.history_epoch.capacity()
+                + self.input.identity.history_id.capacity()
                 + self.input.operation_id.capacity()) as u64
             + 1024
     }
@@ -555,14 +556,14 @@ impl PreparedData {
         let input = &self.input;
         let result = OperationResult {
             status: OperationStatus::Succeeded,
-            revision: u64::MAX,
+            csn: u64::MAX,
             observed_checkpoint: 0,
             affected_rows: input.mutations.len() as u64,
         };
         let metadata = DataMetadataRef {
             table_id: &input.identity.table_id,
-            history_epoch: &input.identity.history_epoch,
-            revision: result.revision,
+            history_id: &input.identity.history_id,
+            csn: result.csn,
             schema_version: input.schema_version,
             operation_id: &input.operation_id,
             request_digest: Hex(&input.request_digest),
@@ -584,7 +585,7 @@ impl PreparedData {
         let version = if input
             .mutations
             .first()
-            .is_some_and(|m| m.kind == MutationKind::Assign)
+            .is_some_and(|m| m.kind == MutationKind::Patch)
         {
             EnvelopeVersion::Assignment
         } else if input.effect_digest.is_some() {
@@ -615,9 +616,9 @@ impl PreparedData {
     pub(super) fn checked(
         input: DataInput<ValidatedBatch>,
         config: &WalConfig,
-        assign: bool,
+        patch: bool,
     ) -> Result<Self, WalError> {
-        let version = if assign {
+        let version = if patch {
             EnvelopeVersion::Assignment
         } else if input.effect_digest.is_some() {
             EnvelopeVersion::MaterializedEffect
@@ -713,15 +714,15 @@ impl PreparedData {
         let input = &self.input;
         validate_result(
             self.version,
-            result.revision,
+            result.csn,
             &result,
             &input.mutations,
             input.payload.as_ref(),
         )?;
         let metadata = DataMetadataRef {
             table_id: &input.identity.table_id,
-            history_epoch: &input.identity.history_epoch,
-            revision: result.revision,
+            history_id: &input.identity.history_id,
+            csn: result.csn,
             schema_version: input.schema_version,
             operation_id: &input.operation_id,
             request_digest: Hex(&input.request_digest),
@@ -743,7 +744,7 @@ impl PreparedData {
             .identity
             .table_id
             .len()
-            .saturating_add(input.identity.history_epoch.len())
+            .saturating_add(input.identity.history_id.len())
             .saturating_add(input.operation_id.len()) as u64;
         let reserve = input
             .mutations
@@ -839,25 +840,25 @@ fn envelope(
 
 /// Consume input without cloning mutation vectors or keeping raw rows for fsync.
 pub(super) fn encode_owned(
-    id: LogIdentity,
-    record: DecidedRecord,
+    id: TableHistory,
+    record: CommitRecord,
     config: &WalConfig,
 ) -> Result<Vec<u8>, WalError> {
     encode_version(id, record, config, EnvelopeVersion::OrderedMutations)
 }
 
 fn encode_version(
-    id: LogIdentity,
-    record: DecidedRecord,
+    id: TableHistory,
+    record: CommitRecord,
     config: &WalConfig,
     version: EnvelopeVersion,
 ) -> Result<Vec<u8>, WalError> {
     identity(&id)?;
-    if record.revision == 0 || record.schema_version == 0 {
+    if record.csn == 0 || record.schema_version == 0 {
         return Err(invalid("zero revision or schema version"));
     }
     match record.body {
-        RecordBody::Data {
+        CommitBody::Data {
             operation_id,
             request_digest,
             effect_digest,
@@ -865,13 +866,7 @@ fn encode_version(
             mutations,
             payload,
         } => {
-            validate_result(
-                version,
-                record.revision,
-                &result,
-                &mutations,
-                payload.as_ref(),
-            )?;
+            validate_result(version, record.csn, &result, &mutations, payload.as_ref())?;
             let input = DataInput {
                 identity: id,
                 schema_version: record.schema_version,
@@ -891,13 +886,13 @@ fn encode_version(
             };
             prepared.finalize(result)
         }
-        RecordBody::Schema { definition } => {
+        CommitBody::Schema { definition } => {
             schema(&definition)?;
             let metadata = json(
                 &SchemaMetadata {
                     table_id: id.table_id,
-                    history_epoch: id.history_epoch,
-                    revision: record.revision,
+                    history_id: id.history_id,
+                    csn: record.csn,
                     schema_version: record.schema_version,
                     schema_definition: definition,
                 },
@@ -910,8 +905,8 @@ fn encode_version(
 
 #[cfg(test)]
 pub(super) fn encode(
-    id: &LogIdentity,
-    record: &DecidedRecord,
+    id: &TableHistory,
+    record: &CommitRecord,
     config: &WalConfig,
 ) -> Result<Vec<u8>, WalError> {
     encode_owned(id.clone(), record.clone(), config)
@@ -919,8 +914,8 @@ pub(super) fn encode(
 
 #[cfg(test)]
 pub(super) fn encode_v1(
-    id: &LogIdentity,
-    record: &DecidedRecord,
+    id: &TableHistory,
+    record: &CommitRecord,
     config: &WalConfig,
 ) -> Result<Vec<u8>, WalError> {
     encode_version(
@@ -932,17 +927,17 @@ pub(super) fn encode_v1(
 }
 
 pub(super) fn decode(
-    id: &LogIdentity,
-    revision: u64,
+    id: &TableHistory,
+    csn: CommitSeq,
     bytes: &[u8],
     config: &WalConfig,
-) -> Result<DecidedRecord, WalError> {
-    let result = decode_inner(id, revision, bytes, config);
+) -> Result<CommitRecord, WalError> {
+    let result = decode_inner(id, csn, bytes, config);
     result.map_err(|error| match error {
         WalError::InvalidInput { reason } | WalError::Corruption { reason, .. } => {
             WalError::Corruption {
                 identity: Some(id.clone()),
-                revision: Some(revision),
+                csn: Some(csn),
                 reason,
             }
         }

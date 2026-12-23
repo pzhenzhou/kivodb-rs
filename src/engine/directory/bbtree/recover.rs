@@ -12,19 +12,22 @@ use super::local::Installed;
 use super::persist::{self, Remote};
 use super::{BbtreeDirectory, ExactResources, decode};
 use crate::common::config::ArtifactCaps;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::directory::Generation;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::{ObjectKind, ObjectRef, references};
 
 pub(crate) trait Source: Send + Sync {
+    /// Charge the IPC decode and owned materialization until layer handoff.
+    fn reserve(&self, bytes: u64) -> Result<crate::resources::Retained, EngineError>;
+
     /// Authenticate the pinned identity and bound both bytes and total duration.
     fn read(&self, object: Arc<ObjectRef>) -> BoxFuture<'_, Result<Bytes, EngineError>>;
 }
 pub(crate) struct Request {
-    pub identity: LogIdentity,
-    pub generation: u64,
+    pub identity: TableHistory,
+    pub generation: crate::common::identity::ManifestGeneration,
     pub checkpoint: u64,
     pub remote: Remote,
     pub directory: PathBuf,
@@ -33,17 +36,39 @@ pub(crate) struct Request {
     pub work: Arc<Semaphore>,
 }
 impl Request {
-    pub(crate) async fn load(self, source: &dyn Source) -> Result<BbtreeDirectory, EngineError> {
-        if self.remote.snapshot_generation > self.generation
-            || self
-                .remote
-                .snapshot_generation
-                .checked_add(self.remote.deltas.len() as u64)
-                != Some(self.generation)
-            || (self.remote.snapshot.is_none() && self.remote.snapshot_generation != 1)
+    // Validate before any object read. Each gap between maximal carry
+    // ranges consists entirely of deltas. Their headers bind the order.
+    fn validate_coverage(&self) -> Result<(), EngineError> {
+        let invalid = || failure::corrupt("PK recovery generation coverage");
+        let remote = &self.remote;
+        let mut cursor = remote.snapshot_generation;
+        if cursor == 0
+            || cursor > self.generation
+            || (remote.snapshot.is_none() && cursor != 1)
+            || remote.carried_generations.len() > remote.deltas.len() + 1
         {
-            return Err(failure::corrupt("PK recovery generation coverage"));
+            return Err(invalid());
         }
+        let mut deltas = 0;
+        for (index, &(start, end)) in remote.carried_generations.iter().enumerate() {
+            if start <= cursor || start > end || end > self.generation {
+                return Err(invalid());
+            }
+            let gap = start - cursor - 1;
+            if index != 0 && gap == 0 {
+                return Err(invalid());
+            }
+            deltas += gap;
+            cursor = end;
+        }
+        if deltas + (self.generation - cursor) != remote.deltas.len() as u64 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn load(self, source: &dyn Source) -> Result<BbtreeDirectory, EngineError> {
+        self.validate_coverage()?;
         let mut keys = HashSet::new();
         for (object, kind) in self
             .remote
@@ -87,7 +112,9 @@ impl Request {
                     .acquire_owned()
                     .await
                     .map_err(|_| EngineError::Closed)?;
-                decode::snapshot(bytes, &identity, generation, checkpoint, caps)?
+                decode::snapshot(bytes, &identity, generation, checkpoint, caps, |bytes| {
+                    source.reserve(bytes)
+                })?
             };
             let total =
                 snapshot
@@ -177,10 +204,19 @@ impl Request {
             restored_shards,
             self.remote.clone(),
         );
-        for (offset, object) in self.remote.deltas.iter().enumerate() {
+        let mut carries = self.remote.carried_generations.iter().peekable();
+        let mut deltas = self.remote.deltas.iter();
+        while view.generation.0 < self.generation {
+            let generation = view.generation.0 + 1;
+            if let Some(&(_, end)) = carries.next_if(|&&(start, _)| start == generation) {
+                view.generation = Generation(end);
+                continue;
+            }
+            let object = deltas
+                .next()
+                .ok_or_else(|| failure::corrupt("missing PK delta"))?;
             let bytes = source.read(object.clone()).await?;
             let identity = self.identity.clone();
-            let generation = self.remote.snapshot_generation + offset as u64 + 1;
             let checkpoint = self.checkpoint;
             let caps = self.caps;
             let _permit = self
@@ -189,7 +225,12 @@ impl Request {
                 .acquire_owned()
                 .await
                 .map_err(|_| EngineError::Closed)?;
-            let entries = decode::delta(bytes, &identity, generation, checkpoint, caps)?;
+            // The input and its winner map remain charged through updated().
+            // build_layer reserves and transfers the persistent charge independently.
+            let (entries, _workspace) =
+                decode::delta(bytes, &identity, generation, checkpoint, caps, |bytes| {
+                    source.reserve(bytes)
+                })?;
             view = view.updated(Generation(generation), &entries)?;
         }
         Ok(view)

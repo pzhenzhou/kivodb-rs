@@ -29,7 +29,7 @@ use super::{
     RecoverySummary, SchemaDefinition, WalHistory,
 };
 use crate::common::config::WalConfig;
-use crate::common::identity::{LogIdentity, RevisionToken};
+use crate::common::identity::{CommitPoint, CommitSeq, TableHistory};
 
 const LOCK: &str = "KIVO.LOCK";
 const STORE: &[u8] = b"store";
@@ -45,9 +45,10 @@ struct StoreMetadata {
 #[serde(deny_unknown_fields)]
 struct HistoryMetadata {
     format_version: u32,
-    identity: LogIdentity,
+    identity: TableHistory,
     initial_schema: SchemaDefinition,
-    last_revision: u64,
+    #[serde(rename = "last_revision")]
+    last_csn: CommitSeq,
     reclaimed_through: u64,
     #[serde(default)]
     retired: bool,
@@ -95,13 +96,13 @@ impl Resources {
         self.fail_after_write = true;
     }
 
-    fn history_for(&self, identity: &LogIdentity) -> Option<&History> {
+    fn history_for(&self, identity: &TableHistory) -> Option<&History> {
         self.history
             .as_ref()
             .filter(|h| h.metadata.identity == *identity)
     }
 
-    fn history_for_mut(&mut self, identity: &LogIdentity) -> Option<&mut History> {
+    fn history_for_mut(&mut self, identity: &TableHistory) -> Option<&mut History> {
         self.history
             .as_mut()
             .filter(|h| h.metadata.identity == *identity)
@@ -109,7 +110,7 @@ impl Resources {
 
     fn create_history(
         &mut self,
-        identity: LogIdentity,
+        identity: TableHistory,
         initial_schema: SchemaDefinition,
         config: &WalConfig,
     ) -> Result<(), WalError> {
@@ -134,7 +135,7 @@ impl Resources {
             format_version: 1,
             identity,
             initial_schema: initial_schema.clone(),
-            last_revision: 0,
+            last_csn: 0,
             reclaimed_through: 0,
             retired: false,
         };
@@ -156,14 +157,14 @@ impl Resources {
             .map(|h| WalHistory {
                 identity: h.metadata.identity.clone(),
                 initial_schema: h.metadata.initial_schema.clone(),
-                last_revision: h.metadata.last_revision,
+                last_csn: h.metadata.last_csn,
                 reclaimed_through: h.metadata.reclaimed_through,
                 retired: h.metadata.retired,
             })
             .collect()
     }
 
-    fn check_indexes(&self, identity: &LogIdentity) -> Result<(), WalError> {
+    fn check_indexes(&self, identity: &TableHistory) -> Result<(), WalError> {
         let history = self
             .history_for(identity)
             .ok_or_else(|| WalError::HistoryNotFound {
@@ -172,20 +173,20 @@ impl Resources {
         check_indexes(&self.backend, history)
     }
 
-    fn read_revision(
+    fn read_commit(
         &self,
-        identity: &LogIdentity,
-        revision: u64,
+        identity: &TableHistory,
+        csn: CommitSeq,
     ) -> Result<KivoWalEntry, WalError> {
         let group = self
             .history_for(identity)
             .expect("reader owns an existing history")
             .group;
         self.reader
-            .read(group, revision)?
+            .read(group, csn)?
             .ok_or_else(|| WalError::Corruption {
                 identity: Some(identity.clone()),
-                revision: Some(revision),
+                csn: Some(csn),
                 reason: "missing revision in recovery range".into(),
             })
     }
@@ -300,7 +301,7 @@ pub(crate) struct HistoryLog {
 /// Sequential recovery of a fixed history range. See [`RecoveryReader`].
 pub(crate) struct HistoryRecoveryReader {
     shared: Weak<Shared>,
-    pub(super) identity: LogIdentity,
+    pub(super) identity: TableHistory,
     checkpoint: u64,
     end: u64,
     delivered: u64,
@@ -443,7 +444,7 @@ impl WalStorage for HistoryLog {
 
     fn create_history(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         initial_schema: SchemaDefinition,
     ) -> Result<(), WalError> {
         let mut operation = self.shared.enter()?;
@@ -466,7 +467,7 @@ impl WalStorage for HistoryLog {
     fn recover(&self, baseline: RecoveryBaseline) -> Result<Self::Reader, WalError> {
         let mut operation = self.shared.enter()?;
         let resources = operation.resources();
-        let id = baseline.checkpoint.identity;
+        let id = baseline.checkpoint.history;
         codec::identity(&id)?;
         let (end, reclaimed_through, initial_schema) = {
             let history = resources
@@ -491,13 +492,13 @@ impl WalStorage for HistoryLog {
                 }
             }
             (
-                history.metadata.last_revision,
+                history.metadata.last_csn,
                 history.metadata.reclaimed_through,
                 history.metadata.initial_schema.clone(),
             )
         };
         resources.check_indexes(&id)?;
-        let checkpoint = baseline.checkpoint.revision;
+        let checkpoint = baseline.checkpoint.csn;
         if checkpoint < reclaimed_through {
             return Err(corrupt("checkpoint does not cover reclaimed WAL"));
         }
@@ -588,35 +589,35 @@ impl WalStorage for HistoryLog {
     fn reclaim(&self, boundary: ReclaimBoundary) -> Result<ReclaimReport, WalError> {
         let mut operation = self.shared.enter()?;
         let resources = operation.resources();
-        let token = boundary.safe_through;
+        let point = boundary.safe_through;
         let history =
             resources
-                .history_for(&token.identity)
+                .history_for(&point.history)
                 .ok_or_else(|| WalError::HistoryNotFound {
-                    identity: token.identity.clone(),
+                    identity: point.history.clone(),
                 })?;
         if !matches!(history.state, HistoryState::Ready) {
             return Err(WalError::Conflict {
                 reason: "reclaim requires finished recovery".into(),
             });
         }
-        if token.revision > history.metadata.last_revision {
+        if point.csn > history.metadata.last_csn {
             return Err(invalid("reclaim exceeds durable coverage"));
         }
-        if token.revision <= history.metadata.reclaimed_through {
+        if point.csn <= history.metadata.reclaimed_through {
             return Ok(ReclaimReport {
-                reclaimed_through: RevisionToken {
-                    identity: token.identity,
-                    revision: history.metadata.reclaimed_through,
+                reclaimed_through: CommitPoint {
+                    history: point.history,
+                    csn: history.metadata.reclaimed_through,
                 },
             });
         }
-        let index = token
-            .revision
+        let index = point
+            .csn
             .checked_add(1)
             .ok_or_else(|| invalid("reclaim boundary overflow"))?;
         let mut metadata = history.metadata.clone();
-        metadata.reclaimed_through = token.revision;
+        metadata.reclaimed_through = point.csn;
         let mut batch = LogBatch::default();
         batch.add_command(history.group, Command::Compact { index });
         put(
@@ -633,15 +634,15 @@ impl WalStorage for HistoryLog {
         #[cfg(test)]
         crate::common::test_support::recovery_crashpoint("after_reclaim");
         resources
-            .history_for_mut(&token.identity)
+            .history_for_mut(&point.history)
             .expect("leased history")
             .metadata = metadata;
         Ok(ReclaimReport {
-            reclaimed_through: token,
+            reclaimed_through: point,
         })
     }
 
-    fn retire_history(&self, identity: LogIdentity) -> Result<(), WalError> {
+    fn retire_history(&self, identity: TableHistory) -> Result<(), WalError> {
         let mut operation = self.shared.enter()?;
         let resources = operation.resources();
         let history =
@@ -660,14 +661,14 @@ impl WalStorage for HistoryLog {
         }
         let mut metadata = history.metadata.clone();
         metadata.retired = true;
-        metadata.reclaimed_through = metadata.last_revision;
+        metadata.reclaimed_through = metadata.last_csn;
         let mut batch = LogBatch::default();
-        if metadata.last_revision > 0 {
+        if metadata.last_csn > 0 {
             batch.add_command(
                 history.group,
                 Command::Compact {
                     index: metadata
-                        .last_revision
+                        .last_csn
                         .checked_add(1)
                         .ok_or_else(|| invalid("retirement revision overflow"))?,
                 },
@@ -688,7 +689,7 @@ impl WalStorage for HistoryLog {
         Ok(())
     }
 
-    fn purge(&self, _identity: &LogIdentity) -> Result<PurgeReport, WalError> {
+    fn purge(&self, _identity: &TableHistory) -> Result<PurgeReport, WalError> {
         let mut operation = self.shared.enter()?;
         operation.resources().purge()
     }

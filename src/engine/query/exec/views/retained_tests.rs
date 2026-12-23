@@ -107,6 +107,7 @@ async fn output_retention_releases_a_real_multipart_column_pin() {
     assert!(column.append(&part, usize::MAX).unwrap());
     assert!(column.append(&part, usize::MAX).unwrap());
     let key = ColumnKey {
+        sparse: None,
         digest: [0; 32],
         length: 1,
         schema: [0; 32],
@@ -116,9 +117,8 @@ async fn output_retention_releases_a_real_multipart_column_pin() {
         nested: vec![],
         target: part.data_type().clone(),
     };
-    cache.observe(std::slice::from_ref(&key), None).unwrap();
-    let mut elected = cache.elect(&[key], pool).unwrap().unwrap();
-    let ColumnRead::Fill(fill) = elected.remove(0) else {
+    let elected = cache.acquire(&key, pool).unwrap().unwrap();
+    let ColumnRead::Fill(fill) = elected else {
         panic!("new column")
     };
     let borrowed = fill.publish(column).unwrap();

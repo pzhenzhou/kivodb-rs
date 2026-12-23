@@ -11,7 +11,7 @@ use crate::object_store::{MetadataObjects, ObjectBytes, ObjectIdentity, control}
 use crate::resources::Retained;
 use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary};
 #[cfg(test)]
-use crate::wal::LogIdentity;
+use crate::wal::TableHistory;
 
 /// Authenticated control bytes under the fenced CURRENT identity. The reader
 /// validates schema and the four necessary root pages, without walking all
@@ -20,7 +20,7 @@ pub struct RecoveryRequest {
     pub manifest: ObjectIdentity,
     pub bytes: ObjectBytes,
     pub schema: Arc<TableDef>,
-    pub generation: u64,
+    pub generation: crate::common::identity::ManifestGeneration,
     pub checkpoint: u64,
     pub deadline: tokio::time::Instant,
     pub output_bytes: u64,
@@ -252,7 +252,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if p.runs.ingested_revision() != 0 || p.index.view.queryable != 0 {
+        if p.runs.committed_csn() != 0 || p.index.view.indexed_csn != 0 {
             return Err(crate::checkpoint::corrupt(
                 "recovery baseline already installed",
             ));
@@ -260,10 +260,10 @@ impl WriteTable {
         let c = snapshot.checkpoint;
         let runs = super::RunStore::recovered(c);
         let mut view = (*p.index.view).clone();
-        view.queryable = c;
+        view.indexed_csn = c;
         view.tail = runs.pin(self.identity().clone(), c, c)?;
         view.directories = Some(snapshot);
-        view.epoch += 1;
+        view.view_generation += 1;
         // Explicit recovery supplies the lookup readers. Automatic composition
         // installed these same handles when it prepared the private table.
         let mut primary = self.inner.pk_source.lock().map_err(|_| super::failed())?;
@@ -337,7 +337,7 @@ fn check_header(
         });
     }
     if v["table"].as_str() != Some(&current.history.table_id)
-        || v["history"].as_str() != Some(&current.history.history_epoch)
+        || v["history"].as_str() != Some(&current.history.history_id)
         || v["generation"].as_u64() != Some(current.generation)
         || v["checkpoint"].as_u64() != Some(current.checkpoint)
         || v["publication"].as_str() != Some(&current.publication)
@@ -401,9 +401,9 @@ mod tests {
         let current = crate::authority::Current {
             format: 1,
             index_format: Some("rust-analytics-1".into()),
-            history: LogIdentity {
+            history: TableHistory {
                 table_id: "table".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             generation: 2,
             checkpoint: 3,

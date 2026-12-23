@@ -12,7 +12,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::directory::{ExactLocation, ExactMutation};
 use crate::domain::error::EngineError;
 use crate::domain::failure::{bound, corrupt, io};
@@ -289,7 +289,7 @@ impl FileReader {
         let location = if deleted {
             None
         } else {
-            let revision = batch
+            let csn = batch
                 .column(2)
                 .as_any()
                 .downcast_ref::<UInt64Array>()
@@ -322,8 +322,8 @@ impl FileReader {
                 .ok_or_else(|| corrupt("pk change ordinal column"))?
                 .value(self.index);
             Some(ExactLocation {
-                stamp: VersionStamp {
-                    revision,
+                stamp: MutationStamp {
+                    csn,
                     mutation_ordinal,
                 },
                 file: FileKey::new(cluster_min, file_id).map_err(crate::format::format_error)?,
@@ -370,7 +370,7 @@ fn batch(rows: &[Row]) -> Result<RecordBatch, EngineError> {
             )),
             Arc::new(UInt64Array::from_iter(
                 rows.iter()
-                    .map(|r| r.location.as_ref().map(|loc| loc.stamp.revision)),
+                    .map(|r| r.location.as_ref().map(|loc| loc.stamp.csn)),
             )),
             Arc::new(UInt64Array::from_iter(rows.iter().map(|r| {
                 r.location.as_ref().map(|loc| loc.stamp.mutation_ordinal)
@@ -540,8 +540,8 @@ mod tests {
                 None
             } else {
                 Some(ExactLocation {
-                    stamp: VersionStamp {
-                        revision: i + 1,
+                    stamp: MutationStamp {
+                        csn: i + 1,
                         mutation_ordinal: 0,
                     },
                     file: file.clone(),

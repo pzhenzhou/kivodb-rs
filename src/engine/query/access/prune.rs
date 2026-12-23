@@ -113,16 +113,27 @@ impl ZonemapStatistics<'_> {
             None => values,
         };
         let id = path.0[0];
-        if !self
-            .containers
-            .values()
-            .any(|c| self.updates.touches(c, id))
+        let masked = |file: &zonemap::FileRow<'_>| {
+            (matches!(kind, Statistic::Nulls) || path.0.len() > 1)
+                && self.snapshot.directory.shards[file.position.shard]
+                    .shard
+                    .block_field(file.position.row, id)
+        };
+        if !self.files.iter().any(masked)
+            && !self
+                .containers
+                .values()
+                .any(|c| self.updates.touches(c, id))
         {
             return Some(values);
         }
         let unknown = ScalarValue::try_from(expected).ok()?;
         let mut result = Vec::with_capacity(self.files.len());
         for (index, file) in self.files.iter().enumerate() {
+            if masked(file) {
+                result.push(unknown.clone());
+                continue;
+            }
             let mut value = ScalarValue::try_from_array(&values, index).ok()?;
             if let Some(c) = self.containers.get(file.id)
                 && self.updates.touches(c, id)

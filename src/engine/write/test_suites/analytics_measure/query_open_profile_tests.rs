@@ -15,10 +15,10 @@ use super::WriteTable;
 use super::analytics_checkpoint_tests::database::Database;
 use super::publication_tests::{self, Memory};
 use super::tests::allocation;
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility, Writer};
 use crate::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec, TableSpec};
 use crate::common::config::AnalyticsFormatLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::query::cache_tests;
 
 const ROWS: usize = 8160;
@@ -89,9 +89,9 @@ impl Layout {
         let compiled = spec
             .clone()
             .compile(
-                LogIdentity {
+                TableHistory {
                     table_id: "profile".into(),
-                    history_epoch: "profile".into(),
+                    history_id: "profile".into(),
                 },
                 &Default::default(),
             )
@@ -129,7 +129,7 @@ impl Layout {
             for offset in (0..per_checkpoint).step_by(480) {
                 let put = self.input(base + offset, (per_checkpoint - offset).min(480));
                 let outcome = table.put(put).await.unwrap();
-                table.await_queryable(outcome.revision()).await.unwrap();
+                table.await_indexed(outcome.commit_point()).await.unwrap();
             }
             table.request_checkpoint().unwrap().wait().await.unwrap();
             table.publish_checkpoint().unwrap().wait().await.unwrap();
@@ -413,12 +413,12 @@ async fn profile_query_open() {
                 case.visibility = Visibility::RealTime;
                 case.measure(&table).await;
                 case.visibility = Visibility::Indexed;
-                for revision in 1..=128 {
-                    let put = layout.input(ROWS + (revision - 1) * 4, 4);
+                for csn in 1..=128 {
+                    let put = layout.input(ROWS + (csn - 1) * 4, 4);
                     let outcome = table.put(put).await.unwrap();
-                    table.await_queryable(outcome.revision()).await.unwrap();
-                    if matches!(revision, 4 | 128) {
-                        case.tail = revision;
+                    table.await_indexed(outcome.commit_point()).await.unwrap();
+                    if matches!(csn, 4 | 128) {
+                        case.tail = csn;
                         for shape in [Shape::Group, Shape::Recent] {
                             case.shape = shape;
                             case.measure(&table).await;
@@ -433,7 +433,7 @@ async fn profile_query_open() {
                 let pause = table.inner.publication.lock().unwrap().index.pause.take();
                 drop(pause);
                 table.inner.service.index_lane.request(&table.inner);
-                table.await_queryable(delta.revision()).await.unwrap();
+                table.await_indexed(delta.commit_point()).await.unwrap();
             }
         }
         database.close().await.unwrap();
@@ -512,7 +512,7 @@ async fn m9_lazy_vortex_through_eof() {
     assert_eq!(drain(&table, Shape::Empty.request(layout, 4, 0)).await, 0);
     assert_eq!(sessions.load(Ordering::Relaxed), before, "all files pruned");
     let put = table.put(layout.input(ROWS, 4)).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     let before = sessions.load(Ordering::Relaxed);
     assert_eq!(drain(&table, Shape::Recent.request(layout, 4, 0)).await, 4);
     assert_eq!(sessions.load(Ordering::Relaxed), before, "Tail-only scan");

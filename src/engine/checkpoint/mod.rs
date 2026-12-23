@@ -23,7 +23,7 @@ pub struct Utilization {
 /// Observation of service-owned local work. Files remain owned by the runtime.
 #[derive(Clone, Debug)]
 pub struct LocalReady {
-    pub target: crate::api::RevisionToken,
+    pub target: crate::api::CommitPoint,
     /// None denotes the empty C=Q=0 no-op.
     pub publication: Option<String>,
     pub utilization: Utilization,

@@ -22,8 +22,8 @@ async fn projected_update_rejects_inconsistent_hits_before_wal() {
         )))
         .await
         .unwrap()
-        .revision();
-    w.await_queryable(committed.clone()).await.unwrap();
+        .commit_point();
+    w.await_indexed(committed.clone()).await.unwrap();
     for fault in [
         MutationFault::DuplicateTail,
         MutationFault::Missing,
@@ -40,14 +40,14 @@ async fn projected_update_rejects_inconsistent_hits_before_wal() {
             matches!(result, Err(EngineError::Corruption { .. })),
             "{result:?}"
         );
-        assert_eq!(w.progress().unwrap().ingested(), committed);
+        assert_eq!(w.watermarks().unwrap().committed(), committed);
         assert_eq!(db.cache_sample().work.query_retained_bytes, Some(0));
         crate::write::tests::until(|| w.backlog_sample().pending_bytes == 0).await;
     }
     db.close().await.unwrap();
     let db = Database::open(objects, config, "db".into()).await.unwrap();
     let w = db.writer(&id).unwrap();
-    assert_eq!(w.progress().unwrap().ingested(), committed);
+    assert_eq!(w.watermarks().unwrap().committed(), committed);
     assert_eq!(
         rows(&w, "").await,
         [
@@ -69,9 +69,9 @@ async fn complete_patch_preserves_composite_locator_siblings() {
     use crate::common::schema::{FieldPath, LogicalType, TableDef};
     use crate::wal::{SchemaDefinition, WalStorage, WalStore};
     let config = configured(&dir);
-    let identity = crate::common::identity::LogIdentity {
+    let identity = crate::common::identity::TableHistory {
         table_id: "profiles".into(),
-        history_epoch: "nested".into(),
+        history_id: "nested".into(),
     };
     // Catalog names are top-level. The validated storage definition also accepts nested key paths.
     let spec: TableSpec = serde_json::from_value(serde_json::json!({
@@ -266,8 +266,8 @@ async fn projected_update_keeps_full_replacement_headroom() {
         .put(Put::new(cols(&[1], Some(&[10]), Some(&[Some("old")]))))
         .await
         .unwrap()
-        .revision();
-    w.await_queryable(old.clone()).await.unwrap();
+        .commit_point();
+    w.await_indexed(old.clone()).await.unwrap();
     let large = "x".repeat(32 * 1024);
     let patch = cols(&[1], Some(&[20]), Some(&[Some(&large)]));
     let definition = &w.inner.definition;
@@ -289,7 +289,7 @@ async fn projected_update_keeps_full_replacement_headroom() {
         matches!(&result,Err(EngineError::ReservationRejected(r)) if r.phase=="update materialization"),
         "{result:?}"
     );
-    assert_eq!(w.progress().unwrap().ingested(), old);
+    assert_eq!(w.watermarks().unwrap().committed(), old);
     crate::write::tests::until(|| w.backlog_sample().pending_bytes == 0).await;
     drop(hold);
     let result = w.update(Update::new(patch.clone())).await.unwrap();
@@ -301,7 +301,7 @@ async fn projected_update_keeps_full_replacement_headroom() {
     bounded.backlog.pending_bytes = initial;
     let db = Database::open(objects, bounded, "db".into()).await.unwrap();
     let w = db.writer(&id).unwrap();
-    let before = w.progress().unwrap().ingested();
+    let before = w.watermarks().unwrap().committed();
     let result = w
         .try_submit_update(Update::new(patch))
         .unwrap()
@@ -316,7 +316,7 @@ async fn projected_update_keeps_full_replacement_headroom() {
         ),
         "{result:?}"
     );
-    assert_eq!(w.progress().unwrap().ingested(), before);
+    assert_eq!(w.watermarks().unwrap().committed(), before);
     crate::write::tests::until(|| w.backlog_sample().pending_bytes == 0).await;
     db.close().await.unwrap();
 }
@@ -418,12 +418,12 @@ async fn dropping_update_ticket_preserves_prefetched_rows_until_completion() {
         .put(Put::new(cols(&[1], Some(&[10]), Some(&[Some("kept")]))))
         .await
         .unwrap()
-        .revision();
+        .commit_point();
     w.inner
         .hooks
         .pause_mutation_lookup
         .store(true, Ordering::Release);
-    let ticket = w
+    let observer = w
         .try_submit_update(Update::new(cols(&[1], Some(&[11]), None)))
         .unwrap();
     crate::write::tests::until(|| {
@@ -433,15 +433,12 @@ async fn dropping_update_ticket_preserves_prefetched_rows_until_completion() {
             .load(Ordering::Acquire)
     })
     .await;
-    drop(ticket);
+    drop(observer);
     assert!(w.backlog_sample().pending_bytes > 0);
-    assert_eq!(w.progress().unwrap().ingested(), initial);
+    assert_eq!(w.watermarks().unwrap().committed(), initial);
     w.inner.hooks.mutation_lookup_resume.notify_one();
     crate::write::tests::until(|| w.backlog_sample().pending_bytes == 0).await;
-    assert_eq!(
-        w.progress().unwrap().ingested().revision,
-        initial.revision + 1
-    );
+    assert_eq!(w.watermarks().unwrap().committed().csn, initial.csn + 1);
     assert_eq!(rows(&w, "").await, [(1, 11, Some("kept".into()))]);
     db.close().await.unwrap();
 }
@@ -508,7 +505,7 @@ async fn duplicate_hits_still_obey_the_gathered_dynamic_budget() {
         .put(Put::new(cols(&[1], Some(&[10]), Some(&[Some("one")]))))
         .await
         .unwrap()
-        .revision();
+        .commit_point();
     let result = w
         .update(Update::new(cols(&[1, 1], Some(&[11, 12]), None)))
         .await;
@@ -521,7 +518,7 @@ async fn duplicate_hits_still_obey_the_gathered_dynamic_budget() {
         ),
         "{result:?}"
     );
-    assert_eq!(w.progress().unwrap().ingested(), initial);
+    assert_eq!(w.watermarks().unwrap().committed(), initial);
     db.close().await.unwrap();
 }
 
@@ -542,13 +539,13 @@ async fn poisoned_publication_fails_prefetched_update_before_wal() {
         .put(Put::new(cols(&[1], Some(&[10]), Some(&[None]))))
         .await
         .unwrap()
-        .revision();
-    w.await_queryable(initial.clone()).await.unwrap();
+        .commit_point();
+    w.await_indexed(initial.clone()).await.unwrap();
     w.inner
         .hooks
         .pause_mutation_lookup
         .store(true, Ordering::Release);
-    let ticket = w
+    let observer = w
         .try_submit_update(Update::new(cols(&[1], Some(&[11]), None)))
         .unwrap();
     crate::write::tests::until(|| {
@@ -569,14 +566,14 @@ async fn poisoned_publication_fails_prefetched_update_before_wal() {
     );
     w.inner.hooks.mutation_lookup_resume.notify_one();
     assert!(matches!(
-        ticket.wait().await,
+        observer.wait().await,
         Err(EngineError::ComponentFailed { .. })
     ));
     assert!(w.inner.service.health.is_failed());
     let _report = db.close().await;
     let db = Database::open(objects, config, "db".into()).await.unwrap();
     assert_eq!(
-        db.writer(&id).unwrap().progress().unwrap().ingested(),
+        db.writer(&id).unwrap().watermarks().unwrap().committed(),
         initial
     );
     db.close().await.unwrap();
@@ -639,7 +636,7 @@ async fn independent_assignment_resolves_presence_without_fetching_payloads() {
         (3, 30, None),
     ];
     assert_eq!(rows(&w, "").await, expected);
-    w.await_queryable(result.revision()).await.unwrap();
+    w.await_indexed(result.commit_point()).await.unwrap();
     assert_eq!(rows(&w, "").await, expected);
     db.close().await.unwrap();
     let db = Database::open(objects, config, "db".into()).await.unwrap();
@@ -666,16 +663,16 @@ async fn advancing_cut_rebinds_assignment_only_suffix_and_preserves_pinned_read(
     checkpoint(&w).await;
     let update = |s| Update::new(cols(&[1], None, Some(&[Some(s)])));
     let cut = w.update(update("at-cut")).await.unwrap();
-    w.await_queryable(cut.revision()).await.unwrap();
+    w.await_indexed(cut.commit_point()).await.unwrap();
     w.request_checkpoint().unwrap().wait().await.unwrap();
     let old = w.read_view().unwrap();
     let last = w.update(update("survivor")).await.unwrap();
-    w.await_queryable(last.revision()).await.unwrap();
+    w.await_indexed(last.commit_point()).await.unwrap();
     w.publish_checkpoint().unwrap().wait().await.unwrap();
     let latest = w.read_view().unwrap();
-    assert_eq!(latest.checkpoint(), cut.original.revision);
-    assert_eq!(latest.queryable(), last.original.revision);
-    assert!(latest.roots().primary().is_empty());
+    assert_eq!(latest.checkpoint_csn(), cut.original.csn);
+    assert_eq!(latest.indexed_csn(), last.original.csn);
+    assert!(latest.roots().has_no_winners());
     assert_ne!(
         old.roots().updates().base_files().next().unwrap().0,
         latest.roots().updates().base_files().next().unwrap().0
@@ -711,9 +708,9 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
     let def = spec
         .clone()
         .compile(
-            crate::common::identity::LogIdentity {
+            crate::common::identity::TableHistory {
                 table_id: "scores".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &Default::default(),
         )
@@ -761,9 +758,9 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
         ])
         .unwrap();
         let result = w.update(Update::new(patch)).await.unwrap();
-        w.await_queryable(result.revision()).await.unwrap();
+        w.await_indexed(result.commit_point()).await.unwrap();
     }
-    assert!(w.read_view().unwrap().roots().primary().is_empty());
+    assert!(w.read_view().unwrap().roots().has_no_winners());
     let base = || {
         let v = w.read_view().unwrap();
         v.directories()
@@ -816,7 +813,7 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
                     .files()
                     .unwrap()
                     .iter()
-                    .any(|f| f.overrides().fixed().is_some())
+                    .any(|f| f.patches().packs().any(|p| !p.dense()))
             );
         }
         if persisted {
@@ -837,10 +834,23 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
                     .unwrap()
                     .requests
                     .iter()
-                    .any(|r| r.key.as_str().contains("/data-fixed-"))
+                    .any(|r| r.key.as_str().contains("/data-block-"))
             );
         }
-        for score in [88, 88, 88, 88, 53, 35] {
+        if persisted {
+            let view = w.read_view().unwrap();
+            let files = view.directories().unwrap().files.as_ref().unwrap();
+            for stored in &files.directory.shards {
+                for row in 0..stored.shard.len() {
+                    let entry = stored.shard.entry(&files.layout, row, usize::MAX).unwrap();
+                    assert_eq!(
+                        entry.blooms.contains_key(&key),
+                        entry.patches.packs().next().is_none()
+                    );
+                }
+            }
+        }
+        for score in [88, 88, 88, 88, 53, 35, 89] {
             let before = w.read_sample();
             let mut cursor = w
                 .query(QueryRequest::new(format!(
@@ -865,7 +875,13 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
             } else {
                 assert!(batch.is_none());
                 drop(cursor);
-                assert_eq!(w.read_sample().scan_files, before.scan_files);
+                // A patched file loses the stale Bloom. Its widened interval
+                // includes both interior misses. The other file still prunes.
+                if persisted && score < 88 {
+                    assert!(w.read_sample().scan_files - before.scan_files <= 1);
+                } else {
+                    assert_eq!(w.read_sample().scan_files, before.scan_files);
+                }
             }
         }
     }
@@ -972,15 +988,15 @@ async fn composite_miss_recaptures_sibling_and_large_omission_relocates_whole_ba
     checkpoint(&w).await;
     let result = w.update(assign(vec![1, 2], "a", "both")).await.unwrap();
     assert_eq!(result.original.affected_rows, 2);
-    w.await_queryable(result.revision()).await.unwrap();
+    w.await_indexed(result.commit_point()).await.unwrap();
     let view = w.read_view().unwrap();
     assert!(
         !view
             .tail()
-            .record(view.queryable())
+            .record(view.indexed_csn())
             .unwrap()
             .record
-            .is_assignment()
+            .is_patch()
     );
     drop(view);
     checkpoint(&w).await;

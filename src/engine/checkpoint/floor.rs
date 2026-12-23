@@ -205,16 +205,35 @@ impl CanonicalFloor {
         self.removed = self
             .removed
             .saturating_add(delta.saturating_mul(self.row_bound));
-        let (before, after) = (old.overrides(), new.overrides());
-        if before.dynamic().map(|o| o.digest()) != after.dynamic().map(|o| o.digest()) {
+        let (before, after) = (old.patches(), new.patches());
+        if !before.packs().eq(after.packs()) {
+            self.dynamic_meta = 0;
+            self.dynamic_value = 0;
+            self.overflow = 0;
+            for (id, size) in &mut self.fixed {
+                if before.has_blocks(*id) || after.has_blocks(*id) {
+                    *size = 0;
+                }
+            }
+        }
+        if before
+            .legacy(crate::format::LegacyPatch::Dynamic)
+            .map(|o| o.digest())
+            != after
+                .legacy(crate::format::LegacyPatch::Dynamic)
+                .map(|o| o.digest())
+        {
             self.dynamic_meta = 0;
             self.dynamic_value = 0;
         }
-        if before.fixed() != after.fixed() || before.fields() != after.fields() {
+        if before.legacy(crate::format::LegacyPatch::Fixed)
+            != after.legacy(crate::format::LegacyPatch::Fixed)
+            || before.fields() != after.fields()
+        {
             self.overflow = 0;
             for (field, bytes) in &mut self.fixed {
-                let source = |refs: &crate::format::ColumnOverrides| {
-                    refs.fixed()
+                let source = |refs: &crate::format::FilePatches| {
+                    refs.legacy(crate::format::LegacyPatch::Fixed)
                         .filter(|_| refs.fields().binary_search(field).is_ok())
                         .map(|o| *o.digest())
                 };

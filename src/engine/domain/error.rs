@@ -3,7 +3,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use super::wal_error::WalError;
-use crate::common::identity::{LogIdentity, OperationId};
+use crate::common::identity::{OperationId, TableHistory};
 
 /// Matchable errors shared by admission and accepted-write observation.
 ///
@@ -29,7 +29,7 @@ pub enum EngineError {
         "write admission timed out for {identity:?} after {waited:?} (needed {needed_bytes} B, available {available_bytes} B)"
     )]
     AdmissionTimeout {
-        identity: LogIdentity,
+        identity: TableHistory,
         waited: std::time::Duration,
         needed_bytes: u64,
         available_bytes: u64,
@@ -39,7 +39,7 @@ pub enum EngineError {
     /// Source and authority-side-effect evidence retained by the publication owner.
     #[error("{phase:?} failed for {identity:?}/{publication_id}, object {key}: {source}")]
     RemotePublication {
-        identity: Arc<LogIdentity>,
+        identity: Arc<TableHistory>,
         publication_id: String,
         phase: RemotePhase,
         key: String,
@@ -110,14 +110,14 @@ pub enum EngineError {
     /// barriers, but cannot replace an already successful Put result.
     #[error("checkpoint publication {publication_id} is unresolved for {identity:?}")]
     PublicationUnknown {
-        identity: LogIdentity,
+        identity: TableHistory,
         publication_id: String,
     },
     /// Observation cannot establish the accepted operation's original outcome.
     /// This variant never authorizes automatic submission of a replacement Put.
     #[error("outcome unknown for {identity:?}, operation {operation}: {cause}")]
     OutcomeUnknown {
-        identity: LogIdentity,
+        identity: TableHistory,
         operation: OperationId,
         #[source]
         cause: UnknownCause,
@@ -195,7 +195,7 @@ impl EngineError {
 #[derive(Clone, Debug)]
 pub struct ResourceRejection {
     pub dimension: &'static str,
-    pub history: Option<LogIdentity>,
+    pub history: Option<TableHistory>,
     pub required: u64,
     pub available: u64,
     pub limit: u64,

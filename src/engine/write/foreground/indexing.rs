@@ -25,20 +25,20 @@ pub(super) async fn turn(table: &Arc<Table>, mode: Mode) {
         let Ok(p) = table.publication.lock().map_err(|_| poisoned(table)) else {
             return;
         };
-        let ingested = p.runs.ingested_revision();
+        let committed = p.runs.committed_csn();
         if p.index.pause.is_some()
             || (p.index.failure.is_some() && !p.index.retry.ready(Instant::now()))
-            || p.index.view.queryable == ingested
+            || p.index.view.indexed_csn == committed
         {
             return;
         }
         let view = p.index.view.clone();
         let pin = p.runs.pin(
             table.definition.identity().clone(),
-            view.queryable,
-            ingested,
+            view.indexed_csn,
+            committed,
         );
-        (view, pin, ingested)
+        (view, pin, committed)
     };
     let (previous, pin, captured_i) = captured;
     let pin = match pin {
@@ -305,12 +305,12 @@ pub(super) async fn resolve_base(
     let empty = IndexSnapshot::default();
     let (prior, keys, rebased) = match input {
         BaseInput::Foreground { previous, new_keys } => (previous, new_keys, None),
-        BaseInput::Rebased => (&empty, &[][..], Some(roots.primary().clone())),
+        BaseInput::Rebased => (&empty, &[][..], Some(roots.rebase_keys())),
     };
-    roots.begin_coverage(&snapshot, prior.primary().is_empty());
+    roots.begin_coverage(&snapshot, prior.has_no_winners());
     let mut keys_left = keys
         .iter()
-        .chain(rebased.as_ref().unwrap_or(empty.primary()).keys());
+        .chain(rebased.iter().flat_map(|keys| keys.iter()));
     let mut next = keys_left.next();
     let budget = lookup_budget(table)?;
     let codec = crate::index::KeyCodec::new(schema.limits());
@@ -409,8 +409,8 @@ async fn lookup(
     }
     for (_, value) in &results {
         if let Some(location) = value
-            && (location.stamp.revision == 0
-                || location.stamp.revision > checkpoint
+            && (location.stamp.csn == 0
+                || location.stamp.csn > checkpoint
                 || location.ordinal >= location.state.data().row_count()
                 || location.file_key.file_id() != location.state.data().file_id()
                 || location.file_key.cluster_min() != location.state.data().cluster_bounds().0
@@ -448,16 +448,16 @@ fn publish(
         if table.index_stopped.load(Ordering::Acquire)
             || p.index.pause.is_some()
             || !same_input(&p.index.view, previous)
-            || built.through <= previous.queryable
+            || built.through <= previous.indexed_csn
             || built.through > captured_i
-            || captured_i > p.runs.ingested_revision()
+            || captured_i > p.runs.committed_csn()
         {
             p.index.sample.stale_builds += 1;
             return Err(Box::new((None, built)));
         }
         let tail = match p.runs.pin(
             table.definition.identity().clone(),
-            previous.checkpoint(),
+            previous.checkpoint_csn(),
             built.through,
         ) {
             Ok(p) => p,
@@ -470,8 +470,8 @@ fn publish(
             history_format: previous.history_format.clone(),
             base: previous.base.clone(),
             directories: previous.directories.clone(),
-            epoch: previous.epoch + 1,
-            queryable: built.through,
+            view_generation: previous.view_generation + 1,
+            indexed_csn: built.through,
             roots: Arc::new(built.roots),
             tail,
         });
@@ -495,7 +495,7 @@ fn publish(
         sample.max_microbatch = sample.max_microbatch.max(built.revisions);
         sample.last_microbatch = built.revisions;
         sample.soft_overruns += u64::from(built.overrun);
-        p.index.queryable_raw_bytes = p.runs.prefix_bytes(view.queryable());
+        p.index.indexed_raw_bytes = p.runs.prefix_bytes(view.indexed_csn());
         p.index.anchor_raw_bytes = p.index.anchor_raw_bytes.saturating_add(built.bytes);
         p.index.anchor_rows = p.index.anchor_rows.saturating_add(built.rows);
         let cp_cfg = &table.service.config.checkpoint;
@@ -505,11 +505,11 @@ fn publish(
             && p.index
                 .anchors
                 .back()
-                .is_none_or(|last| last.queryable < view.queryable())
+                .is_none_or(|last| last.indexed_csn < view.indexed_csn())
         {
             p.index.anchor_epoch += 1;
             p.index.anchors.push_back(super::lanes::CheckpointAnchor {
-                queryable: view.queryable(),
+                indexed_csn: view.indexed_csn(),
             });
             p.index.anchor_raw_bytes = 0;
             p.index.anchor_rows = 0;
@@ -531,8 +531,8 @@ fn same_input(current: &ReadView, expected: &ReadView) -> bool {
             (None, None) => true,
             _ => false,
         }
-        && current.epoch == expected.epoch
-        && current.queryable == expected.queryable
+        && current.view_generation == expected.view_generation
+        && current.indexed_csn == expected.indexed_csn
 }
 #[track_caller]
 fn fail(table: &Table, error: EngineError) {
@@ -553,7 +553,7 @@ fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase
         return;
     }
     p.index.sample.failure_epoch = p.index.sample.failure_epoch.saturating_add(1);
-    p.index.sample.failed_interval = Some((p.index.view.queryable + 1, p.runs.ingested_revision()));
+    p.index.sample.failed_interval = Some((p.index.view.indexed_csn + 1, p.runs.committed_csn()));
     p.index.retry.fail(
         error.clone(),
         1,
@@ -608,7 +608,7 @@ pub(super) fn resume_indexing_at(
         }
         if let Some(error) = &p.index.failure {
             if matches!(error, EngineError::Unsupported { .. })
-                && p.index.view.checkpoint() > 0
+                && p.index.view.checkpoint_csn() > 0
                 && !table
                     .pk_source
                     .lock()

@@ -22,7 +22,7 @@ async fn check_residual_path(id: &str, expected: &[&[Option<&str>]]) -> Result<(
     use serde_json::json;
 
     use super::{checkpoint, config, create, stages};
-    use crate::api::{QueryableTracker, Visibility};
+    use crate::api::{IndexTracker, Visibility};
     use crate::database::Database;
     use crate::write::publication_tests::Memory;
 
@@ -59,13 +59,13 @@ async fn check_residual_path(id: &str, expected: &[&[Option<&str>]]) -> Result<(
         .await?;
         let table = create(&db, Table::Telemetry).await?;
         let receipt = input.submit(&table)?.wait().await?;
-        table.await_queryable(receipt.revision()).await?;
+        table.await_indexed(receipt.commit_point()).await?;
         let mut model = model::Model::default();
-        model.apply(Table::Telemetry, receipt.original.revision, &input);
+        model.apply(Table::Telemetry, receipt.original.csn, &input);
         let ctx = oracle::context(
             Table::Telemetry,
             oracle::schema(&table, Table::Telemetry).await?,
-            &model.at(receipt.original.revision),
+            &model.at(receipt.original.csn),
         )?;
         let reference = oracle::expected(&ctx, &request).await?;
         let rows: Vec<Vec<_>> = reference
@@ -281,7 +281,7 @@ async fn database_reopen_succeeds_during_concurrent_process_spawns() -> Result<(
     use std::thread;
 
     use super::{checkpoint, config, create};
-    use crate::api::{OperationState, OperationTracker, QueryableTracker};
+    use crate::api::{IndexTracker, OperationState, OperationTracker};
     use crate::database::Database;
     use crate::write::recovery_tests::Disk;
 
@@ -305,7 +305,7 @@ async fn database_reopen_succeeds_during_concurrent_process_spawns() -> Result<(
     let op = model::fixture(Table::DynTypes, 0, 0, 1);
     let receipt = op.submit(&table)?.wait().await?;
     let mut expected_rows = op.batch.num_rows();
-    table.await_queryable(receipt.revision()).await?;
+    table.await_indexed(receipt.commit_point()).await?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut workers = Vec::new();
@@ -323,7 +323,7 @@ async fn database_reopen_succeeds_during_concurrent_process_spawns() -> Result<(
         let next = model::fixture(Table::DynTypes, round + 1, round, 1);
         let next_receipt = next.submit(&table)?.wait().await?;
         expected_rows += next.batch.num_rows();
-        table.await_queryable(next_receipt.revision()).await?;
+        table.await_indexed(next_receipt.commit_point()).await?;
         if round == 0 || round == 4 || round == 8 {
             checkpoint(&table).await?;
         }
@@ -332,7 +332,7 @@ async fn database_reopen_succeeds_during_concurrent_process_spawns() -> Result<(
         db.close().await?;
         db = Database::open(Disk::new(root), cfg.clone(), "db".into()).await?;
         table = db.writer(&id)?;
-        table.await_queryable(table.progress()?.ingested()).await?;
+        table.await_indexed(table.watermarks()?.committed()).await?;
         let state = table
             .resolve_operation(receipt.operation.clone())
             .await?

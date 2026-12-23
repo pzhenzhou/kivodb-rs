@@ -7,6 +7,7 @@ use arrow_select::interleave::interleave;
 use imbl::OrdMap;
 
 use super::{IndexSnapshot, KeyCodec, MemRef};
+use crate::common::identity::CommitSeq;
 use crate::common::schema::{FieldId, TableDef};
 use crate::directory::{DirectorySnapshot, ExactLocation};
 use crate::domain::error::EngineError;
@@ -36,6 +37,7 @@ struct Tile {
     values: ArrayRef,
     extrema: Option<(usize, usize)>,
     row_hashes: Option<Arc<[u64]>>,
+    remap: Option<Arc<crate::resources::Lease>>,
 }
 impl Tile {
     fn revision_bytes(&self, cells: usize) -> u64 {
@@ -157,6 +159,7 @@ impl Tile {
             values,
             extrema,
             row_hashes,
+            remap: old.and_then(|tile| tile.remap.clone()),
         })
     }
 }
@@ -171,11 +174,24 @@ pub(crate) struct UpdateSegment {
 }
 
 impl UpdateSegment {
-    // Before I, every cell can land in a distinct window. Once Q
-    // publishes, only windows actually touched consume the revision lease.
-    pub(crate) fn reservation(batch: &RecordBatch) -> u64 {
-        let entries = (batch.num_columns() as u64).saturating_mul(batch.num_rows() as u64);
-        (batch.get_array_memory_size() as u64).saturating_add(entries.saturating_mul(1024))
+    pub(super) fn remap_bytes(&self, input: &FileKey) -> u64 {
+        let source = Container::Base(input.clone());
+        let mut bytes = self
+            .base_locations
+            .iter()
+            .filter(|(_, l)| l.file == *input)
+            .map(|(k, _)| k.as_bytes().len() as u64 + 4096)
+            .sum::<u64>();
+        for id in self.columns.keys() {
+            for tile in self.tiles(*id, &source) {
+                bytes = bytes.saturating_add(super::FileOverlay::suffix_reservation(
+                    tile.ordinals.len() as u64,
+                    1,
+                    tile.values.get_array_memory_size() as u64,
+                ));
+            }
+        }
+        bytes
     }
 
     pub(crate) fn touches(&self, container: &Container, field: FieldId) -> bool {
@@ -233,7 +249,7 @@ impl UpdateSegment {
         })
     }
 
-    pub(crate) fn assigned_rows(
+    pub(crate) fn patched_rows(
         &self,
         field: FieldId,
         container: &Container,
@@ -281,12 +297,12 @@ impl UpdateSegment {
         }
     }
 
-    pub(super) fn establish(&mut self, def: &TableDef, revision: u64, batch: &RecordBatch) {
+    fn establish(&mut self, def: &TableDef, csn: CommitSeq, batch: &RecordBatch) {
         for (field, array) in def.fields().iter().zip(batch.columns()) {
             if crate::storage::analytics::ceiling::variable(&field.logical_type) {
                 self.observe(
                     field.id,
-                    Container::Tail(revision),
+                    Container::Tail(csn),
                     crate::storage::analytics::ceiling::maximum(array),
                 );
             }
@@ -405,7 +421,7 @@ impl UpdateSegment {
         scatter(base, inputs, hits)
     }
 
-    fn assign(
+    fn patch(
         &mut self,
         def: &TableDef,
         batch: &RecordBatch,
@@ -443,7 +459,7 @@ impl UpdateSegment {
 }
 
 impl IndexSnapshot {
-    pub(super) fn assign(
+    pub(super) fn patch(
         &mut self,
         def: &TableDef,
         dirs: Option<&DirectorySnapshot>,
@@ -452,12 +468,12 @@ impl IndexSnapshot {
         limit: u64,
     ) -> Result<u64, EngineError> {
         let (changes, locations) = self.locate(def, dirs, mutations, limit, None)?;
-        let bytes = locations + Arc::make_mut(&mut self.updates).assign(def, batch, changes)?;
+        let bytes = locations + Arc::make_mut(&mut self.updates).patch(def, batch, changes)?;
         self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
         Ok(bytes)
     }
 
-    /// Assign keeps the establishing Put live. A tombstone is decisive, even
+    /// Patch keeps the establishing Put live. A tombstone is decisive, even
     /// when the same key still has an older entry in the exact directory.
     fn locate(
         &mut self,
@@ -471,14 +487,14 @@ impl IndexSnapshot {
         let mut changes = Changes::new();
         let mut missing = BTreeMap::new();
         for (i, m) in mutations.iter().enumerate() {
-            if let Some(version) = self.primary().get(m.primary_key.as_slice()) {
-                if replay.is_some_and(|rev| version.stamp.revision > rev) {
+            if let Some(version) = self.winner(m.primary_key.as_slice()) {
+                if replay.is_some_and(|rev| version.stamp.csn > rev) {
                     continue;
                 }
-                let MemRef { revision, row, .. } = version
+                let MemRef { csn, row, .. } = version
                     .location
                     .ok_or_else(|| corrupt("assignment after deletion"))?;
-                let (window, offset) = Container::Tail(revision).locate(row);
+                let (window, offset) = Container::Tail(csn).locate(row);
                 changes.entry(window).or_default().insert(offset, i);
             } else if let Some(hit) = self.updates.base_location(&m.primary_key) {
                 let (window, offset) = Container::Base(hit.file.clone()).locate(hit.ordinal);
@@ -530,13 +546,13 @@ impl UpdateSegment {
 }
 
 impl IndexSnapshot {
-    pub(super) fn establish(&mut self, def: &TableDef, revision: u64, batch: &RecordBatch) {
+    pub(super) fn establish(&mut self, def: &TableDef, csn: CommitSeq, batch: &RecordBatch) {
         if def
             .fields()
             .iter()
             .any(|f| crate::storage::analytics::ceiling::variable(&f.logical_type))
         {
-            Arc::make_mut(&mut self.updates).establish(def, revision, batch);
+            Arc::make_mut(&mut self.updates).establish(def, csn, batch);
         }
     }
 
@@ -551,7 +567,7 @@ impl IndexSnapshot {
         previous: Option<&DirectorySnapshot>,
         limit: u64,
     ) -> Result<(), EngineError> {
-        self.replay_assignments(def, Some(dirs), pin, Some((source, previous)), limit)
+        self.replay_patches(def, Some(dirs), pin, Some((source, previous)), limit)
     }
 }
 
@@ -606,7 +622,7 @@ impl UpdateSegment {
         }
         let source = Container::Base(file.clone());
         for id in self.columns.keys() {
-            for (ordinal, _, _) in self.assigned_rows(*id, &source) {
+            for (ordinal, _, _) in self.patched_rows(*id, &source) {
                 seen.set_bit(ordinal as usize, true);
             }
         }
@@ -632,6 +648,7 @@ impl UpdateSegment {
         outputs: &[crate::storage::analytics::FileState],
         lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
         limit: u64,
+        lease: &Arc<crate::resources::Lease>,
     ) -> Result<u64, EngineError> {
         let input = FileKey::from_file(state.data());
         let positions =
@@ -682,13 +699,14 @@ impl UpdateSegment {
                     changes.entry(window).or_default().insert(offset, row);
                 }
                 for (dest, rows) in changes {
-                    let next = Tile::replace(
+                    let mut next = Tile::replace(
                         def,
                         id,
                         windows.get(&dest).map(AsRef::as_ref),
                         &tile.values,
                         &rows,
                     )?;
+                    next.remap = Some(lease.clone());
                     if let Some(max) = max {
                         let bound = self.maxima.entry((id, dest.0.clone())).or_default();
                         *bound = (*bound).max(max);

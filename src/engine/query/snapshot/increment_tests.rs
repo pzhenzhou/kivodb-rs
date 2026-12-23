@@ -9,12 +9,12 @@ use tokio::runtime::Handle;
 use super::{Increment, QuerySnapshot};
 use crate::catalog::TableSpec;
 use crate::common::config::{SchemaLimits, WriteConfig};
-use crate::common::identity::{LogIdentity, RunId};
+use crate::common::identity::{RunId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::domain::key::KeyCodec;
 use crate::domain::record::{
-    DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+    CommitBody, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
 };
 use crate::index::{IndexSnapshot, snapshot};
 use crate::query::snapshot as query_snapshot;
@@ -31,9 +31,9 @@ pub(super) fn definition() -> Arc<TableDef> {
     .unwrap();
     Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &SchemaLimits::default(),
         )
@@ -45,7 +45,7 @@ fn pin(definition: &TableDef) -> RunPin {
     let ledger = Arc::new(Ledger::default());
     let mut records = Vec::new();
     let mut seed = 731_u64;
-    for revision in 1..=32 {
+    for csn in 1..=32 {
         let ids = (0..17)
             .map(|_| {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -65,7 +65,7 @@ fn pin(definition: &TableDef) -> RunPin {
         .unwrap();
         let codec = KeyCodec::new(definition.limits());
         let bound = codec.bind(definition, &payload).unwrap();
-        let delete = revision % 7 == 0;
+        let delete = csn % 7 == 0;
         let mutations = (0..17)
             .map(|row| Mutation {
                 primary_key: bound.primary_at(row).unwrap().as_bytes().to_vec(),
@@ -85,16 +85,16 @@ fn pin(definition: &TableDef) -> RunPin {
             )
             .unwrap();
         records.push(Arc::new(RawRecord {
-            record: DecidedRecord {
-                revision,
+            record: CommitRecord {
+                csn,
                 schema_version: definition.schema_version(),
-                body: RecordBody::Data {
+                body: CommitBody::Data {
                     effect_digest: None,
-                    operation_id: format!("revision-{revision}"),
+                    operation_id: format!("revision-{csn}"),
                     request_digest: [0; 32],
                     result: OperationResult {
                         status: OperationStatus::Succeeded,
-                        revision,
+                        csn,
                         observed_checkpoint: 0,
                         affected_rows: 17,
                     },
@@ -106,11 +106,11 @@ fn pin(definition: &TableDef) -> RunPin {
             q_workspace: 1 << 20,
             q_lease: Some(Arc::new(lease)),
             logical_bytes: 4096,
-            cumulative_bytes: revision * 4096,
-            cumulative_mutations: revision * 17,
+            cumulative_bytes: csn * 4096,
+            cumulative_mutations: csn * 17,
             cumulative_results: 1,
             retention: Arc::new(Retention::new(None)),
-            ingested_at: Instant::now(),
+            committed_at: Instant::now(),
             tail_bounds: std::sync::OnceLock::new(),
         }));
     }
@@ -131,8 +131,8 @@ fn view(definition: Arc<TableDef>, tail: RunPin) -> Arc<ReadView> {
         base: None,
         protection: None,
         directories: None,
-        epoch: 0,
-        queryable: 0,
+        view_generation: 0,
+        indexed_csn: 0,
         roots: Arc::new(IndexSnapshot::empty(&definition)),
         tail,
     };
@@ -174,19 +174,18 @@ async fn t2_resolution_matches_batched_index_and_reaches_i() {
         .resolve(&Handle::current(), &config, || false)
         .await
         .unwrap();
-    assert_eq!(resolved.view().queryable(), through);
+    assert_eq!(resolved.view().indexed_csn(), through);
     let actual = resolved.view().roots();
-    assert_eq!(actual.primary().len(), reference.primary().len());
-    for (key, expected) in reference.primary() {
-        let actual = actual.primary().get(key).unwrap();
+    assert_eq!(actual.winners().len(), reference.winners().len());
+    for (key, expected) in reference.winners() {
+        let actual = actual.winner(key.as_bytes()).unwrap();
         assert_eq!(actual.stamp, expected.stamp);
         assert_eq!(actual.kind, expected.kind);
         assert_eq!(actual.location, expected.location);
     }
     let live = |roots: &IndexSnapshot| {
         roots
-            .live()
-            .iter()
+            .live_pages()
             .map(|(id, page)| (*id, page.offsets().collect::<Vec<_>>()))
             .collect::<Vec<_>>()
     };
@@ -200,10 +199,10 @@ fn t3_adjacent_pins_share_records_and_reject_other_histories() {
     let right = pin.subinterval(16, 32).unwrap();
     let joined = left.extend(&right).unwrap();
     assert_eq!(joined.interval(), pin.interval());
-    for revision in 1..=32 {
+    for csn in 1..=32 {
         assert!(Arc::ptr_eq(
-            joined.record(revision).unwrap(),
-            pin.record(revision).unwrap()
+            joined.record(csn).unwrap(),
+            pin.record(csn).unwrap()
         ));
     }
     assert!(matches!(
@@ -211,7 +210,7 @@ fn t3_adjacent_pins_share_records_and_reject_other_histories() {
         Err(EngineError::Corruption { .. })
     ));
     let mut other = right;
-    other.identity.history_epoch = "other".into();
+    other.identity.history_id = "other".into();
     assert!(matches!(
         left.extend(&other),
         Err(EngineError::Corruption { .. })
@@ -276,8 +275,8 @@ async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
         base: None,
         protection: None,
         directories: None,
-        epoch: 1,
-        queryable: 0,
+        view_generation: 1,
+        indexed_csn: 0,
         roots: Arc::new(IndexSnapshot::empty(&definition)),
         tail: full.subinterval(0, 0).unwrap(),
     });
@@ -293,7 +292,7 @@ async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
         )
         .await
         .unwrap();
-    assert_eq!(first.view().queryable(), 16);
+    assert_eq!(first.view().indexed_csn(), 16);
     assert_eq!(cache.built_revisions(), 16);
 
     // 2) Second resolution at identical (Q, 16] reuses active CachedIncrement (0 new builds).
@@ -307,7 +306,7 @@ async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
         )
         .await
         .unwrap();
-    assert_eq!(exact_hit.view().queryable(), 16);
+    assert_eq!(exact_hit.view().indexed_csn(), 16);
     assert_eq!(cache.built_revisions(), 16);
 
     // 3) Third resolution at (Q, 32] incrementally extends 16..=32 (+16 revisions, total 32).
@@ -321,7 +320,7 @@ async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
         )
         .await
         .unwrap();
-    assert_eq!(extended.view().queryable(), 32);
+    assert_eq!(extended.view().indexed_csn(), 32);
     assert_eq!(cache.built_revisions(), 32);
 
     // 4) Parity check against an independent full build from scratch.
@@ -330,19 +329,18 @@ async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
         .await
         .unwrap();
     assert_eq!(
-        extended.view().roots().primary().len(),
-        reference.view().roots().primary().len()
+        extended.view().roots().winners().len(),
+        reference.view().roots().winners().len()
     );
-    for (key, expected) in reference.view().roots().primary() {
-        let actual = extended.view().roots().primary().get(key).unwrap();
+    for (key, expected) in reference.view().roots().winners() {
+        let actual = extended.view().roots().winner(key.as_bytes()).unwrap();
         assert_eq!(actual.stamp, expected.stamp);
         assert_eq!(actual.kind, expected.kind);
         assert_eq!(actual.location, expected.location);
     }
     let live = |roots: &IndexSnapshot| {
         roots
-            .live()
-            .iter()
+            .live_pages()
             .map(|(id, page)| (*id, page.offsets().collect::<Vec<_>>()))
             .collect::<Vec<_>>()
     };

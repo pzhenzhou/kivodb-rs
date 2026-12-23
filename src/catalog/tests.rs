@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use super::persistence::{self as disk, CURRENT, Limits};
 use super::*;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 use crate::object_store::*;
 
 #[derive(Default)]
 struct Objects {
     values: Mutex<HashMap<ObjectKey, Object>>,
-    revision: AtomicUsize,
+    csn: AtomicUsize,
     reject_current: AtomicBool,
 }
 impl MetadataObjects for Objects {
@@ -57,7 +57,7 @@ impl MetadataObjects for Objects {
         }
         let identity = ObjectIdentity {
             key: key.clone(),
-            version: ObjectVersion(self.revision.fetch_add(1, Ordering::SeqCst).to_string()),
+            version: ObjectVersion(self.csn.fetch_add(1, Ordering::SeqCst).to_string()),
             length: bytes.len() as u64,
             sha256: digest(bytes.as_slice()),
         };
@@ -133,7 +133,7 @@ impl TableLifecycle for Lifecycle {
         Ok(())
     }
 
-    async fn check_histories(&self, _: Vec<LogIdentity>) -> Result<(), CatalogError> {
+    async fn check_histories(&self, _: Vec<TableHistory>) -> Result<(), CatalogError> {
         Ok(())
     }
 

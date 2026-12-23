@@ -19,8 +19,8 @@ use crate::api::CommitResult;
 use crate::domain::error::{EngineError, UnknownCause};
 use crate::domain::key::KeyCodec;
 use crate::wal::{
-    AppendError, DataInput, EncodedPut, ExecutionError, OperationResult, OperationStatus,
-    PutPayload, RecordBody,
+    AppendError, CommitBody, DataInput, EncodedPut, ExecutionError, OperationResult,
+    OperationStatus, PutPayload,
 };
 use crate::write::failed;
 
@@ -214,7 +214,7 @@ fn decide(
     let start = Instant::now();
     let decided_at = tokio::time::Instant::now();
     while let Some(p) = candidates.pop_front() {
-        let Some(revision) = publication.next_revision() else {
+        let Some(csn) = publication.next_csn() else {
             p.accepted.fail(
                 "worker::run -> decide",
                 input::invalid("revision exhausted"),
@@ -223,7 +223,7 @@ fn decide(
         };
         let original = OperationResult {
             status: OperationStatus::Succeeded,
-            revision,
+            csn,
             observed_checkpoint: checkpoint,
             affected_rows: p.payload.primary_keys().len() as u64,
         };
@@ -264,7 +264,7 @@ fn decide(
         let record = p.payload.into_record(original);
         let is_put = matches!(
             record.body,
-            RecordBody::Data {
+            CommitBody::Data {
                 effect_digest: None,
                 ..
             }
@@ -453,7 +453,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
             (
                 p.runs.clone(),
-                p.index.view.checkpoint(),
+                p.index.view.checkpoint_csn(),
                 table
                     .maintenance
                     .lock()
@@ -491,8 +491,8 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
         if decision.selected.is_empty() {
             continue;
         }
-        let first = decision.results[0].original.revision;
-        let last = decision.publication.ingested_revision();
+        let first = decision.results[0].original.csn;
+        let last = decision.publication.committed_csn();
         let started: Vec<_> = decision
             .selected
             .iter()
@@ -509,7 +509,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             .submit_encoded(decision.encoded, &started)
             .await
         {
-            Ok(ticket) => ticket.wait().await,
+            Ok(observer) => observer.wait().await,
             Err(e) => Err(ExecutionError::Append(AppendError::Rejected {
                 source: Box::new(e),
             })),
@@ -518,8 +518,8 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
         match outcome {
             Ok(receipt)
                 if receipt.receipt.identity == *table.definition.identity()
-                    && receipt.receipt.first_revision == first
-                    && receipt.receipt.last_revision == last
+                    && receipt.receipt.first_csn == first
+                    && receipt.receipt.last_csn == last
                     && receipt.receipt.record_count == decision.selected.len()
                     && receipt.receipt.encoded_bytes == decision.sample.encoded_bytes =>
             {
@@ -538,7 +538,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                 let old = {
                     let mut publication =
                         table.publication.lock().unwrap_or_else(|e| e.into_inner());
-                    let covered = publication.index.view.checkpoint();
+                    let covered = publication.index.view.checkpoint_csn();
                     let removed = decision.publication.trim(covered);
                     table
                         .maintenance

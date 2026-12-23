@@ -9,25 +9,27 @@ use tokio::task;
 use super::{Backend, Builder, Bundle, FreezeState, Ready};
 use crate::checkpoint::analytics::sort;
 use crate::checkpoint::build::{Directory, Failure, Input};
-use crate::checkpoint::compaction::Readers;
+use crate::checkpoint::compaction::{AttemptStage, Readers};
 use crate::checkpoint::{LocalReady, Utilization};
 use crate::common::config::CheckpointConfig;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::resources::encoding::EncodingRound;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::write::table_core::{
-    check_compaction_enabled, compaction_lock, new_output, reserve_compaction_workspace,
+    check_compaction_enabled, compaction_accounting, compaction_lock, new_output,
+    reserve_compaction_workspace,
 };
 
 impl<S: DataObjects + 'static> Backend for Builder<S> {
-    fn compact(
-        &self,
+    fn compact<'a>(
+        &'a self,
         input: Input,
         mut directory: Directory,
         config: CheckpointConfig,
         readers: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        stage: &'a mut AttemptStage,
+    ) -> BoxFuture<'a, Result<Bundle, Failure>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
             let round = EncodingRound::new(deadline);
@@ -46,15 +48,36 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     .ok_or_else(|| crate::checkpoint::corrupt("missing compaction base"))?
                     .clone();
                 let lease = reserve_compaction_workspace(&table)?;
-                let candidate = compaction_lock(&table)?.require_candidate()?;
+                let policy = compaction_lock(&table)?;
+                if let Some(inputs) = policy.ordinal_inputs(snapshot.generation)? {
+                    check_compaction_enabled(&table)?;
+                    *stage = AttemptStage::Encode;
+                    let changes =
+                        super::columns::maintain(&table, &view, &writer, &config, deadline, inputs)
+                            .await?;
+                    let data = crate::checkpoint::analytics::data::LocalData {
+                        files: Vec::new(),
+                        sorted: sort::Sorter::default().finish(&mut directory, &config)?,
+                    };
+                    return Ok((data, Vec::new(), None, None, None, Some(changes)));
+                }
+                let candidate = policy.require_candidate()?;
+                let commit_lease = compaction_accounting(&table)?.reserve_commit(
+                    candidate.inputs.iter().map(|f| f.live()).sum(),
+                    candidate.inputs.len(),
+                    settings.memory_bytes.min(config.memory_bytes),
+                )?;
                 let check_enabled = || check_compaction_enabled(&table);
                 let input = crate::checkpoint::compaction::BuildInput {
+                    canonical_target: table.service.config.compaction_canonical_target(),
                     settings,
                     deadline,
                     snapshot,
                     lease,
+                    commit_lease,
                     candidate,
                     check_enabled: &check_enabled,
+                    stage,
                 };
                 crate::checkpoint::compaction::build(
                     input,
@@ -65,6 +88,16 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     readers,
                 )
                 .await
+                .map(|built| {
+                    (
+                        built.data,
+                        built.removed,
+                        Some(built.evidence),
+                        Some(built.mapping),
+                        Some(built.commit_lease),
+                        None,
+                    )
+                })
             }
             .await
             .and_then(|built| {
@@ -73,36 +106,43 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             });
             match result {
                 Ok((built, output)) => {
-                    let data = built.data;
-                    let removed = built.removed;
-                    let evidence = built.evidence;
+                    let (data, removed, evidence, mapping, commit_lease, mut ordinal) = built;
+                    let mut columns = BTreeMap::new();
+                    if let Some(changes) = &mut ordinal {
+                        for (key, change) in changes {
+                            change.stage(key.file_id(), &mut columns);
+                        }
+                    }
+                    let bytes = columns.values().map(|f| f.length()).sum::<u64>();
                     let id = output.publication().to_owned();
                     let report = LocalReady {
-                        compaction: Some(evidence.clone()),
-                        target: RevisionToken {
-                            identity: view.identity().clone(),
-                            revision: view.queryable(),
+                        compaction: evidence.clone(),
+                        target: CommitPoint {
+                            history: view.identity().clone(),
+                            csn: view.indexed_csn(),
                         },
                         publication: Some(id.clone()),
                         utilization: Utilization {
                             winners: data.files.iter().map(|f| f.rows).sum(),
-                            result_records: view.queryable() - view.checkpoint(),
-                            artifact_bytes: data.files.iter().map(|f| f.length).sum(),
-                            artifact_count: data.files.len(),
+                            result_records: view.indexed_csn() - view.checkpoint_csn(),
+                            artifact_bytes: bytes
+                                + data.files.iter().map(|f| f.length).sum::<u64>(),
+                            artifact_count: data.files.len() + columns.len(),
                             workspace_bytes: config.memory_bytes,
                             build_time: started.elapsed(),
                             ..Default::default()
                         },
                     };
                     let proposal = Arc::new(Ready {
+                        ordinal,
                         cut: None,
                         exact_resources: self.exact_resources.clone(),
                         exact_work: self.exact_work.clone(),
                         exact_directory: self.exact_directory.clone(),
                         view,
                         removed,
-                        mapping: Some(built.mapping),
-                        evidence: Some(evidence),
+                        mapping,
+                        evidence,
                         output,
                         config,
                         writer: self.compaction_publication_writer.for_round(round.clone()),
@@ -111,10 +151,10 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         table: self.table.clone(),
                         deletions: self.deletions.clone(),
                         state: Mutex::new(Some(FreezeState {
-                            commit_lease: Some(built.commit_lease),
+                            commit_lease,
                             exact: None,
                             data,
-                            columns: BTreeMap::new(),
+                            columns,
                             artifacts: BTreeMap::new(),
                             objects: BTreeMap::new(),
                             packs: BTreeMap::new(),
@@ -125,6 +165,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             deadline: None,
                         })),
                     });
+                    *stage = AttemptStage::Upload;
                     if let Err(error) = proposal.upload_build(&writer).await {
                         drop(proposal);
                         let cleanup_failure = directory
@@ -275,14 +316,14 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     artifact_bytes += columns.values().map(|f| f.length()).sum::<u64>();
                     let report = LocalReady {
                         compaction: None,
-                        target: RevisionToken {
-                            identity: view.identity().clone(),
-                            revision: view.queryable(),
+                        target: CommitPoint {
+                            history: view.identity().clone(),
+                            csn: view.indexed_csn(),
                         },
                         publication: Some(id.clone()),
                         utilization: Utilization {
                             winners: data.files.iter().map(|f| f.rows).sum(),
-                            result_records: view.queryable() - view.checkpoint(),
+                            result_records: view.indexed_csn() - view.checkpoint_csn(),
                             artifact_bytes,
                             artifact_count,
                             workspace_bytes: config.memory_bytes,
@@ -294,6 +335,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         report,
                         directory,
                         proposal: Arc::new(Ready {
+                            ordinal: None,
                             cut,
                             exact_resources: self.exact_resources.clone(),
                             exact_work: self.exact_work.clone(),

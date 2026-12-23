@@ -25,7 +25,7 @@ pub struct S3Credentials {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Token {
+struct ObjectVersionTag {
     scope: String,
     etag: String,
     version: Option<String>,
@@ -35,6 +35,10 @@ struct Gate {
     active: usize,
 }
 struct Shared {
+    #[cfg(test)]
+    read_peak: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    chunk_peak: std::sync::atomic::AtomicUsize,
     gate: Mutex<Gate>,
     changed: watch::Sender<usize>,
 }
@@ -45,15 +49,15 @@ struct RequestLease {
     _bytes: Option<OwnedSemaphorePermit>,
 }
 
-/// Raw ETag and version-ID lengths that a token may carry. S3 documents
+/// Raw ETag and version-ID lengths that a version tag may carry. S3 documents
 /// version IDs of at most 1,024 bytes; ETags are quoted digests far below 128.
 const ETAG_MAX_BYTES: usize = 128;
 const VERSION_ID_MAX_BYTES: usize = 1024;
 
-/// Longest version token that `token` can produce for `scope`. JSON escaping
+/// Longest version tag that `version_tag` can produce for `scope`. JSON escaping
 /// at most doubles the printable ETag and version-ID characters.
-pub(crate) fn version_token_bound(scope: &str) -> usize {
-    serde_json::to_string(&Token {
+pub(crate) fn version_tag_bound(scope: &str) -> usize {
+    serde_json::to_string(&ObjectVersionTag {
         scope: scope.into(),
         etag: String::new(),
         version: Some(String::new()),
@@ -192,6 +196,10 @@ impl S3Store {
             bytes: Arc::new(Semaphore::new(limits.io_bytes as usize)),
             limits,
             shared: Arc::new(Shared {
+                #[cfg(test)]
+                read_peak: Default::default(),
+                #[cfg(test)]
+                chunk_peak: Default::default(),
                 gate: Mutex::new(Gate {
                     closed: false,
                     active: 0,
@@ -254,7 +262,7 @@ impl S3Store {
             .map_err(|e| ObjectError::InvalidInput(e.to_string()))
     }
 
-    fn token(
+    fn version_tag(
         &self,
         etag: Option<String>,
         version: Option<String>,
@@ -271,14 +279,14 @@ impl S3Store {
                 "oversized ETag or version ID".into(),
             ));
         }
-        let token = serde_json::to_string(&Token {
+        let token = serde_json::to_string(&ObjectVersionTag {
             scope: self.scope.clone(),
             etag,
             version,
         })
         .map_err(|e| ObjectError::Corruption(e.to_string()))?;
-        // Directory pages are sized with `version_token_bytes`; never exceed it.
-        if token.len() > self.version_token_bytes() {
+        // Directory pages are sized with `version_tag_bytes`; never exceed it.
+        if token.len() > self.version_tag_bytes() {
             return Err(ObjectError::Unsupported(
                 "version token exceeds its bound".into(),
             ));
@@ -286,8 +294,8 @@ impl S3Store {
         Ok(ObjectVersion(token))
     }
 
-    fn decode_token(&self, version: &ObjectVersion) -> Result<Token, ObjectError> {
-        let token: Token = serde_json::from_str(&version.0)
+    fn decode_version_tag(&self, version: &ObjectVersion) -> Result<ObjectVersionTag, ObjectError> {
+        let token: ObjectVersionTag = serde_json::from_str(&version.0)
             .map_err(|_| ObjectError::InvalidInput("invalid version token".into()))?;
         if token.scope != self.scope || token.etag.is_empty() {
             return Err(ObjectError::InvalidInput("foreign version token".into()));
@@ -347,7 +355,7 @@ impl S3Store {
         let lease = self.acquire(length).await?;
         tokio::time::timeout(self.limits.timeout, async {
             let _lease = lease;
-            let token = self.decode_token(&pin.version)?;
+            let token = self.decode_version_tag(&pin.version)?;
             let mut options = GetOptions {
                 if_match: Some(token.etag),
                 version: token.version,
@@ -367,7 +375,9 @@ impl S3Store {
                     "range object length differs from pin".into(),
                 ));
             }
-            if self.token(result.meta.e_tag.clone(), result.meta.version.clone())? != pin.version {
+            if self.version_tag(result.meta.e_tag.clone(), result.meta.version.clone())?
+                != pin.version
+            {
                 return Err(ObjectError::PreconditionFailed);
             }
             let mut body = Vec::new();
@@ -404,6 +414,15 @@ impl S3Store {
             .map_err(|_| ObjectError::Transient("read deadline".into()))?
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_peaks(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.shared.read_peak.load(Relaxed),
+            self.shared.chunk_peak.load(Relaxed),
+        )
+    }
+
     async fn read_inner(
         &self,
         target: ReadTarget,
@@ -416,7 +435,7 @@ impl S3Store {
             if pin.length > limit as u64 {
                 return Err(ObjectError::ResourceExhausted);
             }
-            let token = self.decode_token(&pin.version)?;
+            let token = self.decode_version_tag(&pin.version)?;
             options.if_match = Some(token.etag);
             options.version = token.version;
         }
@@ -429,16 +448,34 @@ impl S3Store {
             return Err(ObjectError::ResourceExhausted);
         }
         let length = result.meta.size;
-        let version = self.token(result.meta.e_tag.clone(), result.meta.version.clone())?;
+        let version = self.version_tag(result.meta.e_tag.clone(), result.meta.version.clone())?;
+        if let ReadTarget::Pinned(pin) = &target
+            && (length != pin.length || version != pin.version)
+        {
+            return Err(ObjectError::Corruption(
+                "pinned object identity mismatch".into(),
+            ));
+        }
+        // Grow once to the admitted length. Geometric growth can otherwise
+        // exceed both the request's byte permits and the caller's reservation.
         let mut body = Vec::new();
+        body.try_reserve_exact(length as usize)
+            .map_err(|_| ObjectError::ResourceExhausted)?;
         let mut stream = result.into_stream();
         while let Some(chunk) = stream.try_next().await.map_err(|e| classify(e, false))? {
             if chunk.len() > limit.saturating_sub(body.len()) {
                 return Err(ObjectError::ResourceExhausted);
             }
-            body.try_reserve(chunk.len())
-                .map_err(|_| ObjectError::ResourceExhausted)?;
+            if chunk.len() > (length as usize).saturating_sub(body.len()) {
+                return Err(ObjectError::Corruption("response length".into()));
+            }
             body.extend_from_slice(&chunk);
+            #[cfg(test)]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                self.shared.read_peak.fetch_max(body.capacity(), Relaxed);
+                self.shared.chunk_peak.fetch_max(chunk.len(), Relaxed);
+            }
         }
         if body.len() as u64 != length {
             return Err(ObjectError::Corruption("response length".into()));
@@ -465,9 +502,9 @@ impl S3Store {
         })
     }
 
-    /// Upper bound of every version token this store returns.
-    pub fn version_token_bytes(&self) -> usize {
-        version_token_bound(&self.scope)
+    /// Upper bound of every version tag this store returns.
+    pub fn version_tag_bytes(&self) -> usize {
+        version_tag_bound(&self.scope)
     }
 
     pub async fn put(
@@ -535,7 +572,7 @@ impl S3Store {
         if result.meta.size != length {
             return Err(ObjectError::Conflict("immutable object length".into()));
         }
-        let version = self.token(result.meta.e_tag.clone(), result.meta.version.clone())?;
+        let version = self.version_tag(result.meta.e_tag.clone(), result.meta.version.clone())?;
         let mut stream = result.into_stream();
         let mut hash = Sha256::new();
         let mut received = 0_u64;
@@ -569,7 +606,7 @@ impl S3Store {
         let mode = match condition {
             WriteCondition::IfAbsent => PutMode::Create,
             WriteCondition::IfVersion(v) => {
-                let t = self.decode_token(&v)?;
+                let t = self.decode_version_tag(&v)?;
                 PutMode::Update(UpdateVersion {
                     e_tag: Some(t.etag),
                     version: t.version,
@@ -601,7 +638,7 @@ impl S3Store {
         .map_err(|_| ObjectError::OutcomeUnknown("write deadline".into()))?
         .map_err(|e| classify(e, true))?;
         let version = self
-            .token(result.e_tag, result.version)
+            .version_tag(result.e_tag, result.version)
             .map_err(|e| ObjectError::OutcomeUnknown(e.to_string()))?;
         Ok(ObjectIdentity {
             key,
@@ -887,20 +924,20 @@ mod classification_tests {
 }
 
 #[cfg(test)]
-mod version_token_tests {
+mod version_tag_tests {
     use super::*;
 
     /// Directory parents are sized with this bound before child packs upload.
     #[test]
-    fn version_token_bound_covers_escaped_maximum_fields() {
+    fn version_tag_bound_covers_escaped_maximum_fields() {
         let scope = "http://127.0.0.1:18334/bucket/prefix";
-        let token = serde_json::to_string(&Token {
+        let token = serde_json::to_string(&ObjectVersionTag {
             scope: scope.into(),
             etag: "\"".repeat(ETAG_MAX_BYTES),
             version: Some("\"".repeat(VERSION_ID_MAX_BYTES)),
         })
         .unwrap();
-        assert!(token.len() <= version_token_bound(scope));
-        assert!(version_token_bound(scope) < crate::storage::analytics::OBJECT_STRING_CAP);
+        assert!(token.len() <= version_tag_bound(scope));
+        assert!(version_tag_bound(scope) < crate::storage::analytics::OBJECT_STRING_CAP);
     }
 }

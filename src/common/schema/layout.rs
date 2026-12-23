@@ -1,7 +1,7 @@
 //! Compiled physical ordering. This does not alter logical or WAL key identity.
 
 use super::{FieldPath, KeyId, TableDef};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 
 /// Immutable layout compiled by Catalog from declared key fields.
 ///
@@ -9,7 +9,7 @@ use crate::common::identity::LogIdentity;
 /// and recover both atomically. Constructing it does not enable a new writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalLayout {
-    pub(crate) identity: LogIdentity,
+    pub(crate) identity: TableHistory,
     pub(crate) schema_fingerprint: [u8; 32],
     pub(crate) cluster: Vec<FieldPath>,
     pub(crate) primary: Vec<FieldPath>,

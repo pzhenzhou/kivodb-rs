@@ -57,7 +57,7 @@ impl Snapshot {
         }
         let root = self.roots.get(key.file_id()).ok_or_else(super::bad)?;
         FileState::new(root.domain().0, root.domain().1, entry.file, root.clone())
-            .map(|file| file.with_overrides(entry.overrides))
+            .map(|file| file.with_patches(entry.patches))
             .map(Some)
     }
 
@@ -87,9 +87,7 @@ impl Snapshot {
 
     pub(crate) fn materialize(&self, row: FileRow<'_>) -> Result<FileState, FormatError> {
         #[cfg(test)]
-        self.directory
-            .materialized
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.directory.record_materialized();
         let entry = self.directory.shards[row.position.shard].shard.entry(
             &self.layout,
             row.position.row,
@@ -97,7 +95,7 @@ impl Snapshot {
         )?;
         let root = self.roots.get(row.id).ok_or_else(super::bad)?;
         FileState::new(root.domain().0, root.domain().1, entry.file, root.clone())
-            .map(|file| file.with_overrides(entry.overrides))
+            .map(|file| file.with_patches(entry.patches))
     }
 
     pub fn files(&self) -> Result<Vec<FileState>, FormatError> {

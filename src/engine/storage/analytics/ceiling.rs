@@ -115,7 +115,7 @@ pub(crate) fn fixed(ty: &LogicalType) -> u64 {
 
 /// The establishing row already proved depth, node count and physical key
 /// widths. The two version fields and root are absent from the logical patch.
-pub(crate) fn admit_sparse_assign(
+pub(crate) fn admit_sparse_patch(
     def: &TableDef,
     patch: &RecordBatch,
     config: &crate::common::config::KivoConfig,

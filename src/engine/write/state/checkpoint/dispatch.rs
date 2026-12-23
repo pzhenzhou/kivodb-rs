@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::authority::Head;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::write::checkpoint_round::PendingPublication;
 
@@ -36,7 +36,7 @@ pub(in crate::write) struct Dispatch {
 impl Dispatch {
     pub(super) fn round_failure(
         &self,
-        identity: &crate::common::identity::LogIdentity,
+        identity: &crate::common::identity::TableHistory,
         failure: &Option<EngineError>,
     ) -> Option<EngineError> {
         if failure
@@ -79,7 +79,7 @@ impl Dispatch {
 
     pub(super) fn check_cleanup(
         &self,
-        identity: &crate::common::identity::LogIdentity,
+        identity: &crate::common::identity::TableHistory,
         failure: Option<EngineError>,
     ) -> Result<(), EngineError> {
         if let Some(pending) = &self.pending {
@@ -124,7 +124,7 @@ impl Dispatch {
     pub(in crate::write) fn owns(
         &self,
         p: &PendingPublication,
-        target: Option<&RevisionToken>,
+        target: Option<&CommitPoint>,
     ) -> bool {
         self.pending
             .as_deref()
@@ -135,8 +135,7 @@ impl Dispatch {
                 .is_some_and(|h| h.version == p.original.version && h.current == p.original.current)
             && p.current.history == p.original.current.history
             && p.current.generation == p.original.current.generation + 1
-            && target.is_some_and(|t| {
-                t.revision == p.current.checkpoint && t.identity == p.current.history
-            })
+            && target
+                .is_some_and(|t| t.csn == p.current.checkpoint && t.history == p.current.history)
     }
 }

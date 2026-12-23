@@ -10,8 +10,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::{self, Instant};
 
-use super::{Claim, Key, Lease, Ledger};
-use crate::common::identity::LogIdentity;
+use super::{Claim, Key, Lease, Ledger, Transaction};
+use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 
 pub(crate) const RAW_RETAINED: &str = "raw retained";
@@ -21,8 +21,8 @@ pub(crate) const Q_RETAINED: &str = "Q retained";
 /// claims in `claims`. Every live `"raw retained"` and history `"Q retained"`
 /// byte maps 1:1 to `WriteCreditState` so splits (`Lease::take`) and shrinks
 /// (`Lease::shrink` / `Lease::resize`) never drift.
-pub(super) fn credit_bytes_for_claims(claims: &[Claim]) -> Option<(LogIdentity, u64)> {
-    let mut history: Option<LogIdentity> = None;
+pub(super) fn credit_bytes_for_claims(claims: &[Claim]) -> Option<(TableHistory, u64)> {
+    let mut history: Option<TableHistory> = None;
     let mut total = 0u64;
     for claim in claims {
         if is_write_credit_key(&claim.key)
@@ -119,8 +119,8 @@ pub(super) struct WriteCreditState {
     floating_used: u64,
     waiting_bytes: u64,
     next_waiter_id: u64,
-    tables: HashMap<LogIdentity, TableCredit>,
-    rr_order: VecDeque<LogIdentity>,
+    tables: HashMap<TableHistory, TableCredit>,
+    rr_order: VecDeque<TableHistory>,
 }
 
 impl WriteCreditState {
@@ -137,7 +137,7 @@ impl WriteCreditState {
         self.floating_limit.saturating_sub(self.floating_used)
     }
 
-    pub(super) fn register_table(&mut self, identity: LogIdentity) {
+    pub(super) fn register_table(&mut self, identity: TableHistory) {
         let Some(cfg) = self.config else {
             return;
         };
@@ -167,7 +167,7 @@ impl WriteCreditState {
 
     pub(super) fn unregister_table(
         &mut self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
         reason: EngineError,
         charges: &mut HashMap<Key, u64>,
     ) {
@@ -194,7 +194,7 @@ impl WriteCreditState {
         self.wake_waiters(charges, None, Instant::now());
     }
 
-    fn gc_closed_table(&mut self, identity: &LogIdentity) {
+    fn gc_closed_table(&mut self, identity: &TableHistory) {
         let remove = self.tables.get(identity).is_some_and(|t| {
             t.closed && t.exclusive_used == 0 && t.floating_used == 0 && t.waiters.is_empty()
         });
@@ -213,13 +213,13 @@ impl WriteCreditState {
         }
     }
 
-    fn ensure_table(&mut self, identity: &LogIdentity) {
+    fn ensure_table(&mut self, identity: &TableHistory) {
         if self.enabled && !self.tables.contains_key(identity) {
             self.register_table(identity.clone());
         }
     }
 
-    pub(super) fn table_max(&mut self, identity: &LogIdentity) -> u64 {
+    pub(super) fn table_max(&mut self, identity: &TableHistory) -> u64 {
         if !self.enabled {
             return u64::MAX;
         }
@@ -228,7 +228,7 @@ impl WriteCreditState {
         excl.saturating_add(self.floating_limit)
     }
 
-    pub(super) fn table_available(&mut self, identity: &LogIdentity) -> u64 {
+    pub(super) fn table_available(&mut self, identity: &TableHistory) -> u64 {
         if !self.enabled {
             return u64::MAX;
         }
@@ -237,7 +237,7 @@ impl WriteCreditState {
         excl.saturating_add(self.float_avail())
     }
 
-    pub(super) fn has_waiters(&self, identity: &LogIdentity) -> bool {
+    pub(super) fn has_waiters(&self, identity: &TableHistory) -> bool {
         self.tables
             .get(identity)
             .is_some_and(|t| !t.waiters.is_empty())
@@ -245,7 +245,7 @@ impl WriteCreditState {
 
     pub(super) fn try_charge(
         &mut self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
         amount: u64,
         allow_with_waiters: bool,
     ) -> Result<(), (u64, u64)> {
@@ -265,7 +265,7 @@ impl WriteCreditState {
         Ok(())
     }
 
-    pub(super) fn release_bytes(&mut self, identity: &LogIdentity, amount: u64) {
+    pub(super) fn release_bytes(&mut self, identity: &TableHistory, amount: u64) {
         if !self.enabled || amount == 0 {
             return;
         }
@@ -287,7 +287,7 @@ impl WriteCreditState {
         self.gc_closed_table(identity);
     }
 
-    pub(super) fn heaviest_floating_table(&self) -> Option<LogIdentity> {
+    pub(super) fn heaviest_floating_table(&self) -> Option<TableHistory> {
         self.tables
             .iter()
             .filter(|(_, t)| !t.closed && t.floating_used > 0)
@@ -322,7 +322,7 @@ impl WriteCreditState {
 
     pub(super) fn enqueue_waiter(
         &mut self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
         credit_needed: u64,
         raw_bytes: u64,
         claims: Vec<Claim>,
@@ -357,7 +357,7 @@ impl WriteCreditState {
         Ok((id, rx))
     }
 
-    pub(super) fn cancel_waiter(&mut self, identity: &LogIdentity, waiter_id: u64) {
+    pub(super) fn cancel_waiter(&mut self, identity: &TableHistory, waiter_id: u64) {
         let mut became_empty = false;
         if let Some(table) = self.tables.get_mut(identity)
             && let Some(pos) = table.waiters.iter().position(|w| w.id == waiter_id)
@@ -377,7 +377,7 @@ impl WriteCreditState {
     pub(super) fn wake_waiters(
         &mut self,
         charges: &mut HashMap<Key, u64>,
-        released_table: Option<&LogIdentity>,
+        released_table: Option<&TableHistory>,
         now: Instant,
     ) {
         if self.rr_order.is_empty() {
@@ -478,7 +478,7 @@ impl WriteCreditState {
     }
 
     #[cfg(test)]
-    pub(super) fn snapshot_for_test(&self, identity: &LogIdentity) -> CreditSnapshot {
+    pub(super) fn snapshot_for_test(&self, identity: &TableHistory) -> CreditSnapshot {
         let table = self.tables.get(identity);
         CreditSnapshot {
             total_write_limit: self.config.map_or(0, |c| c.total_write_limit),
@@ -538,7 +538,7 @@ pub(crate) enum WriteAdmission {
     Granted(Lease),
     Wait {
         waiter: WriteCreditWaiter,
-        heaviest_floating: Option<LogIdentity>,
+        heaviest_floating: Option<TableHistory>,
     },
 }
 
@@ -546,7 +546,7 @@ pub(crate) enum WriteAdmission {
 /// the queued waiter and immediately returns any race-granted `Lease`.
 pub(crate) struct WriteCreditWaiter {
     ledger: Arc<Ledger>,
-    identity: LogIdentity,
+    identity: TableHistory,
     waiter_id: u64,
     credit_needed: u64,
     timeout: Duration,
@@ -573,10 +573,8 @@ impl WriteCreditWaiter {
                 self.settled = true;
                 let available_bytes = {
                     let mut tx = self.ledger.lock();
-                    tx.state
-                        .write_credit
-                        .cancel_waiter(&self.identity, self.waiter_id);
-                    tx.state.write_credit.table_available(&self.identity)
+                    tx.cancel_write_waiter(&self.identity, self.waiter_id);
+                    tx.available_write_credit(&self.identity)
                 };
                 if let Ok(Ok(claims)) = self.rx.try_recv() {
                     drop(Lease::from_reserved(self.ledger.clone(), claims));
@@ -599,9 +597,7 @@ impl Drop for WriteCreditWaiter {
         }
         {
             let mut tx = self.ledger.lock();
-            tx.state
-                .write_credit
-                .cancel_waiter(&self.identity, self.waiter_id);
+            tx.cancel_write_waiter(&self.identity, self.waiter_id);
         }
         if let Ok(Ok(claims)) = self.rx.try_recv() {
             drop(Lease::from_reserved(self.ledger.clone(), claims));
@@ -609,11 +605,94 @@ impl Drop for WriteCreditWaiter {
     }
 }
 
+impl Transaction<'_> {
+    pub(super) fn cancel_write_waiter(&mut self, identity: &TableHistory, id: u64) {
+        self.state.write_credit.cancel_waiter(identity, id);
+    }
+
+    pub(super) fn available_write_credit(&mut self, identity: &TableHistory) -> u64 {
+        self.state.write_credit.table_available(identity)
+    }
+
+    pub(super) fn has_write_waiters(&self, identity: &TableHistory) -> bool {
+        self.state.write_credit.has_waiters(identity)
+    }
+
+    pub(super) fn heaviest_floating_table(&self) -> Option<TableHistory> {
+        self.state.write_credit.heaviest_floating_table()
+    }
+
+    pub(super) fn try_grant_write(
+        &mut self,
+        identity: &TableHistory,
+        claims: &[Claim],
+        credit_needed: u64,
+        now: Instant,
+    ) -> bool {
+        self.state.write_credit.expire_waiters(now);
+        if self.has_write_waiters(identity)
+            || !self.claims_fit(claims)
+            || self
+                .state
+                .write_credit
+                .try_charge(identity, credit_needed, false)
+                .is_err()
+        {
+            return false;
+        }
+        self.apply_claims(claims);
+        true
+    }
+
+    pub(super) fn enqueue_write(
+        &mut self,
+        identity: &TableHistory,
+        credit_needed: u64,
+        raw_bytes: u64,
+        claims: Vec<Claim>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<(u64, GrantReceiver), EngineError> {
+        self.state.write_credit.enqueue_waiter(
+            identity,
+            credit_needed,
+            raw_bytes,
+            claims,
+            deadline,
+            now,
+        )
+    }
+
+    pub(super) fn check_write_credit(
+        &mut self,
+        identity: &TableHistory,
+        credit_needed: u64,
+        phase: &'static str,
+    ) -> Result<u64, EngineError> {
+        let table_max = self.state.write_credit.table_max(identity);
+        if credit_needed > table_max {
+            let available = self.available_write_credit(identity);
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "write credit",
+                    history: Some(identity.clone()),
+                    required: credit_needed,
+                    available,
+                    limit: table_max,
+                    phase,
+                },
+            )));
+        }
+
+        Ok(table_max)
+    }
+}
+
 /// Check static hard limits, try the lock-fast path, or enqueue a waiter with
 /// timeout when `timeout > Duration::ZERO`.
 pub(crate) fn admit_write(
     ledger: &Arc<Ledger>,
-    identity: &LogIdentity,
+    identity: &TableHistory,
     claims: Vec<Claim>,
     raw_bytes: u64,
     timeout: Duration,
@@ -642,34 +721,11 @@ pub(crate) fn admit_write(
             )));
         }
     }
-    let table_max = tx.state.write_credit.table_max(identity);
-    if credit_needed > table_max {
-        let available = tx.state.write_credit.table_available(identity);
-        return Err(EngineError::ReservationRejected(Arc::new(
-            ResourceRejection {
-                dimension: "write credit",
-                history: Some(identity.clone()),
-                required: credit_needed,
-                available,
-                limit: table_max,
-                phase,
-            },
-        )));
-    }
+    let table_max = tx.check_write_credit(identity, credit_needed, phase)?;
 
     // Step 2: Fast path (no queued waiters on this table and all claims + credits fit).
     let now = Instant::now();
-    tx.state.write_credit.expire_waiters(now);
-    let has_waiters = tx.state.write_credit.has_waiters(identity);
-    if !has_waiters
-        && tx.claims_fit(&claims)
-        && tx
-            .state
-            .write_credit
-            .try_charge(identity, credit_needed, false)
-            .is_ok()
-    {
-        tx.apply_claims(&claims);
+    if tx.try_grant_write(identity, &claims, credit_needed, now) {
         return Ok(WriteAdmission::Granted(Lease::from_reserved(
             ledger.clone(),
             claims,
@@ -693,7 +749,7 @@ pub(crate) fn admit_write(
                 )));
             }
         }
-        let available = tx.state.write_credit.table_available(identity);
+        let available = tx.available_write_credit(identity);
         return Err(EngineError::ReservationRejected(Arc::new(
             ResourceRejection {
                 dimension: "write credit",
@@ -708,15 +764,9 @@ pub(crate) fn admit_write(
 
     // Step 4: Backpressure wait path (`timeout > 0`).
     let deadline = now + timeout;
-    let (waiter_id, rx) = tx.state.write_credit.enqueue_waiter(
-        identity,
-        credit_needed,
-        raw_bytes,
-        claims,
-        deadline,
-        now,
-    )?;
-    let heaviest_floating = tx.state.write_credit.heaviest_floating_table();
+    let (waiter_id, rx) =
+        tx.enqueue_write(identity, credit_needed, raw_bytes, claims, deadline, now)?;
+    let heaviest_floating = tx.heaviest_floating_table();
     drop(tx);
     Ok(WriteAdmission::Wait {
         waiter: WriteCreditWaiter {
@@ -733,22 +783,22 @@ pub(crate) fn admit_write(
     })
 }
 
-pub(crate) fn waiting(ledger: &Ledger, identity: &LogIdentity) -> bool {
-    ledger.lock().state.write_credit.has_waiters(identity)
+pub(crate) fn waiting(ledger: &Ledger, identity: &TableHistory) -> bool {
+    ledger.lock().has_write_waiters(identity)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn table_id(name: &str) -> LogIdentity {
-        LogIdentity {
+    fn table_id(name: &str) -> TableHistory {
+        TableHistory {
             table_id: name.into(),
-            history_epoch: "h1".into(),
+            history_id: "h1".into(),
         }
     }
 
-    fn raw_claims(id: &LogIdentity, bytes: u64, limit: u64) -> Vec<Claim> {
+    fn raw_claims(id: &TableHistory, bytes: u64, limit: u64) -> Vec<Claim> {
         vec![Claim::history(RAW_RETAINED, id, bytes, limit)]
     }
 
@@ -851,10 +901,7 @@ mod tests {
             WriteAdmission::Granted(lease) => lease,
             WriteAdmission::Wait { .. } => panic!("expected immediate grant for A"),
         };
-        assert_eq!(
-            ledger.lock().state.write_credit.heaviest_floating_table(),
-            Some(a.clone())
-        );
+        assert_eq!(ledger.lock().heaviest_floating_table(), Some(a.clone()));
 
         // Table B STILL succeeds immediately using its own 100 B M_exclusive!
         let hold_b = match admit_write(

@@ -25,7 +25,7 @@ use crate::query::{
     Increment, MutationField, MutationMatches, MutationProjection, MutationRows, QuerySnapshot,
     Visibility,
 };
-use crate::wal::{DataInput, Mutation, MutationKind, PutPayload, RecordBody};
+use crate::wal::{CommitBody, DataInput, Mutation, MutationKind, PutPayload};
 use crate::write::failed;
 
 pub(super) fn delete_digest(mutations: &[Mutation]) -> [u8; 32] {
@@ -196,7 +196,7 @@ fn has_conflict(
     let observed = found.observed;
     let delta = {
         let p = table.publication.lock().map_err(|_| poisoned(table))?;
-        let current = p.runs.ingested_revision();
+        let current = p.runs.committed_csn();
         if current == observed {
             return Ok(false);
         }
@@ -208,11 +208,11 @@ fn has_conflict(
     };
     for raw in delta.records() {
         match &raw.record.body {
-            RecordBody::Schema { .. } => return Ok(true),
-            RecordBody::Data {
+            CommitBody::Schema { .. } => return Ok(true),
+            CommitBody::Data {
                 mutations, payload, ..
             } => {
-                if let MutationMatches::Assign {
+                if let MutationMatches::Patch {
                     update,
                     present,
                     positions,
@@ -227,7 +227,7 @@ fn has_conflict(
                                 MutationKind::Delete => present[slot] = None,
                                 MutationKind::Put => {
                                     let row = payload.as_ref().expect("Put payload");
-                                    if !crate::storage::analytics::ceiling::admit_sparse_assign(
+                                    if !crate::storage::analytics::ceiling::admit_sparse_patch(
                                         &table.definition,
                                         update.patch.batch(),
                                         &table.service.config,
@@ -247,7 +247,7 @@ fn has_conflict(
                                     }
                                     present[slot] = Some(key.clone());
                                 }
-                                MutationKind::Assign => {
+                                MutationKind::Patch => {
                                     if payload.iter().any(|batch| {
                                         table.definition.fields().iter().any(|f| {
                                             crate::storage::analytics::ceiling::variable(
@@ -359,7 +359,7 @@ pub(super) async fn finish(mut prefetched: PrefetchedMutation) -> Result<Prepare
     run()
 }
 
-pub(super) fn assignment_cost(
+pub(super) fn patch_cost(
     batch: &RecordBatch,
     mutations: &[Mutation],
     config: &crate::common::config::WriteConfig,
@@ -369,7 +369,11 @@ pub(super) fn assignment_cost(
         config.index_retained_bytes,
         config.retained_bytes,
     );
-    let tiles = crate::index::UpdateSegment::reservation(batch);
+    let tiles = crate::index::snapshot::FileOverlay::tile_reservation(
+        batch.num_rows() as u64,
+        batch.num_columns() as u64,
+        batch.get_array_memory_size() as u64,
+    );
     (state.saturating_add(tiles), scratch.saturating_add(tiles))
 }
 
@@ -391,16 +395,16 @@ fn materialize(
     let queue_wait = timing.queue_wait(attempt.started);
     #[cfg(test)]
     let _cpu = CpuScope::start(Stage::Mutation);
-    let assignment = matches!(found.matches, MutationMatches::Assign { .. });
+    let is_patch = matches!(found.matches, MutationMatches::Patch { .. });
     let (batch, mutations, effect_digest, index_cost) = match found.matches {
-        MutationMatches::Assign {
+        MutationMatches::Patch {
             update,
             present,
             positions,
             batches,
         } => {
             KeyCodec::new(table.definition.limits())
-                .check_assignment(
+                .check_patch(
                     &table.definition,
                     update.patch.batch(),
                     &update.slots,
@@ -415,7 +419,7 @@ fn materialize(
                 if let Some(key) = &present[slot] {
                     mutations.push(Mutation {
                         primary_key: key.as_bytes().to_vec(),
-                        kind: MutationKind::Assign,
+                        kind: MutationKind::Patch,
                         payload_row: Some(rows.len() as u64),
                     });
                     rows.push(i as u64);
@@ -427,7 +431,7 @@ fn materialize(
                 Some(
                     update
                         .patch
-                        .assignment(&table.definition, UInt64Array::from(rows))
+                        .patch(&table.definition, UInt64Array::from(rows))
                         .map_err(input::invalid)?,
                 )
             };
@@ -438,7 +442,7 @@ fn materialize(
             )?;
             let cost = batch
                 .as_ref()
-                .map(|b| assignment_cost(b.batch(), &mutations, &config.write));
+                .map(|b| patch_cost(b.batch(), &mutations, &config.write));
             (batch, mutations, effect, cost)
         }
         MutationMatches::Delete(keys) => {
@@ -566,7 +570,7 @@ fn materialize(
             config.write.retained_bytes,
         ),
     };
-    let state = if assignment {
+    let state = if is_patch {
         state
     } else {
         state.saturating_add(crate::index::snapshot::FileOverlay::reservation(
@@ -585,8 +589,8 @@ fn materialize(
         lease.resize("Q retained", state, "decided mutation")?;
     }
     accepted.q_workspace.store(workspace, Ordering::Release);
-    let encode = if assignment {
-        PutPayload::assignment
+    let encode = if is_patch {
+        PutPayload::patch
     } else {
         PutPayload::validated
     };

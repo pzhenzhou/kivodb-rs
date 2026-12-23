@@ -12,7 +12,7 @@ use super::WriteTable;
 use super::analytics_checkpoint_tests::database::Database;
 use super::publication_tests::{Memory, configured};
 use super::query_tests::indexed;
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::domain::error::EngineError;
 use crate::query::{QuerySnapshot, base_tests};
@@ -140,7 +140,10 @@ impl Fixture {
             })
             .await
             .unwrap();
-        self.table.await_queryable(result.revision()).await.unwrap();
+        self.table
+            .await_indexed(result.commit_point())
+            .await
+            .unwrap();
     }
 
     async fn checkpoint(&self) {
@@ -255,7 +258,16 @@ async fn b2_1_base_nested_schema_matches_last_put_model() {
     let mut fixture = Fixture::new().await;
     fixture.put(vec![5, 1, 5, 8, 3], 0).await;
     fixture.checkpoint().await;
-    assert!(fixture.table.read_view().unwrap().roots.live().is_empty());
+    assert!(
+        fixture
+            .table
+            .read_view()
+            .unwrap()
+            .roots
+            .live_pages()
+            .next()
+            .is_none()
+    );
     fixture.reset_reads();
     crate::query::cache_tests::clear(&fixture.table.inner.service.queries).await;
     fixture.check_sql().await;

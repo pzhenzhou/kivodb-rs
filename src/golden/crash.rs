@@ -12,8 +12,8 @@ use super::model::{self, Model};
 use super::report::Report;
 use super::{Result, Table, checkpoint, config, create, oracle, stages};
 use crate::api::{
-    CheckpointTracker, LogIdentity, OperationId, OperationResult, OperationState, OperationTracker,
-    QueryableTracker,
+    CheckpointTracker, IndexTracker, OperationId, OperationResult, OperationState,
+    OperationTracker, TableHistory,
 };
 use crate::common::config::KivoConfig;
 use crate::database::Database;
@@ -48,13 +48,13 @@ async fn submit(
     observe: bool,
 ) -> Result<()> {
     log(file, Entry::Intent(index))?;
-    let ticket = operation(index, seed).submit(t)?;
+    let observer = operation(index, seed).submit(t)?;
     log(
         file,
-        Entry::Accepted(index, ticket.operation_id().to_string()),
+        Entry::Accepted(index, observer.operation_id().to_string()),
     )?;
     if observe {
-        let receipt = ticket.wait().await?;
+        let receipt = observer.wait().await?;
         log(file, Entry::Confirmed(index, receipt.original))?;
     }
     Ok(())
@@ -66,7 +66,7 @@ async fn child() -> Result<()> {
     };
     let root = Path::new(&root);
     let c: KivoConfig = serde_json::from_slice(&fs::read(root.join("config"))?)?;
-    let id: LogIdentity = serde_json::from_slice(&fs::read(root.join("identity"))?)?;
+    let id: TableHistory = serde_json::from_slice(&fs::read(root.join("identity"))?)?;
     let seed = env::var("KIVODB_GOLDEN_CHILD_SEED")?.parse()?;
     let db = Database::open(Disk::new(root), c, "db".into()).await?;
     let t = db.writer(&id)?;
@@ -98,9 +98,9 @@ async fn child() -> Result<()> {
         }
         "reclaim" => {
             t.request_maintenance()?;
-            t.await_checkpoint(t.progress()?.ingested()).await?;
+            t.await_checkpointed(t.watermarks()?.committed()).await?;
             // Bounded wait for the reclaim hook, independent of result correctness.
-            let target = t.progress()?.checkpoint().revision;
+            let target = t.watermarks()?.checkpointed().csn;
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 while t.maintenance_sample().reclaimed_through < target {
                     tokio::task::yield_now().await;
@@ -155,7 +155,7 @@ async fn scenario(action: &str, point: &str, seed: u64, report: &mut Report) -> 
     }
     let db = Database::open(objects, c, "db".into()).await?;
     let t = db.writer(&id)?;
-    t.await_queryable(t.progress()?.ingested()).await?;
+    t.await_indexed(t.watermarks()?.committed()).await?;
     let mut confirmed = BTreeMap::new();
     let mut accepted = BTreeMap::new();
     for line in BufReader::new(File::open(root.join("journal"))?).lines() {
@@ -200,10 +200,10 @@ async fn scenario(action: &str, point: &str, seed: u64, report: &mut Report) -> 
         );
     }
     let mut model = Model::default();
-    commits.sort_by_key(|(r, _)| r.revision);
+    commits.sort_by_key(|(r, _)| r.csn);
     for (r, index) in commits {
         let op = operation(index, seed);
-        let count = model.apply(Table::Telemetry, r.revision, &op);
+        let count = model.apply(Table::Telemetry, r.csn, &op);
         report.item(
             "write",
             &format!("stage={point}{}", op.write_tag()),

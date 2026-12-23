@@ -20,7 +20,7 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
     };
 
     use crate::common::config::{TreeBuildConfig, index_node_charge};
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
     use crate::domain::error::EngineError;
     use crate::resources::{Claim, Ledger};
     use crate::storage::analytics::read::ReadCancellation;
@@ -59,9 +59,9 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
     let bytes = index_node_charge(cold.limits.directory_page.decoded).unwrap();
     let reserve = || {
         NodeReservation::new(
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             bytes,
             ledger
@@ -293,7 +293,7 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
     use scheduler::{PageRequest, PageSource, Scheduler};
 
     use crate::common::config::{TreeBuildConfig, index_node_charge};
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
     use crate::domain::error::EngineError;
     use crate::resources::{Claim, Ledger};
     use crate::storage::analytics::read::ReadCancellation;
@@ -335,9 +335,9 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
     .unwrap();
     let bytes = index_node_charge(cold.limits.directory_page.decoded).unwrap() * 8;
     let reservation = NodeReservation::new(
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         bytes / 8,
         ledger
@@ -348,7 +348,7 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
             )
             .unwrap(),
     );
-    let ticket = scheduler
+    let observer = scheduler
         .build(
             cold,
             vec![mutation(1, 2)],
@@ -358,7 +358,7 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
         )
         .unwrap();
     source.entered.acquire().await.unwrap().forget();
-    drop(ticket);
+    drop(observer);
     assert!(ledger.used("Q workspace") > 0);
     assert_eq!(ledger.used("directory CPU"), 0);
     let registry = scheduler.registry();

@@ -6,7 +6,7 @@ use tokio::{task, time};
 use super::*;
 use crate::api::{Put, ServiceLifecycle};
 use crate::common::config::{KivoConfig, SchemaLimits};
-use crate::wal::{LogIdentity, WalStore};
+use crate::wal::{TableHistory, WalStore};
 
 #[derive(Default)]
 pub(in crate::write) struct Hooks {
@@ -109,9 +109,9 @@ pub(in crate::write) fn definition(name: &str) -> Arc<TableDef> {
     let spec:crate::catalog::TableSpec=serde_json::from_value(serde_json::json!({"name":name,"columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
     Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: name.into(),
-                history_epoch: format!("{name}-history"),
+                history_id: format!("{name}-history"),
             },
             &SchemaLimits::default(),
         )

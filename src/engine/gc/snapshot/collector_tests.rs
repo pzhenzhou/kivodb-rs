@@ -928,7 +928,7 @@ async fn static_history_final_reader_release_wakes_database_owner() {
 async fn dropped_history_retains_reader_then_service_finishes_without_table() {
     use futures_util::FutureExt;
 
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
     use crate::gc::owner;
     let fixture = Fixture::new();
     let client = Arc::new(crate::gc::Client::default());
@@ -948,9 +948,9 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
     let root = registry
         .constructed_for_test(head, vec![leaf.clone()])
         .unwrap();
-    let history = LogIdentity {
+    let history = TableHistory {
         table_id: "table".into(),
-        history_epoch: "history".into(),
+        history_id: "history".into(),
     };
     registry.authority(&history, &root).unwrap();
     let reader = root.clone();

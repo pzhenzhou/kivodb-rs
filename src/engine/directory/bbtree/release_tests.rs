@@ -7,7 +7,7 @@ use memmap2::Mmap;
 
 use super::directory::ChargedLayer;
 use super::{BbtreeDirectory, ExactResources, tests};
-use crate::api::LogIdentity;
+use crate::api::TableHistory;
 use crate::directory::{ExactMutation, Generation};
 use crate::format::{ObjectKind, ObjectRef};
 use crate::object_store;
@@ -59,7 +59,7 @@ impl Probe {
 
 pub(crate) fn fixture(
     path: &Path,
-    identity: LogIdentity,
+    identity: TableHistory,
     resources: Arc<ExactResources>,
 ) -> Fixture {
     let entries: Vec<_> = (0..128)

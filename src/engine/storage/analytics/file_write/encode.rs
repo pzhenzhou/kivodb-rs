@@ -14,8 +14,8 @@ use vortex::io::runtime::tokio::TokioRuntime;
 
 use super::super::row_selection::SelectionPage;
 use super::{
-    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigest, FileSink, FileTicket,
-    FileWriter, TempPath, format_error, invalid, join_error, local, storage,
+    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigest, FileSink, FileWriter,
+    PendingFileWrite, TempPath, format_error, invalid, join_error, local, storage,
 };
 use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, FileWriteConfig};
 use crate::common::identity;
@@ -83,11 +83,38 @@ fn packed_rows(rows: usize, target: u64, actual: u64, retries: u32) -> usize {
     scaled.clamp(1, upper)
 }
 
+/// Only compaction separates the canonical packing target from the
+/// encoded file limit and charges each split to a remaining output slot.
+#[derive(Clone, Copy)]
+pub(crate) struct RewritePolicy {
+    remaining_files: usize,
+    canonical_target_bytes: u64,
+}
+
+impl RewritePolicy {
+    pub(crate) fn new(remaining_files: usize, canonical_target_bytes: u64) -> Self {
+        Self {
+            remaining_files,
+            canonical_target_bytes,
+        }
+    }
+
+    fn target(self, rows: usize, config: &FileWriteConfig) -> u64 {
+        if rows == 1 {
+            self.canonical_target_bytes
+                .max(config.file_bytes)
+                .min(config.input_bytes)
+        } else {
+            self.canonical_target_bytes
+        }
+    }
+}
+
 struct EncodeLimits {
     scratch: u64,
     footer: u64,
     statistics: usize,
-    rewrite_files: Option<usize>,
+    rewrite: Option<RewritePolicy>,
 }
 
 impl<S: DataObjects> FileWriter<S> {
@@ -96,7 +123,7 @@ impl<S: DataObjects> FileWriter<S> {
         self: &Arc<Self>,
         page: SelectionPage,
         caps: ArtifactCaps,
-    ) -> Result<FileTicket<Arc<EncodedFile>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<EncodedFile>>, EngineError> {
         Ok(self
             .encode_artifact(caps.encoded, caps.decoded, move || {
                 let (bytes, _) = page.encode(caps).map_err(format_error)?;
@@ -115,7 +142,7 @@ impl<S: DataObjects> FileWriter<S> {
         bound: u64,
         scratch: u64,
         encode: impl FnOnce() -> Result<ArtifactBytes<T>, EngineError> + Send + 'static,
-    ) -> Result<FileTicket<EncodedArtifact<T>>, EngineError> {
+    ) -> Result<PendingFileWrite<EncodedArtifact<T>>, EngineError> {
         if bound == 0
             || bound > self.artifact_bytes
             || scratch.saturating_add(bound) > self.config.scratch_bytes
@@ -200,6 +227,7 @@ impl<S: DataObjects> FileWriter<S> {
                         "completed artifact bytes",
                     )?;
                     let artifact = Arc::new(EncodedFile {
+                        closing: None,
                         path,
                         digest,
                         rows: 0,
@@ -221,14 +249,14 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(joined);
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     /// Admit one immutable batch before any conversion or file allocation.
     pub fn encode(
         self: &Arc<Self>,
         batch: RecordBatch,
-    ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
+    ) -> Result<PendingFileWrite<Vec<Arc<EncodedFile>>>, EngineError> {
         self.encode_with_stats(batch, statistics::LIMIT, None)
     }
 
@@ -236,8 +264,8 @@ impl<S: DataObjects> FileWriter<S> {
         self: &Arc<Self>,
         batch: RecordBatch,
         stats_cap: usize,
-        rewrite_files: Option<usize>,
-    ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
+        rewrite: Option<RewritePolicy>,
+    ) -> Result<PendingFileWrite<Vec<Arc<EncodedFile>>>, EngineError> {
         let shape = DataInput::inspect(&batch).map_err(storage)?;
         let config = &self.config;
         if !admits(&shape, config) {
@@ -307,7 +335,7 @@ impl<S: DataObjects> FileWriter<S> {
                         scratch: scratch_claim,
                         footer: footer_claim,
                         statistics: stats_cap,
-                        rewrite_files,
+                        rewrite,
                     },
                     &runtime,
                 )
@@ -316,7 +344,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     fn encode_blocking(
@@ -345,12 +373,14 @@ impl<S: DataObjects> FileWriter<S> {
             }
             let mut rows = batch.num_rows() - offset;
             let mut canonical_retries = 0;
+            let mut closing = (offset != 0).then_some(super::ClosingReason::SplitConstraint);
             let mut allow_shredding = self.config.shred_max_fields > 0;
             loop {
                 // A split leaves at least one more nonempty output. Abort
                 // before another take or write, retaining normal cleanup.
-                if limits.rewrite_files.is_some_and(|limit| {
-                    output.len() + 1 + usize::from(offset + rows < batch.num_rows()) > limit
+                if limits.rewrite.is_some_and(|policy| {
+                    output.len() + 1 + usize::from(offset + rows < batch.num_rows())
+                        > policy.remaining_files
                 }) {
                     return Err(EngineError::CompactionNoBenefit);
                 }
@@ -360,18 +390,23 @@ impl<S: DataObjects> FileWriter<S> {
                 let compact =
                     arrow_select::take::take_record_batch(&batch, &indices).map_err(invalid)?;
                 let shape = DataInput::inspect(&compact).map_err(storage)?;
-                let target = if rows == 1 {
+                let target = if let Some(policy) = limits.rewrite {
+                    policy.target(rows, &self.config)
+                } else if rows == 1 {
                     self.config.file_bytes
                 } else {
                     self.config.target_bytes
                 };
+                if shape.canonical_bytes() >= target {
+                    closing = Some(super::ClosingReason::CanonicalByteLimit);
+                }
                 if shape.canonical_bytes() > target {
                     if rows == 1 {
                         return Err(EngineError::ResourceExhausted {
                             resource: "single analytics row",
                         });
                     }
-                    rows = if limits.rewrite_files.is_some() {
+                    rows = if limits.rewrite.is_some() {
                         let next =
                             packed_rows(rows, target, shape.canonical_bytes(), canonical_retries);
                         canonical_retries += 1;
@@ -520,6 +555,7 @@ impl<S: DataObjects> FileWriter<S> {
                     }
                     // The encoded file exceeded the cap. Drop the partial
                     // file through its armed guard and retry with half the rows.
+                    closing = Some(super::ClosingReason::EncodedByteLimit);
                     rows = rows.div_ceil(2);
                     continue;
                 }
@@ -536,6 +572,11 @@ impl<S: DataObjects> FileWriter<S> {
                 // The completed owner now has the same path and lease; disarm the temporary guard.
                 let is_shredded = dynamic_layout.is_some();
                 let artifact = Arc::new(EncodedFile {
+                    closing: if length >= self.config.file_bytes {
+                        Some(super::ClosingReason::EncodedByteLimit)
+                    } else {
+                        closing
+                    },
                     path: guard.path.clone(),
                     digest,
                     rows: rows as u64,
@@ -610,7 +651,7 @@ impl<S: DataObjects> FileWriter<S> {
         length: u64,
         digest: [u8; 32],
         rows: u64,
-    ) -> Result<FileTicket<Arc<EncodedFile>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<EncodedFile>>, EngineError> {
         if length == 0 || length > self.config.file_bytes {
             return Err(EngineError::ResourceExhausted {
                 resource: "encoded file length",
@@ -669,6 +710,7 @@ impl<S: DataObjects> FileWriter<S> {
                     .join(format!("{}.encoded", identity::fresh_id()));
                 fs::rename(source, &path).map_err(local)?;
                 Ok(Arc::new(EncodedFile {
+                    closing: None,
                     path,
                     digest: encoded,
                     dynamic_layout: None,
@@ -682,7 +724,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 }
 

@@ -18,11 +18,11 @@ use super::analytics_checkpoint_tests::database::Database;
 use super::publication_tests::Memory;
 use super::query_tests::{database, indexed};
 use super::{WriteTable, input};
-use crate::api::{Put, QueryableTracker, Reader, RecordCursor, Writer};
+use crate::api::{IndexTracker, Put, Reader, RecordCursor, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::common::config::{DynamicLimits, StorageLimits};
 use crate::domain::error::EngineError;
-use crate::domain::record::RecordBody;
+use crate::domain::record::CommitBody;
 use crate::object_store::{MetadataObjects, ReadTarget};
 use crate::storage::analytics::references;
 use crate::storage::{self, VortexCodec, pk_columns, relation, segment_checksum};
@@ -154,7 +154,7 @@ async fn w1_nested_noncanonical_types_reject_before_revision() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
     let table = nested_table(&db, "strict_nested").await;
-    let revision = table.progress().unwrap().ingested();
+    let csn = table.watermarks().unwrap().committed();
     for form in [
         Form::NoTimezone,
         Form::OffsetTimezone,
@@ -182,11 +182,11 @@ async fn w1_nested_noncanonical_types_reject_before_revision() {
         };
         invalid_type(result.expect_err(&format!("{form:?} must reject")), path);
         assert_eq!(
-            table.progress().unwrap().ingested(),
-            revision,
+            table.watermarks().unwrap().committed(),
+            csn,
             "{form:?} wrote a revision"
         );
-        assert_eq!(table.progress().unwrap().queryable(), revision);
+        assert_eq!(table.watermarks().unwrap().indexed(), csn);
     }
     let accepted = table
         .put(Put {
@@ -195,8 +195,8 @@ async fn w1_nested_noncanonical_types_reject_before_revision() {
         })
         .await
         .unwrap();
-    assert_eq!(accepted.revision().revision, revision.revision + 1);
-    table.await_queryable(accepted.revision()).await.unwrap();
+    assert_eq!(accepted.commit_point().csn, csn.csn + 1);
+    table.await_indexed(accepted.commit_point()).await.unwrap();
     checkpoint(&table).await;
     db.close().await.unwrap();
 }
@@ -218,7 +218,7 @@ async fn w2_key_timezones_reject_at_typed_admission() {
         .await
         .unwrap();
     let table = db.writer(&created.identity).unwrap();
-    let revision = table.progress().unwrap().ingested();
+    let csn = table.watermarks().unwrap().committed();
     for timezone in [None, Some("+00:00")] {
         let at: ArrayRef =
             Arc::new(TimestampMicrosecondArray::from(vec![123]).with_timezone_opt(timezone));
@@ -240,7 +240,7 @@ async fn w2_key_timezones_reject_at_typed_admission() {
                 .unwrap_err(),
             "at",
         );
-        assert_eq!(table.progress().unwrap().ingested(), revision);
+        assert_eq!(table.watermarks().unwrap().committed(), csn);
     }
     db.close().await.unwrap();
 }
@@ -351,12 +351,12 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
             })
             .await
             .unwrap();
-        table.await_queryable(accepted.revision()).await.unwrap();
+        table.await_indexed(accepted.commit_point()).await.unwrap();
         model.extend(rows);
     }
     let view = table.read_view().unwrap();
     for raw in view.tail().records() {
-        let RecordBody::Data {
+        let CommitBody::Data {
             payload: Some(payload),
             ..
         } = &raw.record.body
@@ -394,11 +394,11 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
     );
     let invalid =
         RecordBatch::try_new(Arc::new(Schema::new(fields)), plain.columns().to_vec()).unwrap();
-    let before = table.progress().unwrap().ingested();
+    let before = table.watermarks().unwrap().committed();
     assert!(
         matches!(table.put(Put{records:invalid, timeout: None }).await,Err(EngineError::InvalidInput{reason}) if reason.contains("field identity"))
     );
-    assert_eq!(table.progress().unwrap().ingested(), before);
+    assert_eq!(table.watermarks().unwrap().committed(), before);
     db.close().await.unwrap();
 }
 
@@ -461,9 +461,9 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
         .await
         .unwrap();
     assert_eq!(receipt.original.affected_rows, 2);
-    keyed.await_queryable(receipt.revision()).await.unwrap();
+    keyed.await_indexed(receipt.commit_point()).await.unwrap();
     for value in outside {
-        let before = keyed.progress().unwrap();
+        let before = keyed.watermarks().unwrap();
         out_of_range(
             keyed
                 .put(Put {
@@ -474,7 +474,7 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
                 .unwrap_err(),
             value,
         );
-        assert_eq!(keyed.progress().unwrap().ingested(), before.ingested());
+        assert_eq!(keyed.watermarks().unwrap().committed(), before.committed());
     }
     for persisted in [false, true] {
         if persisted {
@@ -489,7 +489,7 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
     }
 
     let table = nested_table(&db, "timestamp_domain").await;
-    let revision = table.progress().unwrap().ingested();
+    let csn = table.watermarks().unwrap().committed();
     for value in outside {
         let records = records(&[(99, 0), (100, value)], Form::Canonical);
         out_of_range(
@@ -502,7 +502,7 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
                 .unwrap_err(),
             value,
         );
-        assert_eq!(table.progress().unwrap().ingested(), revision);
+        assert_eq!(table.watermarks().unwrap().committed(), csn);
     }
     let rows = [(1, min), (2, -1), (3, 0), (4, max)];
     let accepted = table
@@ -512,7 +512,7 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
         })
         .await
         .unwrap();
-    table.await_queryable(accepted.revision()).await.unwrap();
+    table.await_indexed(accepted.commit_point()).await.unwrap();
     for persisted in [false, true] {
         if persisted {
             checkpoint(&table).await;
@@ -659,7 +659,7 @@ async fn w3_single_file_schema_ignores_input_annotations() {
         })
         .await
         .unwrap();
-    table.await_queryable(accepted.revision()).await.unwrap();
+    table.await_indexed(accepted.commit_point()).await.unwrap();
     checkpoint(&table).await;
     // This independent file assertion also runs when an old prepare retains
     // annotations; no Tail assertion or mixed-schema concat can mask it.
@@ -700,14 +700,14 @@ async fn textension_top_level_rejects_before_revision() {
         ],
     )
     .unwrap();
-    let before = table.progress().unwrap().ingested();
+    let before = table.watermarks().unwrap().committed();
     let result = table
         .put(Put {
             records,
             timeout: None,
         })
         .await;
-    let after = table.progress().unwrap().ingested();
+    let after = table.watermarks().unwrap().committed();
     db.close().await.unwrap();
     assert!(
         matches!(
@@ -755,14 +755,14 @@ async fn textension_nested_child_rejects_before_revision() {
         vec![plain.column(0).clone(), Arc::new(value)],
     )
     .unwrap();
-    let before = table.progress().unwrap().ingested();
+    let before = table.watermarks().unwrap().committed();
     let result = table
         .put(Put {
             records,
             timeout: None,
         })
         .await;
-    let after = table.progress().unwrap().ingested();
+    let after = table.watermarks().unwrap().committed();
     db.close().await.unwrap();
     assert!(
         matches!(

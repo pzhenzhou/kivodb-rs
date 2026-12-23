@@ -1,6 +1,6 @@
 //! Startup acceptance through the default database entry points.
 use super::*;
-use crate::api::{QueryableTracker, Writer};
+use crate::api::{IndexTracker, Writer};
 use crate::authority::{Current, current_key};
 use crate::catalog::{CatalogError, CreateOptions, TableSpec};
 use crate::database::Database;
@@ -40,7 +40,7 @@ async fn default_database_checkpoint_restart() {
     let writer = create(&db, "events").await;
     let id = writer.identity().clone();
     let put = writer.put(batch(vec![1, 2])).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     writer.publish_checkpoint().unwrap().wait().await.unwrap();
     db.close().await.unwrap();
@@ -88,13 +88,16 @@ async fn default_database_checkpoint_restart() {
             .len()
     );
     let writer = reopened.writer(&id).unwrap();
-    assert_eq!(writer.progress().unwrap().checkpoint(), put.revision());
+    assert_eq!(
+        writer.watermarks().unwrap().checkpointed(),
+        put.commit_point()
+    );
     let next = writer.put(batch(vec![2, 3])).await.unwrap();
-    writer.await_queryable(next.revision()).await.unwrap();
+    writer.await_indexed(next.commit_point()).await.unwrap();
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(
         writer.publish_checkpoint().unwrap().wait().await.unwrap(),
-        next.revision()
+        next.commit_point()
     );
     reopened.close().await.unwrap();
 }
@@ -132,7 +135,7 @@ async fn default_open_rejects_corrupt_pins_missing_coverage_and_capacity() {
         .unwrap();
     let writer = create(&db, "events").await;
     let put = writer.put(batch(vec![1, 2])).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     writer.publish_checkpoint().unwrap().wait().await.unwrap();
     let id = writer.identity().clone();
@@ -258,10 +261,10 @@ async fn default_open_rejects_corrupt_pins_missing_coverage_and_capacity() {
         reopened
             .writer(&id)
             .unwrap()
-            .progress()
+            .watermarks()
             .unwrap()
-            .checkpoint(),
-        put.revision()
+            .checkpointed(),
+        put.commit_point()
     );
     reopened.close().await.unwrap();
 }
@@ -279,7 +282,7 @@ async fn default_compaction_rejects_truncated_data_and_keeps_head() {
     let writer = create(&db, "events").await;
     for ids in [vec![1, 2, 3], vec![2, 3]] {
         let put = writer.put(batch(ids)).await.unwrap();
-        writer.await_queryable(put.revision()).await.unwrap();
+        writer.await_indexed(put.commit_point()).await.unwrap();
         writer.request_checkpoint().unwrap().wait().await.unwrap();
         writer.publish_checkpoint().unwrap().wait().await.unwrap();
         writer.discard_local_checkpoint().await.unwrap();
@@ -324,10 +327,10 @@ async fn default_compaction_rejects_truncated_data_and_keeps_head() {
         reopened
             .writer(&id)
             .unwrap()
-            .progress()
+            .watermarks()
             .unwrap()
-            .checkpoint()
-            .revision,
+            .checkpointed()
+            .csn,
         before.checkpoint
     );
     reopened.close().await.unwrap();
@@ -338,8 +341,8 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
     use crate::api::{OperationState, OperationTracker, QueryRequest, Reader, RecordCursor};
     use crate::domain::key::KeyCodec;
     use crate::wal::{
-        AppendGroup, DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus,
-        RecordBody,
+        AppendGroup, CommitBody, CommitRecord, Mutation, MutationKind, OperationResult,
+        OperationStatus,
     };
     let dir = tempfile::tempdir().unwrap();
     let config = configured(&dir);
@@ -349,7 +352,7 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
         .unwrap();
     let writer = create(&db, "events").await;
     let put = writer.put(batch(vec![1, 2])).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     writer.publish_checkpoint().unwrap().wait().await.unwrap();
     let id = writer.identity().clone();
@@ -360,12 +363,12 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
         .unwrap()
         .primary_at(0)
         .unwrap();
-    let revision = put.revision().revision + 1;
+    let csn = put.commit_point().csn + 1;
     let result = OperationResult {
         status: OperationStatus::Succeeded,
         affected_rows: 1,
-        revision,
-        observed_checkpoint: put.revision().revision,
+        csn,
+        observed_checkpoint: put.commit_point().csn,
     };
     // Exercise recovery of a legacy Delete without a separate effect digest.
     writer
@@ -374,10 +377,10 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
         .wal
         .submit(AppendGroup {
             identity: id.clone(),
-            records: vec![DecidedRecord {
-                revision,
+            records: vec![CommitRecord {
+                csn,
                 schema_version: definition.schema_version(),
-                body: RecordBody::Data {
+                body: CommitBody::Data {
                     operation_id: "delete-2".into(),
                     effect_digest: None,
                     request_digest: [2; 32],
@@ -401,8 +404,8 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
             .await
             .unwrap();
         let writer = db.writer(&id).unwrap();
-        let token = writer.progress().unwrap().ingested();
-        writer.await_queryable(token).await.unwrap();
+        let token = writer.watermarks().unwrap().committed();
+        writer.await_indexed(token).await.unwrap();
         for (sql, expected) in [
             ("SELECT id FROM events", vec![1]),
             ("SELECT id FROM events WHERE id=2", vec![]),
@@ -441,6 +444,8 @@ async fn compaction_splits_heads_and_preserves_all_live_keys() {
     for total in [1800, 2048] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configured(&dir);
+        // Exercise streaming a large live set for a small dead fraction.
+        config.compaction.reference_ranges = 4096;
         config.compaction.deleted_percent = 1;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let store = Arc::new(Memory::default());
@@ -454,7 +459,7 @@ async fn compaction_splits_heads_and_preserves_all_live_keys() {
         ] {
             for chunk in ids.chunks(1024) {
                 let put = writer.put(batch(chunk.to_vec())).await.unwrap();
-                writer.await_queryable(put.revision()).await.unwrap();
+                writer.await_indexed(put.commit_point()).await.unwrap();
             }
             writer.request_checkpoint().unwrap().wait().await.unwrap();
             writer.publish_checkpoint().unwrap().wait().await.unwrap();
@@ -500,7 +505,7 @@ async fn cold_open_with_64_mib_handoff() {
         .unwrap();
     let writer = create(&db, "events").await;
     let put = writer.put(batch(vec![1, 2])).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     writer.publish_checkpoint().unwrap().wait().await.unwrap();
     db.close().await.unwrap();
@@ -514,10 +519,10 @@ async fn cold_open_with_64_mib_handoff() {
         reopened
             .writer(&id)
             .unwrap()
-            .progress()
+            .watermarks()
             .unwrap()
-            .checkpoint(),
-        put.revision()
+            .checkpointed(),
+        put.commit_point()
     );
     assert_eq!(
         store
@@ -543,7 +548,7 @@ async fn exact_batch_reads_shared_selection_page_once() {
     let writer = create(&db, "events").await;
     for ids in [(0..64).collect::<Vec<_>>(), vec![63]] {
         let put = writer.put(batch(ids)).await.unwrap();
-        writer.await_queryable(put.revision()).await.unwrap();
+        writer.await_indexed(put.commit_point()).await.unwrap();
         writer.request_checkpoint().unwrap().wait().await.unwrap();
         writer.publish_checkpoint().unwrap().wait().await.unwrap();
         writer.discard_local_checkpoint().await.unwrap();
@@ -552,7 +557,7 @@ async fn exact_batch_reads_shared_selection_page_once() {
     crate::query::cache_tests::clear(&writer.inner.service.queries).await;
     store.reads.lock().unwrap().clear();
     let put = writer.put(batch((0..32).collect())).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     let reads = store
         .reads
         .lock()
@@ -598,17 +603,17 @@ async fn checkpoint_spans_file_segments_and_keeps_one_revision_atomic() {
                 .unwrap();
             }
             let r = w.put(input).await.unwrap();
-            w.await_queryable(r.revision()).await.unwrap();
+            w.await_indexed(r.commit_point()).await.unwrap();
         }
         let ready = w.request_checkpoint().unwrap().wait().await.unwrap();
         assert!(ready.utilization.artifact_count > config.checkpoint.max_files);
-        assert_eq!(w.progress().unwrap().checkpoint().revision, 0);
+        assert_eq!(w.watermarks().unwrap().checkpointed().csn, 0);
         w.publish_checkpoint().unwrap().wait().await.unwrap();
         let id = w.identity().clone();
         db.close().await.unwrap();
         let reopened = Database::open(store, config, "db".into()).await.unwrap();
         let writer = reopened.writer(&id).unwrap();
-        assert_eq!(writer.progress().unwrap().checkpoint(), ready.target);
+        assert_eq!(writer.watermarks().unwrap().checkpointed(), ready.target);
         assert_eq!(
             read_ids_after_open(&writer).await,
             (0..total_rows as i64).collect::<Vec<_>>()
@@ -651,7 +656,7 @@ async fn replay_uses_recovery_budget_for_already_admitted_input() {
     let id = w.identity().clone();
     let expected = (0..64).collect::<Vec<_>>();
     let r = w.put(batch(expected.clone())).await.unwrap();
-    w.await_queryable(r.revision()).await.unwrap();
+    w.await_indexed(r.commit_point()).await.unwrap();
     db.close().await.unwrap();
     let db = Database::open(store, config, "db".into()).await.unwrap();
     assert_eq!(
@@ -750,8 +755,8 @@ async fn accepted_arrow_slices_release_external_owners() {
         );
         assert_eq!(live, 0);
         drop(barrier);
-        for ticket in tickets {
-            ticket.wait().await.unwrap();
+        for waiter in tickets {
+            waiter.wait().await.unwrap();
         }
         println!(
             "SCENARIO owner after_commit live_owners={}",
@@ -791,7 +796,7 @@ async fn checkpoint_write_cost_profile() {
             let now = std::time::Instant::now();
             let receipt = w.put(put).await.unwrap();
             latencies.push(now.elapsed().as_micros());
-            w.await_queryable(receipt.revision()).await.unwrap();
+            w.await_indexed(receipt.commit_point()).await.unwrap();
         }
         let now = std::time::Instant::now();
         let ready = w.request_checkpoint().unwrap().wait().await.unwrap();
@@ -827,7 +832,7 @@ async fn failed_checkpoint_capacity_keeps_reads_writes_and_retry_available() {
         .unwrap();
     let writer = create(&db, "events").await;
     let put = writer.put(batch((0..64).collect())).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     for _ in 0..2 {
         let err = writer
             .request_checkpoint()
@@ -844,7 +849,7 @@ async fn failed_checkpoint_capacity_keeps_reads_writes_and_retry_available() {
             ),
             "{err:?}"
         );
-        assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+        assert_eq!(writer.watermarks().unwrap().checkpointed().csn, 0);
         assert_eq!(read_ids_after_open(&writer).await.len(), 64);
     }
     writer.put(batch(vec![65])).await.unwrap();
@@ -854,8 +859,8 @@ async fn failed_checkpoint_capacity_keeps_reads_writes_and_retry_available() {
         .await
         .unwrap();
     let writer = db.writer(&id).unwrap();
-    let target = writer.progress().unwrap().ingested();
-    writer.await_queryable(target.clone()).await.unwrap();
+    let target = writer.watermarks().unwrap().committed();
+    writer.await_indexed(target.clone()).await.unwrap();
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(
         writer.publish_checkpoint().unwrap().wait().await.unwrap(),
@@ -878,7 +883,7 @@ async fn accepted_delete_finishes_through_close_and_resolves_after_replay() {
         .unwrap();
     let writer = create(&db, "events").await;
     let put = writer.put(batch(vec![1, 2])).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     writer.publish_checkpoint().unwrap().wait().await.unwrap();
     let id = writer.identity().clone();
@@ -888,15 +893,15 @@ async fn accepted_delete_finishes_through_close_and_resolves_after_replay() {
         .hooks
         .pause_ingest
         .store(true, Ordering::Release);
-    let ticket = writer
+    let waiter = writer
         .try_submit_delete(Delete {
             keys,
             timeout: None,
         })
         .unwrap();
-    let operation = ticket.operation_id().clone();
+    let operation = waiter.operation_id().clone();
     crate::write::tests::until(|| writer.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
-    drop(ticket);
+    drop(waiter);
     let close = db.close();
     tokio::pin!(close);
     assert!(futures_util::poll!(close.as_mut()).is_pending());

@@ -8,17 +8,16 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 
 use super::{Disk, configured};
 use crate::api::{
-    OperationState, OperationTracker, Put, QueryRequest, QueryableTracker, Reader, RecordCursor,
-    Writer,
+    IndexTracker, OperationState, OperationTracker, Put, QueryRequest, Reader, RecordCursor, Writer,
 };
 use crate::common::config::KivoConfig;
 use crate::common::identity::OperationId;
 use crate::database::Database;
 use crate::wal::OperationResult;
 
-fn update(revision: i64) -> Put {
-    let ids = if revision == 1 { vec![7, 8] } else { vec![7] };
-    let readings = vec![revision; ids.len()];
+fn update(csn: i64) -> Put {
+    let ids = if csn == 1 { vec![7, 8] } else { vec![7] };
+    let readings = vec![csn; ids.len()];
     Put {
         records: RecordBatch::try_from_iter([
             ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
@@ -37,15 +36,15 @@ async fn write_until_crash(root: &Path) -> ! {
         .unwrap();
     let writer = super::create(&db).await;
     let mut receipts = Vec::new();
-    for revision in 1..=10 {
-        let result = writer.put(update(revision)).await.unwrap();
-        let token = result.revision();
-        assert_eq!(token.revision, revision as u64);
-        if matches!(revision, 1 | 10) {
+    for csn in 1..=10 {
+        let result = writer.put(update(csn)).await.unwrap();
+        let token = result.commit_point();
+        assert_eq!(token.csn, csn as u64);
+        if matches!(csn, 1 | 10) {
             receipts.push((result.operation.as_str().to_owned(), result.original));
         }
-        if matches!(revision, 1 | 5 | 9) {
-            writer.await_queryable(token.clone()).await.unwrap();
+        if matches!(csn, 1 | 5 | 9) {
+            writer.await_indexed(token.clone()).await.unwrap();
             writer.request_checkpoint().unwrap().wait().await.unwrap();
             assert_eq!(
                 writer.publish_checkpoint().unwrap().wait().await.unwrap(),
@@ -53,7 +52,7 @@ async fn write_until_crash(root: &Path) -> ! {
             );
             writer.discard_local_checkpoint().await.unwrap();
         }
-        if revision == 5 {
+        if csn == 5 {
             writer.set_compaction_enabled(true).unwrap();
             let ready = writer.request_compaction().unwrap().wait().await.unwrap();
             assert_eq!(ready.compaction.unwrap().removed_dead_rows, 1);
@@ -64,14 +63,14 @@ async fn write_until_crash(root: &Path) -> ! {
                     .wait()
                     .await
                     .unwrap()
-                    .revision,
+                    .csn,
                 5
             );
             writer.set_compaction_enabled(false).unwrap();
             writer.discard_local_checkpoint().await.unwrap();
         }
     }
-    assert_eq!(writer.progress().unwrap().checkpoint().revision, 9);
+    assert_eq!(writer.watermarks().unwrap().checkpointed().csn, 9);
     std::fs::write(
         root.join("receipts.json"),
         serde_json::to_vec(&receipts).unwrap(),
@@ -117,10 +116,10 @@ async fn rolling_checkpoints_and_wal_recovery_cross_legacy_result_limit() {
             .unwrap();
         let table = db.catalog().open_table("crash").await.unwrap();
         let writer = db.writer(table.identity()).unwrap();
-        let progress = writer.progress().unwrap();
-        assert_eq!(progress.checkpoint().revision, 9);
-        assert_eq!(progress.ingested().revision, 10);
-        writer.await_queryable(progress.ingested()).await.unwrap();
+        let progress = writer.watermarks().unwrap();
+        assert_eq!(progress.checkpointed().csn, 9);
+        assert_eq!(progress.committed().csn, 10);
+        writer.await_indexed(progress.committed()).await.unwrap();
         let receipts: Vec<(String, OperationResult)> =
             serde_json::from_slice(&std::fs::read(dir.path().join("receipts.json")).unwrap())
                 .unwrap();
@@ -154,12 +153,12 @@ async fn rolling_checkpoints_and_wal_recovery_cross_legacy_result_limit() {
         assert_eq!(readings, [10, 1]);
         drop(cursor);
         let next = writer.put(update(11)).await.unwrap();
-        assert_eq!(next.original.revision, 11);
-        writer.await_queryable(next.revision()).await.unwrap();
+        assert_eq!(next.original.csn, 11);
+        writer.await_indexed(next.commit_point()).await.unwrap();
         writer.request_checkpoint().unwrap().wait().await.unwrap();
         assert_eq!(
             writer.publish_checkpoint().unwrap().wait().await.unwrap(),
-            next.revision()
+            next.commit_point()
         );
         let sample = writer.maintenance_sample();
         assert_eq!((sample.result_records, sample.result_capacity), (11, 0));

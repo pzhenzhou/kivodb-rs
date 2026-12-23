@@ -8,13 +8,13 @@ use futures_util::future::BoxFuture;
 use vortex::io::runtime::tokio::TokioRuntime;
 
 use super::{drain, indexed_rows, rows};
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, Visibility, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, Visibility, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::checkpoint::analytics::data;
 use crate::checkpoint::compaction::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource, Readers,
 };
-use crate::common::identity::{RevisionToken, VersionStamp};
+use crate::common::identity::{CommitPoint, MutationStamp};
 use crate::directory::bbtree::local;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
@@ -203,7 +203,7 @@ async fn logical_primary_order_differs_from_exact_order() {
         })
         .await
         .unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     maintenance_tests::checkpoint(&table).await;
     let view = table.read_view().unwrap();
     assert_ne!(
@@ -249,7 +249,7 @@ async fn incomplete_pk_publication_leaves_prior_view_queryable() {
         matches!(failure, Err(EngineError::Corruption { .. })),
         "{failure:?}"
     );
-    assert_eq!(table.read_view().unwrap().checkpoint(), 0);
+    assert_eq!(table.read_view().unwrap().checkpoint_csn(), 0);
     assert_eq!(
         values(
             &rows(&table, "SELECT id FROM uncovered_pk WHERE id=2")
@@ -300,24 +300,24 @@ fn wide_batch(table: &WriteTable, ids: Vec<i64>) -> RecordBatch {
 /// matching the existing real-time query fixtures.
 async fn delete(table: &WriteTable, payload: RecordBatch) {
     use crate::domain::record::{
-        DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+        CommitBody, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
     };
     use crate::wal::AppendGroup;
-    let revision = table.progress().unwrap().ingested().revision + 1;
+    let csn = table.watermarks().unwrap().committed().csn + 1;
     let definition = &table.inner.definition;
     let codec = KeyCodec::new(definition.limits());
     let bound = codec.bind(definition, &payload).unwrap();
-    let record = DecidedRecord {
-        revision,
+    let record = CommitRecord {
+        csn,
         schema_version: definition.schema_version(),
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             effect_digest: None,
-            operation_id: format!("delete-{revision}"),
+            operation_id: format!("delete-{csn}"),
             request_digest: [0; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,
-                revision,
-                observed_checkpoint: table.progress().unwrap().checkpoint().revision,
+                csn,
+                observed_checkpoint: table.watermarks().unwrap().checkpointed().csn,
                 affected_rows: payload.num_rows() as u64,
             },
             mutations: (0..payload.num_rows())
@@ -351,9 +351,9 @@ async fn delete(table: &WriteTable, payload: RecordBatch) {
     }
     table.inner.service.index_lane.request(&table.inner);
     table
-        .await_queryable(RevisionToken {
-            identity: table.identity().clone(),
-            revision,
+        .await_indexed(CommitPoint {
+            history: table.identity().clone(),
+            csn,
         })
         .await
         .unwrap();
@@ -491,7 +491,7 @@ async fn pk_io_counts_follow_the_footer_model_and_not_file_count() {
                 })
                 .await
                 .unwrap();
-            table.await_queryable(first.revision()).await.unwrap();
+            table.await_indexed(first.commit_point()).await.unwrap();
         }
         checkpoint(&table).await;
         let file = table
@@ -537,7 +537,7 @@ async fn pk_io_counts_follow_the_footer_model_and_not_file_count() {
                     })
                     .await
                     .unwrap();
-                table.await_queryable(put.revision()).await.unwrap();
+                table.await_indexed(put.commit_point()).await.unwrap();
             }
             checkpoint(&table).await;
         }
@@ -584,7 +584,7 @@ async fn model_put(
         .await
         .unwrap();
     if indexed {
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
     }
     model.extend(input.iter().map(|&(a, b, value)| ((a, b), value)));
 }
@@ -809,7 +809,7 @@ async fn local_exact_install_failure_keeps_old_manifest() {
     let old = table.read_view().unwrap();
     let built = table.request_checkpoint().unwrap().wait().await.unwrap();
     table.inner.publication_hooks.arm(CheckpointPhase::Install);
-    let ticket = table.publish_checkpoint().unwrap();
+    let observer = table.publish_checkpoint().unwrap();
     until(|| {
         table
             .inner
@@ -825,7 +825,7 @@ async fn local_exact_install_failure_keeps_old_manifest() {
     let blocked = root.join("installed.tmp");
     std::fs::create_dir(&blocked).unwrap();
     table.inner.publication_hooks.release.notify_one();
-    let result = ticket.wait().await;
+    let result = observer.wait().await;
     std::fs::remove_dir(&blocked).unwrap();
     assert!(matches!(result, Err(EngineError::LocalIo(_))), "{result:?}");
     let current = table.read_view().unwrap();
@@ -964,8 +964,8 @@ impl CompactionSource for CompositeRows {
                 .downcast_ref::<UInt64Array>()
                 .unwrap();
             let stamps = (0..selected.num_rows())
-                .map(|row| VersionStamp {
-                    revision: revisions.value(row),
+                .map(|row| MutationStamp {
+                    csn: revisions.value(row),
                     mutation_ordinal: mutations.value(row),
                 })
                 .collect();

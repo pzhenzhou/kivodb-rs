@@ -2,16 +2,15 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::super::checkpoint_state::CheckpointTicket;
+use super::super::checkpoint_state::PendingCheckpointBuild;
 use super::super::compaction_state::{BeginCheck, Queued};
 use super::super::table_core::{
     ServiceCore, Table, check_available, check_compaction_enabled, compaction_work,
     mark_service_failed,
 };
-use super::prepare_selection;
 use super::work::{complete_check, turn};
 use crate::checkpoint;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
 use crate::write::failed;
@@ -25,7 +24,7 @@ pub(in crate::write) enum Request {
 pub(in crate::write) fn request(
     table: &Arc<Table>,
     request: Request,
-) -> Result<CheckpointTicket, EngineError> {
+) -> Result<PendingCheckpointBuild, EngineError> {
     if check_compaction_enabled(table).is_err() {
         return Err(EngineError::Unsupported {
             operation: "compaction disabled",
@@ -33,44 +32,42 @@ pub(in crate::write) fn request(
     }
     let gate = table.gate.lock().map_err(|_| failed())?;
     check_available(table, &gate)?;
+    if table.index_stopped.load(Ordering::Acquire) {
+        return Err(EngineError::Closed);
+    }
     let input = {
         let publication = table.publication.lock().map_err(|_| failed())?;
         let mut view = (*publication.index.view).clone();
-        if view.history_format().is_none() || view.checkpoint() == 0 {
+        if view.history_format().is_none() || view.checkpoint_csn() == 0 {
             return Err(EngineError::Unsupported {
                 operation: "compaction requires analytics base",
             });
         }
-        view.queryable = view.checkpoint();
+        view.indexed_csn = view.checkpoint_csn();
         view.tail = publication.runs.pin(
             view.identity().clone(),
-            view.checkpoint(),
-            view.checkpoint(),
+            view.checkpoint_csn(),
+            view.checkpoint_csn(),
         )?;
         view.roots = Arc::new(IndexSnapshot::empty(&table.definition));
         checkpoint::build::Input::IndexedView(Arc::new(view))
     };
     let work = compaction_work(table)?;
-    let ticket = match work
+    let observer = match work
         .lock()
         .map_err(|_| failed())?
-        .begin_check(RevisionToken {
-            identity: input.capture().identity().clone(),
-            revision: input.capture().checkpoint(),
+        .begin_check(CommitPoint {
+            history: input.capture().identity().clone(),
+            csn: input.capture().checkpoint_csn(),
         })? {
-        BeginCheck::Existing(ticket) => return Ok(ticket),
-        BeginCheck::Started(ticket) => ticket,
+        BeginCheck::Existing(observer) => return Ok(observer),
+        BeginCheck::Started(observer) => observer,
     };
-    table
+    let eligible_since = table
         .maintenance
         .lock()
         .map_err(|_| failed())?
         .record_compaction_queued();
-    // Only an admitted check consumes the allowance. Checkpoint arrivals
-    // and repeated maintenance turns must not extend the deadline.
-    table
-        .compaction_deferred
-        .send_if_modified(|d| d.take().is_some());
     let owner = table.clone();
     owner
         .service
@@ -79,15 +76,22 @@ pub(in crate::write) fn request(
         .clone()
         .spawn(async move {
             let child = owner.clone();
-            if let Err(error) = tokio::spawn(check_and_queue(child, input, request)).await {
+            if let Err(error) =
+                tokio::spawn(check_and_queue(child, input, eligible_since, request)).await
+            {
                 mark_service_failed(&owner.service);
                 complete_check(&owner, Err(checkpoint::worker_error(error)));
             }
         });
-    Ok(ticket)
+    Ok(observer)
 }
 
-async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input, request: Request) {
+async fn check_and_queue(
+    table: Arc<Table>,
+    input: checkpoint::build::Input,
+    eligible_since: std::time::Instant,
+    request: Request,
+) {
     let readers = match compaction_work(&table)
         .and_then(|work| Ok(work.lock().map_err(|_| failed())?.readers_for_check()))
     {
@@ -99,15 +103,14 @@ async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input, req
     };
     let selected = match (input.capture().directories(), readers) {
         (Some(snapshot), Some(readers)) => {
-            prepare_selection(&table, snapshot.clone(), &readers, request).await
+            super::choose_job(&table, snapshot.clone(), &readers).await
         }
         _ => Err(EngineError::Unsupported {
             operation: "analytics compaction readers",
         }),
     };
     match selected {
-        Ok(Some(candidate)) => {
-            let score = candidate.score;
+        Ok(Some(score)) => {
             let service = table.service.clone();
             let start = {
                 let Ok(mut queue) = service.compaction_queue.lock() else {
@@ -124,6 +127,8 @@ async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input, req
                 }
                 queue.ready.push(Queued {
                     table,
+                    eligible_since,
+                    automatic: request == Request::Automatic,
                     input,
                     score,
                 });
@@ -139,7 +144,12 @@ async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input, req
                     .spawn(dispatch(service));
             }
         }
-        Ok(None) => complete_check(&table, Ok(())),
+        Ok(None) => {
+            if let Ok(mut maintenance) = table.maintenance.lock() {
+                maintenance.serviced();
+            }
+            complete_check(&table, Ok(()));
+        }
         Err(error) => complete_check(&table, Err(error)),
     }
 }
@@ -194,10 +204,20 @@ async fn dispatch(service: Arc<ServiceCore>) {
             };
             state.queued();
         }
+        let queue_us = job.eligible_since.elapsed().as_micros() as u64;
+        job.table
+            .checkpoint_timings
+            .compaction_queue_us
+            .fetch_add(queue_us, Ordering::Relaxed);
         tokio::spawn(async move {
             let worker = job.table.clone();
-            if let Err(error) =
-                tokio::spawn(async move { turn(&worker, job.input, permit).await }).await
+            if let Err(error) = tokio::spawn(async move {
+                turn(&worker, job.input, permit, queue_us).await;
+                if job.automatic {
+                    worker.service.maintenance_lane.request(&worker);
+                }
+            })
+            .await
             {
                 mark_service_failed(&job.table.service);
                 complete_check(&job.table, Err(checkpoint::worker_error(error)));

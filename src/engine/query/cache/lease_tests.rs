@@ -286,15 +286,15 @@ async fn rejected_byte_entry_never_reaches_foyer_phantom_spill() {
 
 #[test]
 fn tail_weights_include_owned_identity_and_bounds_capacity() {
-    use crate::common::identity::{LogIdentity, RunId};
+    use crate::common::identity::{RunId, TableHistory};
     use crate::query::cache::store::CacheKey as StoredKey;
     use crate::query::cache::tail_block::{SealedTailBlock, TailBlockKey};
     use crate::storage::runs::{ColumnBounds, TailBounds};
 
     let mut key = TailBlockKey {
-        identity: LogIdentity {
+        identity: TableHistory {
             table_id: String::new(),
-            history_epoch: String::new(),
+            history_id: String::new(),
         },
         anchor_run: RunId::fresh(),
         block_index: 0,
@@ -302,8 +302,8 @@ fn tail_weights_include_owned_identity_and_bounds_capacity() {
     };
     let empty_key = StoredKey::Tail(key.clone()).weight();
     key.identity.table_id = "t".repeat(4096);
-    key.identity.history_epoch = "h".repeat(8192);
-    let identity_bytes = key.identity.table_id.capacity() + key.identity.history_epoch.capacity();
+    key.identity.history_id = "h".repeat(8192);
+    let identity_bytes = key.identity.table_id.capacity() + key.identity.history_id.capacity();
     assert_eq!(
         StoredKey::Tail(key.clone()).weight() - empty_key,
         identity_bytes

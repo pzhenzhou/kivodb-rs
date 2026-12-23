@@ -285,13 +285,11 @@ mod startup_tests {
                 let limits = cfg.cache_limits();
                 assert_eq!(limits.plan_bytes, explicit.unwrap_or(derived) as usize);
                 let (_, index, staging) = cfg.query.cache.disk_limits();
-                let hints = (limits.capacity / 1024).min(8192) * size_of::<u64>();
-                assert!(
-                    limits.plan_bytes + limits.capacity + index + staging + hints
-                        <= memory as usize
-                );
-                if limits.disk_bytes == 0 && limits.capacity < 1024 {
-                    assert_eq!(limits.capacity + limits.plan_bytes, memory as usize);
+                let reserved = index + staging + limits.plan_bytes;
+                let total = reserved + limits.capacity;
+                assert!(total <= memory as usize);
+                if limits.disk_bytes == 0 && reserved <= memory as usize {
+                    assert_eq!(total, memory as usize);
                 }
             }
         }

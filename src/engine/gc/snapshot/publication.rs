@@ -12,7 +12,7 @@ use crate::object_store::ObjectKey;
 use crate::resources::Retained;
 use crate::storage::analytics::ObjectRef;
 use crate::storage::analytics::file_write::{
-    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileTicket, FileWriter,
+    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileWriter, PendingFileWrite,
 };
 
 pub(super) struct SnapshotPublication<S: DataObjects> {
@@ -23,9 +23,9 @@ pub(super) struct SnapshotPublication<S: DataObjects> {
     // The index commit fills these roots before the first finish call.
     pub snapshot: format::Snapshot,
     key: ObjectKey,
-    encoding: Option<FileTicket<EncodedArtifact<()>>>,
+    encoding: Option<PendingFileWrite<EncodedArtifact<()>>>,
     encoded: Option<Arc<EncodedFile>>,
-    upload: Option<FileTicket<Arc<ObjectRef>>>,
+    upload: Option<PendingFileWrite<Arc<ObjectRef>>>,
     uploaded: Option<Arc<ObjectRef>>,
     publication: Option<Publication<S>>,
     pub confirmed: Option<Recovered>,

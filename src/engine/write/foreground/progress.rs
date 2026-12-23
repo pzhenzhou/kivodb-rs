@@ -5,10 +5,10 @@ use tokio::time::Instant;
 
 use super::table::WriteTable;
 use crate::api::{
-    CheckpointTracker, CommitResult, HealthSnapshot, OperationResolution, OperationState,
-    OperationTracker, Progress, QueryableTracker, RetainedResult,
+    CheckpointTracker, CommitResult, HealthSnapshot, IndexTracker, OperationResolution,
+    OperationState, OperationTracker, RetainedResult, Watermarks,
 };
-use crate::common::identity::{OperationId, RevisionToken};
+use crate::common::identity::{CommitPoint, OperationId};
 use crate::domain::error::EngineError;
 use crate::index::base::OperationRequest;
 use crate::resources::{Claim, Retained};
@@ -19,7 +19,7 @@ impl OperationTracker for WriteTable {
     async fn resolve_operation(&self, id: OperationId) -> Result<OperationResolution, EngineError> {
         // Capture the installed result root under the same lock as in-memory
         // results. Cleanup can remove covered results only after this handoff.
-        let (snapshot, source, ingested) = {
+        let (snapshot, source, committed) = {
             let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
             let publication = self
                 .inner
@@ -53,13 +53,13 @@ impl OperationTracker for WriteTable {
                 .directories
                 .clone()
                 .filter(|d| d.checkpoint > 0);
-            let ingested = runs.ingested_revision();
+            let committed = runs.committed_csn();
             if state.is_some() || snapshot.is_none() {
                 return Ok(OperationResolution {
                     identity: self.identity().clone(),
                     operation: id,
-                    retained_from: u64::from(ingested > 0),
-                    retained_through: ingested,
+                    retained_from: u64::from(committed > 0),
+                    retained_through: committed,
                     state: state.unwrap_or(OperationState::NotCommitted),
                 });
             }
@@ -72,7 +72,7 @@ impl OperationTracker for WriteTable {
                 .ok_or(EngineError::Unsupported {
                     operation: "analytics original result reader",
                 })?;
-            (snapshot.ok_or_else(failed)?, source, ingested)
+            (snapshot.ok_or_else(failed)?, source, committed)
         };
         let bytes = snapshot.format.limits().result_segment.decoded;
         let lease = self.inner.service.resources.reserve(
@@ -105,7 +105,7 @@ impl OperationTracker for WriteTable {
                 reason: error.to_string(),
             })??;
         let state = if let Some(record) = record {
-            if record.revision() > snapshot.checkpoint {
+            if record.csn() > snapshot.checkpoint {
                 return Err(EngineError::Corruption {
                     reason: "original result beyond capture".into(),
                 });
@@ -140,13 +140,13 @@ impl OperationTracker for WriteTable {
             identity: self.identity().clone(),
             operation: id,
             retained_from: 1,
-            retained_through: ingested,
+            retained_through: committed,
             state,
         })
     }
 }
-impl QueryableTracker for WriteTable {
-    fn progress(&self) -> Result<Progress, EngineError> {
+impl IndexTracker for WriteTable {
+    fn watermarks(&self) -> Result<Watermarks, EngineError> {
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.dropped {
             return Err(EngineError::Dropped);
@@ -161,11 +161,11 @@ impl QueryableTracker for WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Progress::new(
+        Watermarks::new(
             self.identity().clone(),
-            publication.runs.ingested_revision(),
-            publication.index.view.queryable,
-            publication.index.view.checkpoint(),
+            publication.runs.committed_csn(),
+            publication.index.view.indexed_csn,
+            publication.index.view.checkpoint_csn(),
             HealthSnapshot {
                 write: self.inner.service.health.is_failed().then(failed),
                 index: publication.index.failure.clone(),
@@ -181,7 +181,7 @@ impl QueryableTracker for WriteTable {
         )
     }
 
-    async fn await_queryable(&self, target: RevisionToken) -> Result<RevisionToken, EngineError> {
+    async fn await_indexed(&self, target: CommitPoint) -> Result<CommitPoint, EngineError> {
         if self
             .inner
             .gate
@@ -191,7 +191,7 @@ impl QueryableTracker for WriteTable {
         {
             return Err(EngineError::Dropped);
         }
-        if target.identity != *self.identity() {
+        if target.history != *self.identity() {
             return Err(input::invalid("cross-history barrier"));
         }
         let mut changed = self.inner.index_changed.subscribe();
@@ -208,7 +208,7 @@ impl QueryableTracker for WriteTable {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 // A remote publication barrier only affects unreached Q targets.
-                if publication.index.view.queryable >= target.revision {
+                if publication.index.view.indexed_csn >= target.csn {
                     return Ok(target);
                 }
                 if let Some(error) = self
@@ -238,7 +238,7 @@ impl QueryableTracker for WriteTable {
     }
 }
 impl CheckpointTracker for WriteTable {
-    async fn await_checkpoint(&self, target: RevisionToken) -> Result<RevisionToken, EngineError> {
+    async fn await_checkpointed(&self, target: CommitPoint) -> Result<CommitPoint, EngineError> {
         if self
             .inner
             .gate
@@ -248,7 +248,7 @@ impl CheckpointTracker for WriteTable {
         {
             return Err(EngineError::Dropped);
         }
-        if target.identity != *self.identity() {
+        if target.history != *self.identity() {
             return Err(input::invalid("cross-history barrier"));
         }
         let mut changed = self.inner.index_changed.subscribe();
@@ -264,7 +264,7 @@ impl CheckpointTracker for WriteTable {
                     .publication
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if publication.index.view.checkpoint() >= target.revision {
+                if publication.index.view.checkpoint_csn() >= target.csn {
                     return Ok(target);
                 }
                 let checkpoint_state = self
@@ -288,7 +288,7 @@ impl CheckpointTracker for WriteTable {
                 if self.inner.service.health.is_failed() {
                     return Err(failed());
                 }
-                if target.revision > publication.index.view.queryable
+                if target.csn > publication.index.view.indexed_csn
                     && let Some(e) = &publication.index.failure
                 {
                     return Err(e.clone());

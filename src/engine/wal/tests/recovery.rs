@@ -109,7 +109,7 @@ fn closed_store_reader_cannot_confirm_after_reopen() {
         let mut old_reader = old_store.recover(baseline(0)).unwrap();
         while old_reader.next().unwrap().is_some() {}
         old_store.close().unwrap();
-        assert_eq!(old_reader.summary().unwrap().recovered_revision, 3);
+        assert_eq!(old_reader.summary().unwrap().recovered_csn, 3);
         assert!(matches!(old_reader.next(), Err(WalError::Closed)));
         // A cursor at EOF does not retain the directory lock either.
         let store = WalStore::open(config(&directory), "db".into()).unwrap();
@@ -163,10 +163,10 @@ fn incomplete_physical_tail_recovers_only_complete_batches() {
         assert!(reader.next().unwrap().is_none());
         store.finish_recovery(reader).unwrap();
         let tail = vec![
-            DecidedRecord {
-                revision: 2,
+            CommitRecord {
+                csn: 2,
                 schema_version: 2,
-                body: RecordBody::Schema {
+                body: CommitBody::Schema {
                     definition: definition(2),
                 },
             },
@@ -195,10 +195,7 @@ fn incomplete_physical_tail_recovers_only_complete_batches() {
         }
         assert!(reader.next().unwrap().is_none());
         let end = if cut == 3 { 3 } else { 1 };
-        assert_eq!(
-            store.finish_recovery(reader).unwrap().recovered_revision,
-            end
-        );
+        assert_eq!(store.finish_recovery(reader).unwrap().recovered_csn, end);
         if cut != 3 {
             // A discarded batch must not publish its schema or last_revision.
             assert!(matches!(append(&store, vec![result_only(2, 2)]),
@@ -269,8 +266,8 @@ fn missing_or_conflicting_replay_schema_fails_without_eof() {
         }
         let mut reader = store.recover(input).unwrap();
         assert!(matches!(reader.next(), Err(WalError::Corruption {
-            identity: Some(id), revision: Some(revision), ..
-        }) if id == identity() && revision == checkpoint + 1));
+            identity: Some(id), csn: Some(csn), ..
+        }) if id == identity() && csn == checkpoint + 1));
         assert!(reader.summary().is_none());
         assert!(matches!(
             reader.next(),

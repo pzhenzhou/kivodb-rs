@@ -2,30 +2,30 @@ use std::time::Instant;
 
 use tokio::sync::watch;
 
-use super::{CommitResult, EngineError, LogIdentity, OperationId, UnknownCause};
+use super::{CommitResult, EngineError, OperationId, TableHistory, UnknownCause};
 
 /// An accepted operation's ID and repeatable completion observer.
 ///
-/// Keep the ticket before starting a cancelable wait. Dropping a wait or the last
-/// ticket does not cancel service-owned work. A successful result requires both
-/// durable WAL and complete publication at I, not Q or C.
+/// Keep this handle to resume a canceled wait. The service completes accepted
+/// work even if all observers drop. Success requires durable WAL and complete
+/// publication at I.
 #[derive(Clone, Debug)]
-pub struct PutTicket {
-    pub(crate) identity: LogIdentity,
+pub struct PendingWrite {
+    pub(crate) identity: TableHistory,
     pub(crate) operation: OperationId,
     // The service publishes exactly one terminal outcome. It must retain its
     // sender and accepted-work ownership even if every observer is dropped.
     pub(crate) completion: watch::Receiver<Option<Result<CommitResult, EngineError>>>,
 }
 
-impl PutTicket {
+impl PendingWrite {
     /// The original ID, available before any asynchronous observation.
     pub fn operation_id(&self) -> &OperationId {
         &self.operation
     }
 
     /// The immutable history that owns this operation.
-    pub fn identity(&self) -> &LogIdentity {
+    pub fn identity(&self) -> &TableHistory {
         &self.identity
     }
 
@@ -52,7 +52,7 @@ impl PutTicket {
     /// Observe completion until a caller deadline using the current Tokio runtime.
     ///
     /// An available outcome wins over expiration. Otherwise return OutcomeUnknown
-    /// with this ticket's original ID. Neither expiration nor outer cancellation
+    /// with this observer's original ID. Neither expiration nor outer cancellation
     /// changes the completion cell or revokes accepted work.
     pub async fn wait_until(&self, deadline: Instant) -> Result<CommitResult, EngineError> {
         if let Some(outcome) = self.completion.borrow().clone() {
@@ -103,19 +103,19 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let identity = LogIdentity {
+            let identity = TableHistory {
                 table_id: "table".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             };
             let operation = OperationId::new("original-operation".into()).unwrap();
             let (sender, receiver) = watch::channel(None);
-            let ticket = PutTicket {
+            let observer = PendingWrite {
                 identity: identity.clone(),
                 operation: operation.clone(),
                 completion: receiver,
             };
 
-            let mut canceled_wait = Box::pin(ticket.wait());
+            let mut canceled_wait = Box::pin(observer.wait());
             assert!(matches!(
                 canceled_wait
                     .as_mut()
@@ -124,7 +124,7 @@ mod tests {
             ));
             drop(canceled_wait);
             assert!(matches!(
-                ticket.wait_until(Instant::now()).await,
+                observer.wait_until(Instant::now()).await,
                 Err(EngineError::OutcomeUnknown {
                     identity: found, operation: id, cause: UnknownCause::Deadline
                 }) if found == identity && id == operation
@@ -135,20 +135,20 @@ mod tests {
                 operation,
                 original: OperationResult {
                     status: OperationStatus::Succeeded,
-                    revision: 1,
+                    csn: 1,
                     affected_rows: 2,
                     observed_checkpoint: 0,
                 },
             };
             sender.send_replace(Some(Ok(original.clone())));
             drop(sender);
-            assert_eq!(ticket.wait().await.unwrap(), original);
-            assert_eq!(ticket.wait_until(Instant::now()).await.unwrap(), original);
+            assert_eq!(observer.wait().await.unwrap(), original);
+            assert_eq!(observer.wait_until(Instant::now()).await.unwrap(), original);
 
             let (sender, receiver) = watch::channel(None);
-            let lost = PutTicket {
+            let lost = PendingWrite {
                 completion: receiver,
-                ..ticket
+                ..observer
             };
             drop(sender);
             assert!(matches!(

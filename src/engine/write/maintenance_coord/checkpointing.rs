@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::checkpoint_state::{CheckpointSample, CheckpointTicket, Cleanup, EnqueueBuild};
+use super::checkpoint_state::{CheckpointSample, Cleanup, EnqueueBuild, PendingCheckpointBuild};
 use super::table_core::{
     Table, check_available, compaction_update, compaction_work, index_metadata_requested,
     mark_service_failed,
@@ -16,12 +16,12 @@ use crate::write::failed;
 fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, EngineError> {
     let publication = table.publication.lock().map_err(|_| failed())?;
     let view = &publication.index.view;
-    let c = view.checkpoint();
-    let q = view.queryable();
+    let c = view.checkpoint_csn();
+    let q = view.indexed_csn();
     let cp_cfg = &table.service.config.checkpoint;
     let uncheckpointed_bytes = publication
         .index
-        .queryable_raw_bytes
+        .indexed_raw_bytes
         .saturating_sub(publication.index.checkpoint_raw_bytes);
     let uncheckpointed_rows =
         publication.runs.prefix_mutations(q) - publication.runs.prefix_mutations(c);
@@ -37,7 +37,7 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
         .anchors
         .front()
         .filter(|_| exceeds_single_batch)
-        .map(|a| a.queryable);
+        .map(|a| a.indexed_csn);
     if let Some(end) = retry.or(anchor).filter(|&end| end > c && end < q) {
         let tail = publication
             .runs
@@ -49,8 +49,8 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
             history_format: view.history_format.clone(),
             base: view.base.clone(),
             directories: view.directories.clone(),
-            epoch: view.epoch,
-            queryable: end,
+            view_generation: view.view_generation,
+            indexed_csn: end,
             roots: Arc::default(),
             tail,
         });
@@ -62,20 +62,20 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
 pub(super) fn request_build(
     table: &Arc<Table>,
     ordinary: bool,
-) -> Result<CheckpointTicket, EngineError> {
+) -> Result<PendingCheckpointBuild, EngineError> {
     let gate = table.gate.lock().map_err(|_| failed())?;
     check_available(table, &gate)?;
     let input = capture_build_input(table)?;
     let metadata_requested = index_metadata_requested(table, input.capture())?;
     let mut state = table.checkpoint.lock().map_err(|_| failed())?;
-    let ticket = match state.enqueue_build(
+    let waiter = match state.enqueue_build(
         input,
         metadata_requested,
         table.service.config.checkpoint.retry_round_timeout,
         &table.checkpoint_idle,
     )? {
-        EnqueueBuild::Existing(ticket) | EnqueueBuild::ImmediateNoop(ticket) => return Ok(ticket),
-        EnqueueBuild::Queued(ticket) => ticket,
+        EnqueueBuild::Existing(waiter) | EnqueueBuild::ImmediateNoop(waiter) => return Ok(waiter),
+        EnqueueBuild::Queued(waiter) => waiter,
     };
     table
         .maintenance
@@ -85,7 +85,7 @@ pub(super) fn request_build(
     drop(state);
     drop(gate);
     table.service.checkpoint_lane.request(table);
-    Ok(ticket)
+    Ok(waiter)
 }
 
 pub(super) fn sample(table: &Table) -> CheckpointSample {
@@ -288,9 +288,13 @@ pub(super) async fn finish_cleanup(
     } else if outcome.is_ok() && !table.index_stopped.load(Ordering::Acquire) {
         let has_remaining = {
             let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-            p.index.view.checkpoint() < p.index.view.queryable()
+            p.index.view.checkpoint_csn() < p.index.view.indexed_csn()
         };
-        if has_remaining {
+        let parked = compaction_work(table)?
+            .lock()
+            .map_err(|_| failed())?
+            .ready();
+        if has_remaining || parked {
             table.service.maintenance_lane.request(table);
         }
     }

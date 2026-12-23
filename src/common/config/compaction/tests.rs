@@ -123,3 +123,17 @@ fn gc_persistence_bounds_cover_decode_and_reject_overflow() {
     config.persistence.pack_read_bytes = u64::MAX;
     assert!(config.validate().is_err());
 }
+
+#[test]
+fn compaction_packing_does_not_grant_encoded_growth() {
+    let mut config = KivoConfig::default();
+    config.compaction.target_bytes = 16 << 20;
+    config.analytics_write.target_bytes = 128 << 20;
+    assert_eq!(config.compaction_canonical_target(), 128 << 20);
+    config.analytics_write.input_bytes = 64 << 20;
+    assert_eq!(config.compaction_canonical_target(), 64 << 20);
+    config.analytics_write.scratch_bytes = 48 << 20;
+    assert_eq!(config.compaction_canonical_target(), 24 << 20);
+    config.analytics_write.target_bytes = 8 << 20;
+    assert_eq!(config.compaction_canonical_target(), 16 << 20);
+}

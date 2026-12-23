@@ -11,13 +11,44 @@ use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::LeafValue;
 use crate::format::records::{OriginalResult, RevisionRecord};
+use crate::index::base::DeletionRequest;
 use crate::object_store::control;
+use crate::resources::Retained;
 use crate::storage::analytics;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::Mutation;
 use crate::storage::analytics::{
     FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot, references, row_selection,
 };
+
+impl<S: DataObjects> Ready<S> {
+    pub(super) async fn prior_deletions(
+        &self,
+        snapshot: &Arc<DirectorySnapshot>,
+        file: &FileState,
+        number: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<row_selection::RowSelection, EngineError> {
+        if matches!(file.deleted().mode(), SelectionMode::None) {
+            return row_selection::RowSelection::new(
+                row_selection::Domain::from_root(file.deleted()),
+                row_selection::Membership::None,
+            )
+            .map_err(format_error);
+        }
+        let output_bytes = snapshot.format.limits().selection_page.decoded;
+        self.deletions
+            .page(DeletionRequest {
+                snapshot: snapshot.clone(),
+                file: file.clone(),
+                number,
+                output_bytes,
+                deadline,
+                lease: Retained::from_arc(self.writer.reserve_artifact_metadata(output_bytes)?),
+            })
+            .await
+    }
+}
 
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) async fn retire_file(
@@ -28,7 +59,7 @@ impl<S: DataObjects + 'static> Ready<S> {
     ) -> Result<(), EngineError> {
         for reference in [file.data().data(), file.data().metadata()]
             .into_iter()
-            .chain(file.overrides().objects())
+            .chain(file.patches().objects())
         {
             retired.push(self.writer.as_ref(), reference)?;
         }
@@ -144,7 +175,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let rows = file.data().row_count();
         let domain = row_selection::Domain::new(
             snapshot.identity.table_id.clone(),
-            snapshot.identity.history_epoch.clone(),
+            snapshot.identity.history_id.clone(),
             row_selection::DomainKind::File(file.data().file_id().into()),
             rows,
         )
@@ -175,7 +206,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         };
         let root = SelectionRoot::new(
             snapshot.identity.table_id.clone(),
-            snapshot.identity.history_epoch.clone(),
+            snapshot.identity.history_id.clone(),
             file.data().file_id().into(),
             rows,
             positions.len() as u64,
@@ -184,7 +215,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         .map_err(format_error)?;
         FileState::new(
             &snapshot.identity.table_id,
-            &snapshot.identity.history_epoch,
+            &snapshot.identity.history_id,
             file.data().clone(),
             Arc::new(root),
         )
@@ -307,7 +338,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             let reference = self
                 .object(
                     state,
-                    &format!("results-{}", records[0].revision()),
+                    &format!("results-{}", records[0].csn()),
                     ObjectKind::Results,
                     bytes,
                     caps,
@@ -330,13 +361,13 @@ impl<S: DataObjects + 'static> Ready<S> {
                         value: Some(LeafValue::Operation {
                             segment: reference.clone(),
                             record_index: index as u64,
-                            revision: record.revision(),
+                            csn: record.csn(),
                         }),
                     });
                 }
                 revisions.push(Mutation {
                     expected: Default::default(),
-                    key: record.revision().to_be_bytes().to_vec(),
+                    key: record.csn().to_be_bytes().to_vec(),
                     value: Some(LeafValue::Revision {
                         segment: reference.clone(),
                         record_index: index as u64,

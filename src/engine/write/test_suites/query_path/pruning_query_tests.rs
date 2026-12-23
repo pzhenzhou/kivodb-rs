@@ -12,10 +12,10 @@ use bytes::Bytes;
 use tokio::sync::Semaphore;
 use tokio::task;
 
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility, Writer};
 use crate::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec, TableSpec};
 use crate::common::config::AnalyticsFormatLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::ValueMode;
 use crate::domain::error::EngineError;
 use crate::object_store::{
@@ -90,9 +90,9 @@ impl Fixture {
         let compiled = spec
             .clone()
             .compile(
-                LogIdentity {
+                TableHistory {
                     table_id: "fixture".into(),
-                    history_epoch: "fixture".into(),
+                    history_id: "fixture".into(),
                 },
                 &Default::default(),
             )
@@ -214,7 +214,7 @@ impl Fixture {
             .await
             .unwrap();
         self.table
-            .await_queryable(outcome.revision())
+            .await_indexed(outcome.commit_point())
             .await
             .unwrap();
         self.table
@@ -260,7 +260,7 @@ impl Fixture {
         let files = view.directories().unwrap().files.as_ref().unwrap().clone();
         drop(view);
         let directory = &files.directory;
-        let decoded = directory.materialized.load(Ordering::Relaxed);
+        let decoded = directory.materialized_count();
         let before = self.table.read_sample();
         let mut cursor = self
             .table
@@ -316,7 +316,7 @@ impl Fixture {
             self.groups.len(),
             actual.len()
         );
-        let decoded = directory.materialized.load(Ordering::Relaxed) - decoded;
+        let decoded = directory.materialized_count() - decoded;
         assert_eq!(
             decoded as u64, expected_files,
             "{label}: full file descriptors"
@@ -702,11 +702,15 @@ async fn check_bloom(
     );
     assert_eq!(
         reads.files,
-        fixture
-            .groups
-            .iter()
-            .filter(|rows| rows.iter().any(&matches))
-            .count() as u64,
+        if matches!(cache, CacheState::Warm) {
+            0
+        } else {
+            fixture
+                .groups
+                .iter()
+                .filter(|rows| rows.iter().any(&matches))
+                .count() as u64
+        },
         "{label}: scan_files model"
     );
     if matches!(cache, CacheState::Warm) {

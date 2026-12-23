@@ -3,10 +3,10 @@ use arrow_schema::{TimeUnit, UnionFields};
 use tokio::task;
 
 use super::*;
-use crate::api::{OperationState, OperationTracker, Put, QueryableTracker, Writer};
+use crate::api::{IndexTracker, OperationState, OperationTracker, Put, Writer};
 use crate::common::identity::OperationId;
 use crate::domain::error::EngineError;
-use crate::wal::{RevisionToken, WalStore};
+use crate::wal::{CommitPoint, WalStore};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dynamic_null_containers_recover_privately() {
@@ -101,7 +101,7 @@ async fn dynamic_null_containers_recover_privately() {
         .await,
         Err(EngineError::Unsupported { .. })
     ));
-    let pin = t.pin_ingested(0, 3).unwrap();
+    let pin = t.pin_committed(0, 3).unwrap();
     let original = pin.records().map(|r| r.record.clone()).collect::<Vec<_>>();
     close(&service, &tables).await;
     drop(tables);
@@ -120,9 +120,9 @@ async fn dynamic_null_containers_recover_privately() {
     task::spawn_blocking(move || {
         let mut reader = s
             .recover(RecoveryBaseline {
-                checkpoint: RevisionToken {
-                    identity: owner.identity().clone(),
-                    revision: 0,
+                checkpoint: CommitPoint {
+                    history: owner.identity().clone(),
+                    csn: 0,
                 },
                 manifest_generation: 1,
                 schemas: vec![],
@@ -139,16 +139,13 @@ async fn dynamic_null_containers_recover_privately() {
     .await
     .unwrap();
     table.activate().unwrap();
-    assert_eq!(
-        table.put(batch(vec![2])).await.unwrap().original.revision,
-        4
-    );
+    assert_eq!(table.put(batch(vec![2])).await.unwrap().original.csn, 4);
     close(&service, &[table]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn schema_and_result_only_replay_keep_original_coverage() {
-    use crate::wal::{AppendGroup, DecidedRecord, OperationResult, OperationStatus, RecordBody};
+    use crate::wal::{AppendGroup, CommitBody, CommitRecord, OperationResult, OperationStatus};
     let dir = tempfile::tempdir().unwrap();
     let c = config(&dir);
     let def = definition("one");
@@ -167,21 +164,21 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
             .append_group(AppendGroup {
                 identity: d.identity().clone(),
                 records: vec![
-                    DecidedRecord {
-                        revision: 1,
+                    CommitRecord {
+                        csn: 1,
                         schema_version: 1,
-                        body: RecordBody::Schema { definition: schema },
+                        body: CommitBody::Schema { definition: schema },
                     },
-                    DecidedRecord {
-                        revision: 2,
+                    CommitRecord {
+                        csn: 2,
                         schema_version: 1,
-                        body: RecordBody::Data {
+                        body: CommitBody::Data {
                             operation_id: "result-only".into(),
                             effect_digest: None,
                             request_digest: [19; 32],
                             result: OperationResult {
                                 status: OperationStatus::ConditionNotMet,
-                                revision: 2,
+                                csn: 2,
                                 observed_checkpoint: 0,
                                 affected_rows: 0,
                             },
@@ -209,9 +206,9 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
     task::spawn_blocking(move || {
         let mut reader = s
             .recover(RecoveryBaseline {
-                checkpoint: RevisionToken {
-                    identity: owner.identity().clone(),
-                    revision: 0,
+                checkpoint: CommitPoint {
+                    history: owner.identity().clone(),
+                    csn: 0,
                 },
                 manifest_generation: 1,
                 schemas: vec![],
@@ -226,14 +223,14 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
     .unwrap();
     table.activate().unwrap();
     table
-        .await_queryable(RevisionToken {
-            identity: table.identity().clone(),
-            revision: 2,
+        .await_indexed(CommitPoint {
+            history: table.identity().clone(),
+            csn: 2,
         })
         .await
         .unwrap();
-    assert_eq!(table.read_view().unwrap().queryable(), 2);
-    assert!(table.read_view().unwrap().roots().primary().is_empty());
+    assert_eq!(table.read_view().unwrap().indexed_csn(), 2);
+    assert!(table.read_view().unwrap().roots().has_no_winners());
     let resolved = table
         .resolve_operation(OperationId::new("result-only".into()).unwrap())
         .await
@@ -247,10 +244,7 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
         OperationStatus::ConditionNotMet
     );
     assert_eq!(result.request_digest, [19; 32]);
-    assert_eq!(table.pin_ingested(0, 2).unwrap().records().count(), 2);
-    assert_eq!(
-        table.put(batch(vec![9])).await.unwrap().original.revision,
-        3
-    );
+    assert_eq!(table.pin_committed(0, 2).unwrap().records().count(), 2);
+    assert_eq!(table.put(batch(vec![9])).await.unwrap().original.csn, 3);
     close(&service, &[table]).await;
 }

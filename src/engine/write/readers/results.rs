@@ -1,6 +1,7 @@
 use arrow_array::{Array, FixedSizeBinaryArray, RecordBatch, StringArray, UInt8Array, UInt64Array};
 
 use super::*;
+use crate::common::identity::CommitSeq;
 use crate::format::page::LeafValue;
 use crate::format::zonemap::codec;
 use crate::format::{
@@ -39,7 +40,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
             let LeafValue::Operation {
                 segment,
                 record_index,
-                revision,
+                csn,
             } = entry
             else {
                 return Err(corrupt("operation directory entry"));
@@ -53,7 +54,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
                 .find(
                     DirectoryKind::Revision,
                     r.snapshot.revisions.clone(),
-                    &revision.to_be_bytes(),
+                    &csn.to_be_bytes(),
                     r.deadline,
                     &r.lease,
                 )
@@ -61,7 +62,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
             else {
                 return Err(corrupt("missing operation revision"));
             };
-            if other != segment || index != record_index || revision > r.snapshot.checkpoint {
+            if other != segment || index != record_index || csn > r.snapshot.checkpoint {
                 return Err(corrupt("operation revision association"));
             }
             let mut caps = self.format.limits().result_segment;
@@ -71,7 +72,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
                 .await?;
             let batch = codec::decode_authenticated(bytes, result_schema(), caps, usize::MAX)
                 .map_err(format_error)?;
-            decode_record(&batch, index, revision, schema, r.operation, caps).map(Some)
+            decode_record(&batch, index, csn, schema, r.operation, caps).map(Some)
         })
     }
 }
@@ -79,7 +80,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
 fn decode_record(
     batch: &RecordBatch,
     index: u64,
-    revision: u64,
+    csn: CommitSeq,
     schema: [u8; 32],
     operation: String,
     caps: crate::common::config::ArtifactCaps,
@@ -93,7 +94,7 @@ fn decode_record(
     }
     let integer = |i| column::<UInt64Array>(batch, i).map(|c| c.value(n));
     let tag = |i| column::<UInt8Array>(batch, i).map(|c| c.value(n));
-    if integer(0)? != revision
+    if integer(0)? != csn
         || tag(2)? != ResultKind::Data as u8
         || column::<FixedSizeBinaryArray>(batch, 1)?.value(n) != schema
         || column::<StringArray>(batch, 4)?.value(n) != operation
@@ -101,7 +102,7 @@ fn decode_record(
         return Err(corrupt("operation result identity"));
     }
     RevisionRecord::new(
-        revision,
+        csn,
         schema,
         OriginalResult::Data {
             operation_id: operation,
@@ -112,7 +113,7 @@ fn decode_record(
             outcome: OperationResult {
                 status: status_from_tag(tag(6)?).map_err(format_error)?,
                 affected_rows: integer(7)?,
-                revision: integer(8)?,
+                csn: integer(8)?,
                 observed_checkpoint: integer(9)?,
             },
         },
@@ -136,7 +137,7 @@ mod tests {
                 request_digest: [5; 32],
                 outcome: OperationResult {
                     status: crate::wal::OperationStatus::Succeeded,
-                    revision: 1,
+                    csn: 1,
                     affected_rows: 2,
                     observed_checkpoint: 0,
                 },
@@ -149,14 +150,14 @@ mod tests {
             decode_record(&segment, 0, 1, [7; 32], "put".into(), caps).unwrap(),
             record
         );
-        for (index, revision, operation) in [
+        for (index, csn, operation) in [
             (1, 1, "put"),
             (u64::MAX, 1, "put"),
             (0, 2, "put"),
             (0, 1, "other"),
         ] {
             assert!(matches!(
-                decode_record(&segment, index, revision, [7; 32], operation.into(), caps),
+                decode_record(&segment, index, csn, [7; 32], operation.into(), caps),
                 Err(EngineError::Corruption { .. })
             ));
         }

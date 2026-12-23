@@ -13,8 +13,8 @@ use super::rewrite::Merge;
 use super::rewrite::{RewriteCounts, rewrite_shards};
 use super::shard::{KeyLayout, Shard, Value};
 use super::value::Files;
-use crate::common::config::{ArtifactCaps, EXACT_L0_LAYERS, EXACT_SHARD_ENTRIES};
-use crate::common::identity::LogIdentity;
+use crate::common::config::{ArtifactCaps, EXACT_L0_LAYERS};
+use crate::common::identity::TableHistory;
 use crate::directory::{ExactDirectory, ExactEntries, ExactLocation, ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -36,7 +36,7 @@ pub(super) struct ChargedLayer {
 #[derive(Clone)]
 pub struct BbtreeDirectory {
     pub(super) remote: Remote,
-    pub(super) identity: LogIdentity,
+    pub(super) identity: TableHistory,
     pub(super) generation: Generation,
     pub(super) shards: Vec<Arc<Shard>>,
     pub(super) tier: Option<Arc<ChargedLayer>>,
@@ -47,7 +47,7 @@ pub struct BbtreeDirectory {
 }
 impl BbtreeDirectory {
     pub fn empty(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         directory: PathBuf,
         resources: Arc<ExactResources>,
@@ -75,7 +75,7 @@ impl BbtreeDirectory {
     /// Build the initial local shards. The caller has already chosen winners.
     /// Remote persistence and publication are deliberately separate operations.
     pub fn from_entries(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         directory: PathBuf,
         resources: Arc<ExactResources>,
@@ -85,25 +85,25 @@ impl BbtreeDirectory {
         if entries.windows(2).any(|pair| pair[0].key >= pair[1].key) {
             return Err(corrupt("exact initial keys must be strictly ordered"));
         }
-        for chunk in entries.chunks(EXACT_SHARD_ENTRIES) {
-            let mut encoded = Vec::with_capacity(chunk.len());
-            for mutation in chunk {
-                if mutation.value.is_none() {
-                    return Err(corrupt("tombstone in initial live shards"));
-                }
-                encoded.push((
-                    mutation.key.as_bytes().to_vec(),
-                    view.files.encode(mutation.value.as_ref())?,
-                ));
+        for mutation in entries {
+            if mutation.value.is_none() {
+                return Err(corrupt("tombstone in initial live shards"));
             }
-            if let (Some(previous), Some((first, _))) = (view.shards.last(), encoded.first())
-                && previous.lower.as_slice() >= first.as_slice()
-            {
-                return Err(corrupt("exact shard boundary order"));
-            }
-            view.shards
-                .push(view.resources.build_shard(&view.directory, &encoded)?);
+            view.files.encode(mutation.value.as_ref())?;
         }
+        let (shards, _) = rewrite_shards(
+            &[],
+            &view.directory,
+            &view.resources,
+            || {
+                let mut files = view.files.clone();
+                Ok(entries
+                    .iter()
+                    .map(move |m| Ok((m.key.as_bytes(), files.encode(m.value.as_ref())?))))
+            },
+            |_| Ok(()),
+        )?;
+        view.shards = shards;
         Ok(view)
     }
 
@@ -175,7 +175,7 @@ impl BbtreeDirectory {
     }
 }
 impl ExactDirectory for BbtreeDirectory {
-    fn identity(&self) -> &LogIdentity {
+    fn identity(&self) -> &TableHistory {
         &self.identity
     }
 
@@ -194,13 +194,30 @@ impl ExactDirectory for BbtreeDirectory {
             .ok_or(EngineError::ResourceExhausted {
                 resource: "exact PK results",
             })? as u64;
-        if required > output_bytes {
+        if required > output_bytes
+            || keys.len() > u32::MAX as usize
+            || self.shards.len() > u32::MAX as usize
+        {
             return Err(EngineError::ResourceExhausted {
                 resource: "exact PK results",
             });
         }
-        let mut values = vec![None; keys.len()];
-        let mut pending: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        // Readers and indexers can share this view. Scratch belongs to one call.
+        const STACK: usize = 32;
+        let mut stack_values = [None; STACK];
+        let mut stack_routes = [(0u32, 0u32); STACK];
+        let (mut heap_values, mut heap_routes);
+        let (values, routes) = if keys.len() <= STACK {
+            (
+                &mut stack_values[..keys.len()],
+                &mut stack_routes[..keys.len()],
+            )
+        } else {
+            heap_values = vec![None; keys.len()];
+            heap_routes = vec![(0, 0); keys.len()];
+            (heap_values.as_mut_slice(), heap_routes.as_mut_slice())
+        };
+        let mut routed = 0;
         for (index, key) in keys.iter().enumerate() {
             let value = self
                 .deltas
@@ -220,40 +237,35 @@ impl ExactDirectory for BbtreeDirectory {
                 .shards
                 .partition_point(|shard| shard.lower.as_slice() <= key.as_bytes());
             if shard > 0 {
-                pending.entry(shard - 1).or_default().push(index);
+                routes[routed] = ((shard - 1) as u32, index as u32);
+                routed += 1;
             }
         }
-        for (shard, positions) in pending {
-            let keys: Vec<_> = positions
-                .iter()
-                .map(|position| keys[*position].as_bytes())
-                .collect();
-            for (position, value) in positions.into_iter().zip(self.shards[shard].lookup(&keys)?) {
-                values[position] = value;
-            }
+        let routes = &mut routes[..routed];
+        routes.sort_unstable_by_key(|&(shard, _)| shard);
+        for group in routes.chunk_by(|a, b| a.0 == b.0) {
+            self.shards[group[0].0 as usize].lookup_group(group, |i| keys[i].as_bytes(), values)?;
         }
         let mut remaining = output_bytes - required;
-        values
-            .into_iter()
-            .map(|value| {
-                let location = value
-                    .as_ref()
-                    .map(|value| self.files.decode(value, remaining))
-                    .transpose()?
-                    .flatten();
-                if let Some(location) = &location {
-                    let bytes =
-                        (location.file.cluster_min().len() + location.file.file_id().len()) as u64;
-                    remaining =
-                        remaining
-                            .checked_sub(bytes)
-                            .ok_or(EngineError::ResourceExhausted {
-                                resource: "exact PK results",
-                            })?;
-                }
-                Ok(location)
-            })
-            .collect()
+        let mut result = Vec::with_capacity(keys.len());
+        for value in values {
+            let location = value
+                .as_ref()
+                .map(|value| self.files.decode(value, remaining))
+                .transpose()?
+                .flatten();
+            if let Some(location) = &location {
+                let bytes =
+                    (location.file.cluster_min().len() + location.file.file_id().len()) as u64;
+                remaining = remaining
+                    .checked_sub(bytes)
+                    .ok_or(EngineError::ResourceExhausted {
+                        resource: "exact PK results",
+                    })?;
+            }
+            result.push(location);
+        }
+        Ok(result)
     }
 
     fn scan_prefix<'a>(&'a self, prefix: &'a [u8], entry_bytes: u64) -> ExactEntries<'a> {
@@ -372,7 +384,7 @@ impl BbtreeDirectory {
     }
 
     pub(super) fn restored(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         directory: PathBuf,
         resources: Arc<ExactResources>,
@@ -609,9 +621,9 @@ impl BbtreeDirectory {
     #[cfg(test)]
     pub(crate) fn test_multi_shard(path: &std::path::Path, shard_count: usize) -> Self {
         let resources = ExactResources::new(crate::common::config::ExactConfig::default()).unwrap();
-        let identity = LogIdentity {
+        let identity = TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         };
         let mut dir = Self::empty(identity, Generation(1), path.into(), resources);
         let mut ordinal = 0_u64;
@@ -621,8 +633,8 @@ impl BbtreeDirectory {
                 let mut key = vec![1_u8, 3_u8];
                 key.extend_from_slice(&ordinal.to_be_bytes());
                 let loc = ExactLocation {
-                    stamp: crate::common::identity::VersionStamp {
-                        revision: 1,
+                    stamp: crate::common::identity::MutationStamp {
+                        csn: 1,
                         mutation_ordinal: ordinal,
                     },
                     file: crate::format::page::FileKey::new(vec![0], "f0".into()).unwrap(),
@@ -672,6 +684,21 @@ impl BbtreeDirectory {
         self.remote.shards.iter().map(|shard| &shard.object)
     }
 
+    pub(in crate::directory) fn carried(&self) -> Result<Self, EngineError> {
+        let parent = self.generation.0;
+        let generation = parent
+            .checked_add(1)
+            .ok_or_else(|| failure::corrupt("PK generation exhausted"))?;
+        let mut next = self.clone();
+        next.generation = Generation(generation);
+        let ranges = &mut next.remote.carried_generations;
+        match ranges.last_mut() {
+            Some((_, end)) if *end == parent => *end = generation,
+            _ => ranges.push((generation, generation)),
+        }
+        Ok(next)
+    }
+
     pub(in crate::directory) fn snapshot_uploaded(
         &mut self,
         index: Arc<ObjectRef>,
@@ -680,6 +707,7 @@ impl BbtreeDirectory {
         self.remote.snapshot = Some(index);
         self.remote.snapshot_generation = self.generation.0;
         self.remote.deltas.clear();
+        self.remote.carried_generations.clear();
         self.remote.covered_delta = Some(delta);
     }
 

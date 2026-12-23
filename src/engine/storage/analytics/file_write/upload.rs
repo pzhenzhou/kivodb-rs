@@ -10,8 +10,9 @@ use tokio::time::Instant;
 
 use super::super::ANALYTICS_PREFIX;
 use super::{
-    DataObjects, EncodedFile, FileTicket, FileWriter, MappedUploadOwner, UploadOwner,
-    UploadedArtifact, UploadedFile, VerifiedUpload, invalid, join_error, local, object_ref,
+    DataObjects, DataRole, EncodedFile, FileWriter, MappedUploadOwner, PendingFileWrite,
+    UploadOwner, UploadedArtifact, UploadedFile, VerifiedUpload, invalid, join_error, local,
+    object_ref,
 };
 use crate::common::config::ANALYTICS_DATA_MAX_BYTES;
 use crate::domain::error::EngineError;
@@ -21,16 +22,16 @@ use crate::resources::{Claim, upload as upload_admission};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects> FileWriter<S> {
-    /// Upload a data file to `key` create-only. The ticket returns the confirmed
+    /// Upload a data file to `key` create-only. The observer returns the confirmed
     /// object. An unknown create outcome is
     /// resolved by reading the object back within the configured retry limits.
     pub fn upload(
         self: &Arc<Self>,
         file: Arc<EncodedFile>,
         key: ObjectKey,
-    ) -> Result<FileTicket<UploadedFile>, EngineError> {
+    ) -> Result<PendingFileWrite<UploadedFile>, EngineError> {
         Ok(self
-            .upload_as(file, key, ObjectKind::Data, None, None)?
+            .upload_as(file, key, DataRole::Base, ObjectKind::Data, None, None)?
             .map(|artifact| {
                 Ok(UploadedFile {
                     data: artifact.object,
@@ -46,7 +47,7 @@ impl<S: DataObjects> FileWriter<S> {
         file: Arc<EncodedFile>,
         key: ObjectKey,
         kind: ObjectKind,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if !matches!(
             kind,
             ObjectKind::DirectoryPack
@@ -63,20 +64,28 @@ impl<S: DataObjects> FileWriter<S> {
             return Err(invalid("unsupported directory artifact kind"));
         }
         Ok(self
-            .upload_as(file, key, kind, None, None)?
+            .upload_as(file, key, DataRole::Base, kind, None, None)?
             .map(|artifact| Ok(artifact.object)))
     }
 
     /// Keep the publication owner's absolute deadline across child artifacts.
     pub(crate) fn upload_before(
         self: &Arc<Self>,
+        role: DataRole,
         file: Arc<EncodedFile>,
         key: ObjectKey,
         deadline: Instant,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<UploadedFile>, EngineError> {
+    ) -> Result<PendingFileWrite<UploadedFile>, EngineError> {
         Ok(self
-            .upload_as(file, key, ObjectKind::Data, Some(deadline), protection)?
+            .upload_as(
+                file,
+                key,
+                role,
+                ObjectKind::Data,
+                Some(deadline),
+                protection,
+            )?
             .map(|a| {
                 Ok(UploadedFile {
                     data: a.object,
@@ -92,12 +101,12 @@ impl<S: DataObjects> FileWriter<S> {
         kind: ObjectKind,
         deadline: Option<Instant>,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if matches!(kind, ObjectKind::Data | ObjectKind::Manifest) {
             return Err(invalid("unsupported binary artifact kind"));
         }
         Ok(self
-            .upload_as(file, key, kind, deadline, protection)?
+            .upload_as(file, key, DataRole::Base, kind, deadline, protection)?
             .map(|a| Ok(a.object)))
     }
 
@@ -111,7 +120,7 @@ impl<S: DataObjects> FileWriter<S> {
         kind: ObjectKind,
         deadline: Option<Instant>,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if kind != ObjectKind::PkShard {
             return Err(invalid("unsupported mapped artifact kind"));
         }
@@ -119,6 +128,7 @@ impl<S: DataObjects> FileWriter<S> {
             protection.check_key(&key)?;
         }
         let length = payload.as_ref().len() as u64;
+        self.charge_upload(length)?;
         {
             let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             stats.objects += 1;
@@ -183,7 +193,16 @@ impl<S: DataObjects> FileWriter<S> {
                 Ok(verified) => {
                     let digest = verified.sha256();
                     match owner
-                        .upload_verified_inner(length, digest, 0, key, verified, kind, deadline)
+                        .upload_verified_inner(
+                            length,
+                            digest,
+                            0,
+                            key,
+                            verified,
+                            DataRole::Base,
+                            kind,
+                            deadline,
+                        )
                         .await
                     {
                         Ok(artifact) => {
@@ -203,7 +222,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(result);
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     /// Upload a frozen immutable GC snapshot under the existing I/O owner.
@@ -213,12 +232,19 @@ impl<S: DataObjects> FileWriter<S> {
         file: Arc<EncodedFile>,
         key: ObjectKey,
         deadline: Instant,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if !key.as_str().starts_with("rust-analytics-1/gc/snapshot/") {
             return Err(invalid("GC snapshot prefix"));
         }
         Ok(self
-            .upload_as(file, key, ObjectKind::Manifest, Some(deadline), None)?
+            .upload_as(
+                file,
+                key,
+                DataRole::Base,
+                ObjectKind::Manifest,
+                Some(deadline),
+                None,
+            )?
             .map(|artifact| Ok(artifact.object)))
     }
 
@@ -226,10 +252,11 @@ impl<S: DataObjects> FileWriter<S> {
         self: &Arc<Self>,
         file: Arc<EncodedFile>,
         key: ObjectKey,
+        role: DataRole,
         kind: ObjectKind,
         deadline: Option<Instant>,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<UploadedArtifact>, EngineError> {
+    ) -> Result<PendingFileWrite<UploadedArtifact>, EngineError> {
         if let Some(protection) = &protection {
             protection.check_key(&key)?;
         }
@@ -243,6 +270,7 @@ impl<S: DataObjects> FileWriter<S> {
         if !key.as_str().starts_with(ANALYTICS_PREFIX) {
             return Err(invalid("analytics object prefix"));
         }
+        self.charge_upload(file.length())?;
         let active = self.registry.enter()?;
         let admission = upload_admission::admit(
             &self.ledger,
@@ -347,7 +375,10 @@ impl<S: DataObjects> FileWriter<S> {
                             )
                         })
                         .map(|_| bytes.bytes().clone());
-                    match owner.upload_inner(file, key, bytes, kind, deadline).await {
+                    match owner
+                        .upload_inner(file, key, bytes, role, kind, deadline)
+                        .await
+                    {
                         Ok(artifact) => {
                             let recorded = if let Some(output) = recording
                                 && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
@@ -377,7 +408,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(result);
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     async fn upload_inner(
@@ -385,6 +416,7 @@ impl<S: DataObjects> FileWriter<S> {
         file: Arc<EncodedFile>,
         key: ObjectKey,
         bytes: VerifiedBytes,
+        role: DataRole,
         kind: ObjectKind,
         absolute: Option<Instant>,
     ) -> Result<UploadedArtifact, EngineError> {
@@ -394,6 +426,7 @@ impl<S: DataObjects> FileWriter<S> {
             file.rows,
             key,
             bytes,
+            role,
             kind,
             absolute,
         )
@@ -408,6 +441,7 @@ impl<S: DataObjects> FileWriter<S> {
         rows: u64,
         key: ObjectKey,
         bytes: VerifiedBytes,
+        role: DataRole,
         kind: ObjectKind,
         absolute: Option<Instant>,
     ) -> Result<UploadedArtifact, EngineError> {
@@ -419,11 +453,28 @@ impl<S: DataObjects> FileWriter<S> {
             if Instant::now() >= deadline {
                 break;
             }
-            self.charge_upload(bytes.bytes().len() as u64)?;
-            self.stats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .attempt_bytes += bytes.bytes().len() as u64;
+            let attempted = bytes.bytes().len() as u64;
+            self.charge_upload(if kind == ObjectKind::Data {
+                attempted.saturating_mul(2)
+            } else {
+                attempted
+            })?;
+            {
+                let mut stats = self
+                    .stats
+                    .lock()
+                    .map_err(|_| invalid("upload stats lock"))?;
+                let class = match (kind, role) {
+                    (ObjectKind::Data, DataRole::Base) => 0,
+                    (ObjectKind::Data, DataRole::Patch) => 1,
+                    (ObjectKind::PkDelta, _) => 2,
+                    (ObjectKind::PkShard, _) => 3,
+                    _ => 4,
+                };
+                let attempted = bytes.bytes().len() as u64;
+                stats.attempt_bytes += attempted;
+                stats.attempts_by_class[class] += attempted;
+            }
             match self.objects.put_data(key.clone(), bytes.clone()).await {
                 Ok(identity) => {
                     confirmed = Some(identity);

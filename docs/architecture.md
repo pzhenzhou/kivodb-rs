@@ -70,10 +70,10 @@ retries.
 
 | Decision | Owner | Why |
 | --- | --- | --- |
-| Table name to history | Catalog | Creating a table assigns a fresh history identity. Reusing a dropped name cannot make an old revision valid in the new history. |
-| Mutation winner | One commit sequence per history | Each atomic batch gets one revision; input order breaks ties within a batch. |
+| Table name to history | Catalog | Creating a table assigns a fresh history identity. Reusing a dropped name cannot make an old commit point valid in the new history. |
+| Mutation winner | One commit sequence per history | Each atomic batch gets one commit sequence number (CSN). Input order breaks ties within a batch. |
 | Authoritative checkpoint | Published table manifest | Uploads finish in any order; one conditional pointer swap publishes a complete generation. |
-| Visible rows for SQL | KivoDB | The engine resolves visibility and deletions for one revision before DataFusion evaluates SQL. |
+| Visible rows for SQL | KivoDB | The engine resolves visibility and deletions at one commit point before DataFusion evaluates SQL. |
 
 Table creation prepares a fresh write-ahead log (WAL) and an empty checkpoint
 before publishing the name. Table drop seals admission and retires the history,
@@ -81,17 +81,21 @@ preventing stale handles from writing into a recreated table with the same name.
 
 ## Durability, visibility, and watermarks
 
-Each table history maintains three monotonic watermarks covering consecutive
-whole revisions, always ordered as **C ≤ Q ≤ I**.
+A `TableHistory` pairs a table ID with a unique history ID. A `CommitPoint`
+pairs that history with an inclusive CSN (`CommitSeq`). Zero denotes the empty
+prefix. Compare CSNs only within the same history.
 
-| Watermark | Guarantee through this revision |
+`watermarks()` captures three monotonic commit points together. Each covers
+a prefix of complete commits. Their order is always **C ≤ Q ≤ I**.
+
+| Watermark | Guarantee through this CSN |
 | --- | --- |
-| **I** (ingested) | Decided batch and original result are durable in local WAL and published in memory; ack can return. |
+| **I** (committed) | The local WAL durably stores the batch and its original result. The writer publishes both in memory before it acknowledges the batch. |
 | **Q** (indexed) | One published index view accounts for every mutation and all older rows they hide. |
-| **C** (checkpointed) | Remote manifest covers this revision and the engine has installed it locally. |
+| **C** (checkpointed) | Remote manifest covers this CSN and the engine has installed it locally. |
 
 ```text
-Revisions:   0 ==================== C ==================== Q ============ I
+CSNs:        0 ==================== C ==================== Q ============ I
              |<--- Base (<= C) ---->|<-- Indexed Tail ---->|<-- Delta --->|
              |                      |       (C, Q]         |    (Q, I]    |
 
@@ -107,14 +111,23 @@ Queries:     |<=========== Indexed mode (pins Q) ==========>|
              |<========== Real-time mode (pins Q + delta through I) =====>|
 ```
 
-A Put establishes a full row and a Delete clears it. An Assign changes
+Three independent generations identify changes outside commit order.
+`ViewGeneration` advances when the engine publishes a new `ReadView`, including
+during indexing. `ManifestGeneration` can advance at the same C during
+compaction. `CatalogGeneration` tracks catalog changes such as table creation.
+
+A Put establishes a full row and a Delete clears it. A Patch changes
 specified columns of a live row at its existing location. The local WAL
 records these sparse effects at I. Immutable column tiles accompany Q and
 the real-time extension through I. Checkpoints consolidate changes through
 their cut. A manifest can retain a Base file and publish immutable Fixed
-and Dynamic column overrides at the original ordinals. Installation rebinds
-later assignments when rows move. Physical compaction at the same C
-incorporates persisted overrides and remaps later assignments.
+and Dynamic column patches at the original ordinals. The unit of replacement
+is one field in an 8,192-row Base block. A shard binds each block to the
+original data, a sparse replacement over the original data, or a complete
+Fixed block. An object can hold multiple blocks. Published views keep
+their object references until the last reader releases them. Installation rebinds
+later patches when rows move. Physical compaction at the same C
+incorporates persisted patches and remaps later patches.
 
 **Why three watermarks**:
 - Separating `I` from `Q` and `C` keeps write latency independent of indexing
@@ -155,6 +168,12 @@ directory artifacts, pruning statistics, deletions, and original results into
 one generation. JSON is restricted to small control metadata so pointers stay
 inspectable, while records, indexes, selections, Bloom filters, and results use
 binary formats. Object references pin immutable version, length, and digest.
+
+A same-`C` publication can change column storage while preserving Base
+file identities and row ordinals. This mode carries the exact directory
+forward without moving keys or pausing indexing. A physical rewrite
+publishes new PK locations with the relocated rows. See the
+[exact directory generation contract](write-path.md#exact-directory-generation-coverage).
 
 Queries pin one history, schema, generation, and required memory runs. Later
 checkpoints or drops never reclaim objects held by active readers. Garbage

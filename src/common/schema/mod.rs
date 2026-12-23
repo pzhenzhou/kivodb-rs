@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::common::config::SchemaLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 
 /// A stable, nonzero field identity within one table.
 pub type FieldId = u64;
@@ -140,7 +140,7 @@ pub(crate) fn limit(resource: &'static str, size: usize, max: usize) -> Result<(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Definition {
     pub format_version: u32,
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub name: String,
     pub definition_version: u64,
     pub schema_version: u64,
@@ -211,7 +211,7 @@ impl TableDef {
         &self.1
     }
 
-    pub fn identity(&self) -> &LogIdentity {
+    pub fn identity(&self) -> &TableHistory {
         &self.0.identity
     }
 
@@ -288,12 +288,12 @@ impl TableDef {
         )?;
         limit(
             "identity bytes",
-            def.identity.history_epoch.len(),
+            def.identity.history_id.len(),
             limits.max_definition_bytes,
         )?;
         limit("name bytes", def.name.len(), 63)?;
         if def.identity.table_id.is_empty()
-            || def.identity.history_epoch.is_empty()
+            || def.identity.history_id.is_empty()
             || def.name.is_empty()
             || def.definition_version == 0
             || def.schema_version == 0

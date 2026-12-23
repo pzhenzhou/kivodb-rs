@@ -19,11 +19,7 @@ fn local_workflow_restart_recover_and_append() {
     let records = fixtures();
     let receipt = append(&store, records.clone()).unwrap();
     assert_eq!(
-        (
-            receipt.first_revision,
-            receipt.last_revision,
-            receipt.record_count
-        ),
+        (receipt.first_csn, receipt.last_csn, receipt.record_count),
         (1, 3, 3)
     );
     assert_eq!(
@@ -49,7 +45,7 @@ fn local_workflow_restart_recover_and_append() {
     assert_eq!(reader.summary().unwrap().replayed_records, 3);
     assert!(reader.next().unwrap().is_none());
     let summary = store.finish_recovery(reader).unwrap();
-    assert_eq!(summary.recovered_revision, 3);
+    assert_eq!(summary.recovered_csn, 3);
     append(&store, vec![result_only(4, 2)]).unwrap();
     store.close().unwrap();
     // Arrow data remains owned by the caller after both store and reader close.
@@ -81,7 +77,7 @@ fn checkpoint_and_incomplete_recovery_gate() {
         store.recover(baseline(1)),
         Err(WalError::Conflict { .. })
     ));
-    assert_eq!(reader.next().unwrap().unwrap().revision, 2);
+    assert_eq!(reader.next().unwrap().unwrap().csn, 2);
     drop(reader);
     assert!(
         matches!(append(&store, vec![result_only(4, 2)]), Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryRequired { .. }))
@@ -124,13 +120,13 @@ fn lifecycle_identity_exclusion_and_reserved_operations() {
     ));
     // The length-prefixed mapping must distinguish identities with common text.
     for id in [
-        LogIdentity {
+        TableHistory {
             table_id: "ab".into(),
-            history_epoch: "c".into(),
+            history_id: "c".into(),
         },
-        LogIdentity {
+        TableHistory {
             table_id: "a".into(),
-            history_epoch: "bc".into(),
+            history_id: "bc".into(),
         },
     ] {
         store.create_history(id, definition(1)).unwrap();
@@ -144,7 +140,7 @@ fn lifecycle_identity_exclusion_and_reserved_operations() {
             })
             .unwrap()
             .reclaimed_through
-            .revision,
+            .csn,
         0
     );
     store.close().unwrap();
@@ -208,16 +204,16 @@ fn append_rejections_leave_revision_and_schema_unchanged() {
         }
     }
     let mut oversized = result_only(1, 1);
-    if let RecordBody::Data { operation_id, .. } = &mut oversized.body {
+    if let CommitBody::Data { operation_id, .. } = &mut oversized.body {
         *operation_id = "x".repeat(2048);
     }
     assert!(
         matches!(append(&store, vec![oversized]), Err(AppendError::Rejected { source }) if matches!(*source, WalError::ResourceExhausted { .. }))
     );
-    let new_schema = DecidedRecord {
-        revision: 1,
+    let new_schema = CommitRecord {
+        csn: 1,
         schema_version: 2,
-        body: RecordBody::Schema {
+        body: CommitBody::Schema {
             definition: definition(2),
         },
     };
@@ -274,7 +270,7 @@ fn independent_resource_limits_reject_without_persisting() {
             }
             "mutations" => rejection(append(&store, vec![fixtures().remove(0)]).unwrap_err()),
             _ => {
-                let other = LogIdentity {
+                let other = TableHistory {
                     table_id: "other".into(),
                     ..identity()
                 };

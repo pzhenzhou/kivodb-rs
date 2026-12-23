@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{Result, Table, checkpoint, config, create, model, oracle};
-use crate::api::{QueryRequest, QueryableTracker};
+use crate::api::{IndexTracker, QueryRequest};
 use crate::database::Database;
 use crate::write::publication_tests::Memory;
 
@@ -24,7 +24,7 @@ async fn static_columns_survive_mutations_checkpoint_and_reopen() -> Result<()> 
     for op in operations {
         let receipt = op.submit(&t)?.wait().await?;
         assert_eq!(receipt.original.affected_rows, 1);
-        t.await_queryable(receipt.revision()).await?;
+        t.await_indexed(receipt.commit_point()).await?;
     }
     for step in 0..3 {
         if step == 1 {

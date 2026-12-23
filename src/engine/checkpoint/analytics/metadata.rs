@@ -1,6 +1,7 @@
 //! Conservative file pruning metadata. All entry payloads use Arrow IPC.
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, StructArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 
@@ -28,22 +29,49 @@ pub(crate) fn statistics(
     batch.with_schema(schema).map_err(corrupt)
 }
 
-/// Replace statistics only for roots in the dense projection.
-pub(crate) fn refreshed(
+/// Include prior endpoints in the same typed comparison as new values.
+/// A missing endpoint stays unknown. Consumers mask null counts and nested
+/// bounds while a block replacement is active.
+pub(crate) fn widened(
     def: &TableDef,
     prior: &RecordBatch,
     rows: &RecordBatch,
     caps: ArtifactCaps,
 ) -> Result<RecordBatch, EngineError> {
-    let changed = collect(def, rows, caps, None, None)?;
-    let values = prior
-        .schema_ref()
+    let field = def
         .fields()
         .iter()
-        .zip(prior.columns())
-        .map(|(field, old)| changed.column_by_name(field.name()).unwrap_or(old).clone())
-        .collect();
-    RecordBatch::try_new(prior.schema(), values).map_err(corrupt)
+        .find(|f| f.name == *rows.schema_ref().field(0).name())
+        .ok_or_else(|| corrupt("patch statistics field"))?;
+    let mut values = prior.columns().to_vec();
+    let schema = prior.schema();
+    let column = rows.column(0);
+    if let Ok(i) = schema.index_of(&format!("max_bytes_{}", field.id)) {
+        let old = values[i]
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .value(0);
+        values[i] = Arc::new(UInt64Array::from(vec![
+            old.max(crate::storage::analytics::ceiling::maximum(column)),
+        ]));
+    }
+    if matches!(field.logical_type, LogicalType::Dynamic) {
+        let i = schema.index_of(dynamic::COLUMN).map_err(corrupt)?;
+        values[i] = arrow_array::new_null_array(values[i].data_type(), 1);
+    } else if let Ok(i) = schema.index_of(&format!("min_{}", field.id))
+        && values[i].is_valid(0)
+    {
+        let joined = arrow_select::concat::concat(&[
+            values[i].as_ref(),
+            values[i + 1].as_ref(),
+            column.as_ref(),
+        ])
+        .map_err(corrupt)?;
+        let sample = RecordBatch::try_new(rows.schema(), vec![joined]).map_err(corrupt)?;
+        let changed = collect(def, &sample, caps, None, None)?;
+        values[i] = changed.column(0).clone();
+        values[i + 1] = changed.column(1).clone();
+    }
+    RecordBatch::try_new(schema, values).map_err(corrupt)
 }
 
 fn collect(
@@ -337,7 +365,7 @@ mod tests {
             .map(|i| super::super::sort::Row {
                 cluster: vec![1],
                 primary: vec![i as u8],
-                revision: 1,
+                csn: 1,
                 mutation: i,
                 payload_row: i,
             })
@@ -382,9 +410,9 @@ mod statistics_tests {
         let spec:crate::catalog::TableSpec=serde_json::from_value(serde_json::json!({"name":"stats","columns":{"id":{"type":"uint64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"mode":"nested","nullable":true,"fields":{"s":{"type":"int64","nullable":true}}}})).unwrap();
         let definition = spec
             .compile(
-                crate::api::LogIdentity {
+                crate::api::TableHistory {
                     table_id: "t".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &Default::default(),
             )
@@ -482,7 +510,7 @@ mod statistics_tests {
             ),
             sparse: reference(ObjectKind::Sparse),
             blooms: Default::default(),
-            overrides: Default::default(),
+            patches: Default::default(),
             pk_covered: true,
             statistics: stats.clone(),
         };
@@ -526,9 +554,9 @@ mod statistics_tests {
         .unwrap();
         let definition = spec
             .compile(
-                crate::api::LogIdentity {
+                crate::api::TableHistory {
                     table_id: "t".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &Default::default(),
             )
@@ -648,9 +676,9 @@ mod statistics_tests {
         .unwrap();
         let definition = spec
             .compile(
-                crate::api::LogIdentity {
+                crate::api::TableHistory {
                     table_id: "t".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &limits,
             )

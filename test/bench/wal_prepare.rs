@@ -83,14 +83,14 @@ const LARGE: Workload = Workload {
     key_bytes: 128,
 };
 
-fn identity(workload: Workload) -> LogIdentity {
-    LogIdentity {
+fn identity(workload: Workload) -> TableHistory {
+    TableHistory {
         table_id: workload.name.into(),
-        history_epoch: "profile-history".into(),
+        history_id: "profile-history".into(),
     }
 }
 
-fn record(workload: Workload) -> Result<DecidedRecord, BenchError> {
+fn record(workload: Workload) -> Result<CommitRecord, BenchError> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::UInt64, false),
         Field::new("value", DataType::Binary, false),
@@ -116,16 +116,16 @@ fn record(workload: Workload) -> Result<DecidedRecord, BenchError> {
             }
         })
         .collect();
-    Ok(DecidedRecord {
-        revision: 1,
+    Ok(CommitRecord {
+        csn: 1,
         schema_version: 1,
-        body: RecordBody::Data {
+        body: CommitBody::Data {
             operation_id: "profile-1".into(),
             effect_digest: None,
             request_digest: [1; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,
-                revision: 1,
+                csn: 1,
                 observed_checkpoint: 0,
                 affected_rows: workload.rows as u64,
             },
@@ -136,10 +136,10 @@ fn record(workload: Workload) -> Result<DecidedRecord, BenchError> {
 }
 
 fn split(
-    record: DecidedRecord,
-    identity: LogIdentity,
+    record: CommitRecord,
+    identity: TableHistory,
 ) -> Result<(codec::DataInput, OperationResult), BenchError> {
-    let RecordBody::Data {
+    let CommitBody::Data {
         operation_id,
         request_digest,
         effect_digest,
@@ -251,17 +251,17 @@ fn append_samples(
 ) -> Result<Vec<Duration>, BenchError> {
     let fixture = record(workload)?;
     let mut samples = Vec::with_capacity(count);
-    for revision in start_revision..start_revision + count as u64 {
+    for csn in start_revision..start_revision + count as u64 {
         let mut record = fixture.clone();
-        record.revision = revision;
-        if let RecordBody::Data {
+        record.csn = csn;
+        if let CommitBody::Data {
             operation_id,
             result,
             ..
         } = &mut record.body
         {
-            *operation_id = format!("profile-{revision}");
-            result.revision = revision;
+            *operation_id = format!("profile-{csn}");
+            result.csn = csn;
         }
         let group = AppendGroup {
             identity: identity(workload),
@@ -432,7 +432,7 @@ async fn executor_samples(
     let mut end_to_end = Vec::with_capacity(count);
     let fixture = record(workload)?;
     let window = Instant::now();
-    let mut revision = first;
+    let mut csn = first;
     while end_to_end.len() < count
         || stop
             .as_ref()
@@ -442,15 +442,15 @@ async fn executor_samples(
             return Err("mixed measurement exceeded its bounded window".into());
         }
         let mut record = fixture.clone();
-        record.revision = revision;
-        if let RecordBody::Data {
+        record.csn = csn;
+        if let CommitBody::Data {
             operation_id,
             result,
             ..
         } = &mut record.body
         {
-            *operation_id = format!("profile-{revision}");
-            result.revision = revision;
+            *operation_id = format!("profile-{csn}");
+            result.csn = csn;
         }
         let start = Instant::now();
         let result = executor
@@ -462,7 +462,7 @@ async fn executor_samples(
             .await?;
         end_to_end.push(start.elapsed());
         reports.push(result);
-        revision += 1;
+        csn += 1;
     }
     let count = reports.len();
     let elapsed = window.elapsed().as_secs_f64();
@@ -524,7 +524,7 @@ fn profile_matrix() -> Result<(), BenchError> {
                         ..Default::default()
                     };
                     let store = Arc::new(WalStore::initialize(config, "matrix".into())?);
-                    let identities: Vec<_> = (0..tables).map(|i| LogIdentity { table_id: format!("table-{i}"), history_epoch: "matrix".into() }).collect();
+                    let identities: Vec<_> = (0..tables).map(|i| TableHistory { table_id: format!("table-{i}"), history_id: "matrix".into() }).collect();
                     for id in &identities { store.create_history(id.clone(), SchemaDefinition { format_version: 1, definition: serde_json::json!({"profile":true}) })?; }
                     let executor = WalExecutor::new(store.clone(), &common::config::WriteConfig { wal_workers: slots, ..Default::default() })?;
                     let barrier = Arc::new(tokio::sync::Barrier::new(tables + 1));
@@ -536,13 +536,13 @@ fn profile_matrix() -> Result<(), BenchError> {
                             let workload = if mixed && index % 4 == 0 { Workload { name: "medium", rows: 512, key_bytes: 128 } } else { SMALL };
                             let fixture = record(workload)?;
                             let mut timings = Vec::new();
-                            for revision in 1..=36 {
-                                if revision == 5 { barrier.wait().await; }
-                                let mut record = fixture.clone(); record.revision = revision;
-                                if let RecordBody::Data { operation_id, result, .. } = &mut record.body { *operation_id = format!("op-{revision}"); result.revision = revision; }
+                            for csn in 1..=36 {
+                                if csn == 5 { barrier.wait().await; }
+                                let mut record = fixture.clone(); record.csn = csn;
+                                if let CommitBody::Data { operation_id, result, .. } = &mut record.body { *operation_id = format!("op-{csn}"); result.csn = csn; }
                                 let start = Instant::now();
                                 let receipt = executor.submit(AppendGroup { identity: id.clone(), records: vec![record] })?.wait().await?;
-                                if revision > 4 { timings.push((start.elapsed(), receipt)); }
+                                if csn > 4 { timings.push((start.elapsed(), receipt)); }
                             }
                             Ok::<_, BenchError>(timings)
                         });

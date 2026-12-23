@@ -4,6 +4,7 @@
 //! availability, then reject it with Unsupported before write admission.
 
 use crate::domain::error;
+#[path = "pending_write.rs"]
 mod ticket;
 mod tracking;
 
@@ -14,20 +15,20 @@ use std::time::Duration;
 use arrow_array::{ArrayRef, RecordBatch};
 
 pub use self::error::{EngineError, RemotePhase, ResourceRejection, RetryClass, UnknownCause};
-pub use self::ticket::PutTicket;
+pub use self::ticket::PendingWrite;
 pub use self::tracking::{
-    CheckpointPhase, CheckpointTracker, CloseReport, HealthSnapshot, OperationResolution,
-    OperationState, OperationTracker, Progress, QueryableTracker, RetainedResult, ServiceLifecycle,
-    UnresolvedPublication,
+    CheckpointPhase, CheckpointTracker, CloseReport, HealthSnapshot, IndexTracker,
+    OperationResolution, OperationState, OperationTracker, RetainedResult, ServiceLifecycle,
+    UnresolvedPublication, Watermarks,
 };
-pub use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
+pub use crate::common::identity::{CommitPoint, CommitSeq, OperationId, TableHistory};
 pub use crate::domain::record::OperationResult;
 pub use crate::query::{QueryCursor, QueryErrorCounts, QueryId, QueryInfo, QueryState, ReadSample};
 
 /// The visibility boundary of one query. One query has one mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Visibility {
-    /// Data through Q. Callers await queryability of a returned revision first.
+    /// Data through Q. Use `await_indexed` to wait for a required commit point.
     Indexed,
     /// Data through I at capture time, including the unindexed (Q, I] delta.
     #[default]
@@ -140,26 +141,23 @@ impl Update {
     }
 }
 
-/// Completion observer shared by all native writes.
-pub type WriteTicket = PutTicket;
-
 /// The original result, observable only after durable WAL and publication at I.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitResult {
     /// Immutable table/history that accepted the operation.
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     /// Original identity; retries resolve it instead of submitting another Put.
     pub operation: OperationId,
-    /// Original revision, status, affected rows, and observed checkpoint.
+    /// Original CSN, status, affected rows, and observed checkpoint.
     pub original: OperationResult,
 }
 
 impl CommitResult {
-    /// Same-history target for a queryability or checkpoint barrier.
-    pub fn revision(&self) -> RevisionToken {
-        RevisionToken {
-            identity: self.identity.clone(),
-            revision: self.original.revision,
+    /// Target for `await_indexed` and `await_checkpointed` in this history.
+    pub fn commit_point(&self) -> CommitPoint {
+        CommitPoint {
+            history: self.identity.clone(),
+            csn: self.original.csn,
         }
     }
 }
@@ -170,32 +168,34 @@ pub trait Writer: Send + Sync {
     ///
     /// Failure rejects this call immediately. Success means acceptance only,
     /// not durability. The service retains accepted buffers and work until actual completion.
-    fn try_submit_put(&self, input: Put) -> Result<PutTicket, EngineError>;
+    fn try_submit_put(&self, input: Put) -> Result<PendingWrite, EngineError>;
 
     /// Wait up to `input.timeout` (or `write.admission_timeout`) for write memory
-    /// credits, then accept atomically and return a completion ticket.
+    /// credits, then accept atomically and return a `PendingWrite`.
     ///
     /// Timing out returns `EngineError::AdmissionTimeout` with zero WAL writes
     /// and no assigned operation identity.
-    fn submit_put(&self, input: Put)
-    -> impl Future<Output = Result<PutTicket, EngineError>> + Send;
+    fn submit_put(
+        &self,
+        input: Put,
+    ) -> impl Future<Output = Result<PendingWrite, EngineError>> + Send;
 
     /// Submit when first polled, then await durable WAL and publication at I.
     ///
     /// An unpolled future has not accepted work. After acceptance, dropping it
     /// stops observation only and can lose the caller's local operation ID.
-    /// Use `submit_put` and retain its ticket for cancelable or retryable calls.
+    /// Use `submit_put` and retain the returned `PendingWrite` for cancelable or retryable calls.
     fn put(&self, input: Put) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
         async move { self.submit_put(input).await?.wait().await }
     }
 
     /// Accept one keyed delete synchronously without waiting for write credits.
-    fn try_submit_delete(&self, input: Delete) -> Result<WriteTicket, EngineError>;
+    fn try_submit_delete(&self, input: Delete) -> Result<PendingWrite, EngineError>;
     /// Wait for write memory credits, then accept one keyed delete.
     fn submit_delete(
         &self,
         input: Delete,
-    ) -> impl Future<Output = Result<WriteTicket, EngineError>> + Send;
+    ) -> impl Future<Output = Result<PendingWrite, EngineError>> + Send;
     /// Wait for the original result of this keyed delete.
     fn delete(
         &self,
@@ -204,12 +204,12 @@ pub trait Writer: Send + Sync {
         async move { self.submit_delete(input).await?.wait().await }
     }
     /// Accept one partial update synchronously without waiting for write credits.
-    fn try_submit_update(&self, input: Update) -> Result<WriteTicket, EngineError>;
+    fn try_submit_update(&self, input: Update) -> Result<PendingWrite, EngineError>;
     /// Wait for write memory credits, then accept one atomic batch of replacements.
     fn submit_update(
         &self,
         input: Update,
-    ) -> impl Future<Output = Result<WriteTicket, EngineError>> + Send;
+    ) -> impl Future<Output = Result<PendingWrite, EngineError>> + Send;
     /// Wait for the original result of this partial update.
     fn update(
         &self,
@@ -246,7 +246,7 @@ pub trait RecordCursor: Send {
 /// One immutable table history. Implementations must never rebind after DROP.
 /// This composes capabilities without prescribing Catalog construction.
 pub trait TableHandle:
-    Writer + Reader + OperationTracker + QueryableTracker + CheckpointTracker
+    Writer + Reader + OperationTracker + IndexTracker + CheckpointTracker
 {
-    fn identity(&self) -> &LogIdentity;
+    fn identity(&self) -> &TableHistory;
 }

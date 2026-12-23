@@ -74,7 +74,7 @@ fn snapshot() -> zonemap::Snapshot {
                         ),
                         sparse: object("sparse", ObjectKind::Sparse),
                         blooms: BTreeMap::new(),
-                        overrides: Default::default(),
+                        patches: Default::default(),
                         pk_covered: true,
                         statistics: RecordBatch::try_new(
                             statistics.clone(),
@@ -263,7 +263,7 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
     use datafusion::scalar::ScalarValue;
 
     use super::LoadedBlooms;
-    use crate::api::LogIdentity;
+    use crate::api::TableHistory;
     use crate::catalog::TableSpec;
     use crate::domain::key::KeyCodec;
     use crate::format::zonemap::bloom::{self, Bloom};
@@ -272,9 +272,9 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({"name":"membership", "columns":{"id":{"type":"int64"}}, "keys":{"pk":["id"]},"primary_key":"pk", "value":{"nullable":true}})).unwrap();
     let definition = Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &Default::default(),
         )

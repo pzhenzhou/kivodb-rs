@@ -14,7 +14,7 @@ use parquet_variant_compute as variant_compute;
 use serde_json::{Value, json};
 
 use super::drain;
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::common::config::DynamicLimits;
 use crate::domain::error::EngineError;
@@ -100,8 +100,8 @@ async fn put(
     table: &WriteTable,
     ids: Vec<i64>,
     values: ArrayRef,
-) -> crate::common::identity::RevisionToken {
-    put_result(table, ids, values).await.revision()
+) -> crate::common::identity::CommitPoint {
+    put_result(table, ids, values).await.commit_point()
 }
 
 async fn put_result(
@@ -154,7 +154,7 @@ async fn t19_states_match_on_base_tail_and_increment() {
         }
         let token = put(&table, (0..model.len() as i64).collect(), input.clone()).await;
         if source != "increment" {
-            table.await_queryable(token.clone()).await.unwrap();
+            table.await_indexed(token.clone()).await.unwrap();
         }
         if source == "base" {
             checkpoint(&table).await;
@@ -162,15 +162,15 @@ async fn t19_states_match_on_base_tail_and_increment() {
         let view = table.read_view().unwrap();
         match source {
             "base" => {
-                assert_eq!(view.checkpoint(), token.revision);
+                assert_eq!(view.checkpoint_csn(), token.csn);
                 assert_eq!(view.tail().records().count(), 0);
             }
             "tail" => {
-                assert_eq!(view.checkpoint(), 0);
+                assert_eq!(view.checkpoint_csn(), 0);
                 assert_eq!(view.tail().records().count(), 1);
             }
             _ => {
-                assert!(table.progress().unwrap().queryable().revision < token.revision);
+                assert!(table.watermarks().unwrap().indexed().csn < token.csn);
             }
         }
         drop(view);
@@ -249,7 +249,7 @@ async fn t19_states_match_on_base_tail_and_increment() {
         if source == "increment" {
             table.inner.publication.lock().unwrap().index.pause = None;
             table.inner.service.index_lane.request(&table.inner);
-            table.await_queryable(token).await.unwrap();
+            table.await_indexed(token).await.unwrap();
         }
         db.close().await.unwrap();
     }
@@ -365,7 +365,7 @@ async fn t20_scalar_conversion_matrix_matches_decoded_model() {
             storage::convert_dynamic(&field, input, &DynamicLimits::default()).unwrap();
         let start = index as i64 * 2;
         let token = put(&table, vec![start, start + 1], encoded.clone()).await;
-        table.await_queryable(token).await.unwrap();
+        table.await_indexed(token).await.unwrap();
         for row in 0..input.len() {
             let value = variant_at(&encoded, row);
             for (target, data_type) in &targets {
@@ -465,8 +465,8 @@ async fn t21_filters_aggregates_having_and_time_range_match_model() {
         })
         .await
         .unwrap()
-        .revision();
-    table.await_queryable(token).await.unwrap();
+        .commit_point();
+    table.await_indexed(token).await.unwrap();
     checkpoint(&table).await;
     let selected: Vec<_> = model
         .iter()
@@ -531,7 +531,7 @@ async fn t22_whole_values_nested_results_and_json_preserve_logical_values() {
     ];
     let input = encoded_json(&model);
     let token = put(&table, (0..model.len() as i64).collect(), input.clone()).await;
-    table.await_queryable(token).await.unwrap();
+    table.await_indexed(token).await.unwrap();
     checkpoint(&table).await;
     let batches=run(&table,"SELECT value, variant_get(value, '$'), variant_to_json(value), variant_get(value, '$.nested'), variant_to_json(variant_get(value, '$.nested')) FROM whole ORDER BY id").await.unwrap();
     let mut row = 0;
@@ -647,7 +647,7 @@ pub(in crate::write) async fn shredded_lifecycle<
     ];
     let input = encoded_json(&model);
     let original = put_result(&table, (0..model.len() as i64).collect(), input.clone()).await;
-    table.await_queryable(original.revision()).await.unwrap();
+    table.await_indexed(original.commit_point()).await.unwrap();
     async fn verify(table: &WriteTable, input: &ArrayRef) {
         let sql = "SELECT value, try_variant_get(value, '$.device.id', 'BIGINT'), variant_get(value, '$[''a..*''][0]', 'BIGINT') FROM devices ORDER BY id";
         let result = run(table, sql).await.unwrap();
@@ -703,8 +703,8 @@ pub(in crate::write) async fn shredded_lifecycle<
     model[5] = Some(json!({"device":{"id":"7","os":"ios"}}));
     model[7] = Some(json!({"device":{"id":"8"},"a..*":[4]}));
     let input = encoded_json(&model);
-    let revision = put(&table, vec![5, 6, 7], input.slice(5, 3)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, vec![5, 6, 7], input.slice(5, 3)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     verify(&table, &input).await;
     compact(&table).await;
@@ -721,8 +721,8 @@ pub(in crate::write) async fn shredded_lifecycle<
         matches!(table.resolve_operation(original.operation.clone()).await.unwrap().state, OperationState::Committed(record) if record.result == original)
     );
     verify(&table, &input).await;
-    let revision = put(&table, vec![5, 6, 7], input.slice(5, 3)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, vec![5, 6, 7], input.slice(5, 3)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     compact(&table).await;
     verify(&table, &input).await;
@@ -767,7 +767,7 @@ async fn dynamic_path_scan_matches_full_scan_and_selects_files_and_columns() {
     ];
     let values = scores.map(|score| Some(json!({"score":score,"unrelated":"x".repeat(4096)})));
     let rev = put(&table, (0..6).collect(), encoded_json(&values)).await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
     let files = table
         .read_view()
@@ -844,7 +844,7 @@ async fn dynamic_path_scan_matches_full_scan_and_selects_files_and_columns() {
         encoded_json(&[Some(json!({"score":5000000099i64}))]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     for query in [
         "SELECT variant_get(value,'$.score','BIGINT') FROM scores WHERE id=5",
         "SELECT id FROM scores WHERE variant_get(value,'$.score','BIGINT')=5000000099 LIMIT 1",
@@ -883,7 +883,7 @@ async fn dynamic_block_filter_skips_payload_bytes_in_one_file() {
         let ids: Vec<_> = (start..start + 256).collect();
         let values=ids.iter().map(|id| Some(json!({"score":5000000000i64+id,"payload":format!("{:016x}",(*id as u64).wrapping_mul(0x9e3779b97f4a7c15)).repeat(8)}))).collect::<Vec<_>>();
         let rev = put(&table, ids, encoded_json(&values)).await;
-        table.await_queryable(rev).await.unwrap();
+        table.await_indexed(rev).await.unwrap();
     }
     checkpoint(&table).await;
     let trace = crate::query::path_probe::Trace::new(table.identity());
@@ -940,7 +940,7 @@ async fn shredded_double_comparison_preserves_both_signed_zeros() {
         Some(json!({})),
     ]);
     let r = put_result(&table, vec![1, 2, 3, 4], input).await;
-    table.await_queryable(r.revision()).await.unwrap();
+    table.await_indexed(r.commit_point()).await.unwrap();
     for published in [false, true] {
         if published {
             checkpoint(&table).await;
@@ -979,7 +979,7 @@ async fn nullif_requires_typed_dynamic_operands() {
             })
             .await
             .unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
     }
     for sql in [
         "SELECT NULLIF(a.value,b.value) IS NULL FROM events a CROSS JOIN events b WHERE a.id=1 AND b.id=2",
@@ -1036,7 +1036,7 @@ async fn correctness_dynamic_consumers_and_derived_fields() {
             })
             .await
             .unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
     }
     checkpoint(&table).await;
     let before = objects.ranges.lock().unwrap().requests.len();
@@ -1123,3 +1123,6 @@ mod exact_demand;
 
 #[path = "dynamic_extract_tests.rs"]
 mod extract_tests;
+
+#[path = "../cache/resolved_block_tests.rs"]
+mod resolved_block_tests;

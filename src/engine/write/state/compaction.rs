@@ -6,14 +6,21 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::checkpoint_state::{CheckpointState, CheckpointTicket};
+use super::checkpoint_state::{CheckpointState, PendingCheckpointBuild};
 use super::proposal::Bundle;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejections};
-use crate::checkpoint::compaction::{Readers, select};
+use crate::checkpoint::compaction::{AttemptStage, Readers, select};
+#[path = "compaction_lifecycle.rs"]
+mod lifecycle;
+#[path = "compaction_ordinal.rs"]
+mod ordinal;
+pub use lifecycle::Lifecycle;
+pub(in crate::write) use ordinal::Batch;
+
 use crate::common::config::CompactionConfig;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::resources::Lease;
 
@@ -74,6 +81,7 @@ pub struct Sample {
     pub rejections: Rejections,
     /// Number of completed selection checks.
     pub checks: u64,
+    pub lifecycle: Lifecycle,
     /// Number of explicit no-benefit resets.
     pub reset_rounds: u64,
     /// Generation of the loaded compaction catalog.
@@ -142,6 +150,8 @@ pub(crate) struct State {
     catalog: Option<Arc<Catalog>>,
     catalog_failure: Option<EngineError>,
     candidate: Option<Arc<Candidate>>,
+    ordinal: Option<Arc<Batch>>,
+    ordinal_retry: Option<(Generation, usize)>,
     enabled: Option<bool>,
     records: Vec<Record>,
     bytes: u64,
@@ -161,6 +171,7 @@ pub(crate) struct State {
     dead_rounds: usize,
     rejections: Rejections,
     checks: u64,
+    lifecycle: Lifecycle,
     resets: u64,
     max_fanout: usize,
     capacity_conflict: bool,
@@ -177,6 +188,8 @@ impl Default for State {
             catalog: None,
             catalog_failure: None,
             candidate: None,
+            ordinal: None,
+            ordinal_retry: None,
             enabled: None,
             records: Vec::new(),
             bytes: 0,
@@ -196,6 +209,7 @@ impl Default for State {
             dead_rounds: 0,
             rejections: Rejections::default(),
             checks: 0,
+            lifecycle: Lifecycle::default(),
             resets: 0,
             max_fanout: 0,
             capacity_conflict: false,
@@ -252,7 +266,21 @@ impl State {
         error: Option<&EngineError>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        // A queued job yielded before opening its inputs. No construction
+        // I/O was issued. Keep demand eligible without consuming a retry.
+        if error.is_none() && (self.candidate.is_some() || self.ordinal.is_some()) {
+            self.dirty = true;
+            self.exhausted = None;
+            self.candidate = None;
+            self.ordinal = None;
+            return self.settle_io(config, Some(0));
+        }
+        if self.ordinal.take().is_some() {
+            self.dirty = true;
+            return self.settle_io(config, None);
+        }
         if let Some(error) = error {
+            self.lifecycle.reject(AttemptStage::Admission, error);
             self.failure = match error {
                 EngineError::CompactionNoBenefit => match &self.candidate {
                     Some(candidate) => LastFailure::NoBenefit(candidate.identity.clone()),
@@ -266,15 +294,126 @@ impl State {
         Ok(())
     }
 
+    pub(in crate::write) fn abandon_ready(&mut self) {
+        if self.ordinal.is_some() {
+            return;
+        }
+        self.lifecycle
+            .reject(AttemptStage::Publication, &EngineError::Cancelled);
+    }
+
+    pub(in crate::write) fn release_pause(&mut self, elapsed: Duration) {
+        self.lifecycle.released(elapsed);
+    }
+
+    pub(in crate::write) fn record_job(&mut self, report: &checkpoint::LocalReady, queue_us: u64) {
+        let (inputs, reason) = if let Some(batch) = &self.ordinal {
+            (&batch.inputs, "OrdinalMaintenance")
+        } else if let Some(c) = &self.candidate {
+            (
+                &c.inputs,
+                match c.reason {
+                    Reason::Overlap => "Overlap",
+                    Reason::SmallFiles => "SmallFiles",
+                    Reason::DeadRows => "DeadRows",
+                },
+            )
+        } else {
+            return;
+        };
+        let evidence = report.compaction.as_ref();
+        self.lifecycle.push(lifecycle::Job {
+            publication: report.publication.clone().unwrap_or_default(),
+            reason,
+            queue_us,
+            input_rows: inputs.iter().map(|file| file.rows()).sum(),
+            output_rows: inputs
+                .iter()
+                .map(|file| {
+                    if evidence.is_some() {
+                        file.live()
+                    } else {
+                        file.rows()
+                    }
+                })
+                .sum(),
+            live_overlap: evidence.is_some_and(|e| e.live_overlap.is_some()),
+            read_gain: evidence.map_or(0., |e| e.read_gain),
+            ..Default::default()
+        });
+    }
+
+    pub(in crate::write) fn record_freeze(&mut self, id: &str, classes: [u64; 5]) {
+        if let Some(job) = self.lifecycle.current(id) {
+            job.upload_attempt_bytes[..5].copy_from_slice(&classes);
+        }
+    }
+
+    pub(in crate::write) fn record_manifest(&mut self, id: &str, attempts: u64) {
+        if let Some(job) = self.lifecycle.current(id) {
+            job.upload_attempt_bytes[5] += attempts;
+        }
+    }
+
+    pub(in crate::write) fn reconcile(
+        &mut self,
+        id: &str,
+        stats: &crate::storage::analytics::file_write::UploadStats,
+        manifest: u64,
+        start: [u64; 3],
+    ) -> Result<(), EngineError> {
+        let input = self
+            .candidate
+            .as_ref()
+            .map(|c| c.input_bytes)
+            .or_else(|| self.ordinal.as_ref().map(|o| o.input_bytes))
+            .ok_or_else(crate::write::failed)?;
+        let charged = [
+            input,
+            stats.read_bytes,
+            stats.attempt_bytes,
+            stats.attempts_by_class[0],
+            stats.attempts_by_class[1],
+            manifest,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+        if charged > self.in_flight_io {
+            return Err(EngineError::ResourceExhausted {
+                resource: "compaction settlement before CAS",
+            });
+        }
+        if let Some(job) = self.lifecycle.current(id) {
+            job.start = start;
+        }
+        Ok(())
+    }
+
+    pub(in crate::write) fn record_switch(&mut self, id: &str, times: [u64; 3]) {
+        if let Some(job) = self.lifecycle.current(id) {
+            [job.remap_us, job.cas_us, job.switch_us] =
+                std::array::from_fn(|i| times[i].saturating_sub(job.start[i]));
+            job.installed = true;
+        }
+    }
+
     pub(in crate::write) fn finish_active(
         &mut self,
-        error: Option<&EngineError>,
+        stage: AttemptStage,
+        outcome: Result<&checkpoint::LocalReady, &EngineError>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        if self.ordinal.is_some() {
+            return self.finish_ordinal(outcome, config);
+        }
         let Some(candidate) = self.candidate.clone() else {
             return Ok(());
         };
-        self.finish(&candidate, error, config)
+        match outcome {
+            Ok(report) => self.lifecycle.built(report),
+            Err(error) => self.lifecycle.reject(stage, error),
+        }
+        self.finish(&candidate, outcome.err(), config)
     }
 
     pub(in crate::write) fn catalog_for(
@@ -346,7 +485,7 @@ impl State {
             .collect();
         Ok(Admission {
             threshold,
-            quiet: now.duration_since(self.last_flush) >= config.quiet_after,
+            quiet: self.quiet(config, now),
             serve_dead: self.dead_rounds >= DEAD_WAIT_ROUNDS,
             moved_rows: self.budget_limits(config).rows,
             settings,
@@ -363,18 +502,30 @@ impl State {
         retry_attempts: usize,
         account: &Accounting,
     ) -> Result<(), EngineError> {
+        if self
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.generation != catalog_generation)
+        {
+            return Err(EngineError::Conflict {
+                reason: "catalog advanced during selection".into(),
+            });
+        }
         self.dirty = false;
         self.exhausted = (selected.candidate.is_none()
             && !self.records.iter().any(|r| {
                 !r.no_benefit && r.attempts < config.max_attempts && r.retry_at > Instant::now()
             }))
         .then_some((
-            catalog_generation,
+            self.catalog
+                .as_ref()
+                .map_or(catalog_generation, |c| c.layout),
             threshold,
-            self.last_flush.elapsed() >= config.quiet_after,
+            selected.quiet,
         ));
         self.failure = LastFailure::None;
         self.checks += 1;
+        self.lifecycle.check(selected);
         self.max_fanout = selected.max_fanout;
         self.rejections = selected.rejections;
         self.capacity_conflict = selected.capacity_conflict;
@@ -401,12 +552,16 @@ impl State {
                 self.dead_rounds = 0;
             }
             // Reserve a conservative per-job window charge before admitting work.
-            let charge = candidate.input_bytes.saturating_add(
-                config
-                    .target_bytes
-                    .saturating_mul(candidate.inputs.len() as u64)
-                    .saturating_mul(retry_attempts as u64 + 1),
-            );
+            let output = config
+                .target_bytes
+                .saturating_mul(candidate.inputs.len() as u64);
+            let uploads = output
+                .saturating_add(candidate.relocation_bytes)
+                .saturating_add(candidate.metadata_bytes);
+            let charge = candidate
+                .input_bytes
+                .saturating_add(output)
+                .saturating_add(uploads.saturating_mul(retry_attempts as u64 + 1));
             if self
                 .io_bytes
                 .saturating_add(self.in_flight_io)
@@ -431,22 +586,33 @@ impl State {
         uploaded: Option<u64>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
-        if !flushed {
+        if !flushed && let Some(bytes) = uploaded {
+            self.lifecycle.installed();
             let input = self
                 .candidate
                 .as_ref()
                 .map_or(0, |candidate| candidate.input_bytes);
-            let consumed = uploaded.map(|bytes| bytes.saturating_add(input));
-            self.settle_io(config, consumed)?;
+            self.settle_io(config, Some(bytes.saturating_add(input)))?;
             self.candidate = None;
-        }
-        if flushed {
-            self.last_flush = Instant::now();
-            self.dirty = true;
         }
         match catalog {
             Some(Ok(catalog)) => {
-                self.invalidate(catalog, config);
+                let retired = !self.invalidate(catalog, config).is_empty();
+                if self
+                    .catalog
+                    .as_ref()
+                    .is_none_or(|old| old.layout != catalog.layout)
+                {
+                    if flushed {
+                        self.last_flush = Instant::now();
+                    }
+                    self.dirty = catalog.due(config, self.threshold(config, Instant::now()));
+                    self.exhausted = None;
+                } else if retired {
+                    self.dirty = true;
+                }
+                self.ordinal_retry = None;
+                self.dirty |= catalog.ordinal_due;
                 self.catalog_failure = None;
                 self.catalog = Some(catalog.clone());
             }
@@ -464,25 +630,34 @@ impl State {
         &mut self,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        if self.ordinal.take().is_some() {
+            self.dirty = true;
+        }
+        if self.candidate.is_some() {
+            self.abandon_ready();
+        }
         self.settle_io(config, None)?;
         self.candidate = None;
         Ok(())
     }
 
     pub(in crate::write) fn periodic_due(&self, config: &CompactionConfig) -> bool {
-        let now = Instant::now();
-        self.catalog.as_ref().is_none_or(|catalog| {
-            self.exhausted
-                != Some((
-                    catalog.generation,
-                    self.threshold(config, now),
-                    now.duration_since(self.last_flush) >= config.quiet_after,
-                ))
-        })
+        self.ordinal_retry
+            .is_some_and(|(_, attempts)| attempts < config.max_attempts)
+            || self.physical_due(config)
     }
 
-    pub(in crate::write) fn urgent(&self, config: &CompactionConfig) -> bool {
-        self.max_fanout >= config.warn_fanout || self.dead_rounds >= DEAD_WAIT_ROUNDS
+    pub(in crate::write) fn physical_due(&self, config: &CompactionConfig) -> bool {
+        let now = Instant::now();
+        let threshold = self.threshold(config, now);
+        self.catalog.as_ref().is_none_or(|catalog| {
+            catalog.due(config, threshold)
+                && self.exhausted.is_none_or(|(layout, checked, quiet)| {
+                    layout != catalog.layout
+                        || threshold != checked
+                        || quiet != self.quiet(config, now)
+                })
+        })
     }
 
     pub(in crate::write) fn is_dirty(&self) -> bool {
@@ -497,8 +672,16 @@ impl State {
         self.enabled = Some(enabled);
     }
 
-    pub(in crate::write) fn sample(&self, config: &CompactionConfig) -> Sample {
-        Sample {
+    pub(in crate::write) fn sample(
+        &self,
+        config: &CompactionConfig,
+    ) -> Result<(Sample, bool), EngineError> {
+        let (busy, builds) = self
+            .work
+            .lock()
+            .map_err(|_| crate::write::failed())?
+            .activity();
+        let sample = Sample {
             enabled: self.enabled(config),
             paused: self.pause,
             paused_for: self.paused_at.map_or(Duration::ZERO, |at| at.elapsed()),
@@ -522,6 +705,7 @@ impl State {
                 .map_or(0, |candidate| candidate.estimated.len()),
             rejections: self.rejections,
             checks: self.checks,
+            lifecycle: self.lifecycle.snapshot(builds),
             reset_rounds: self.resets,
             catalog_generation: self.catalog.as_ref().map(|catalog| catalog.generation.0),
             catalog_bytes: self.catalog.as_ref().map_or(0, |catalog| catalog.bytes),
@@ -529,7 +713,8 @@ impl State {
             recovery: self.pause.map(|_| {
                 "resume after capacity/layout change; explicit reset_no_benefit starts a new bounded round"
             }),
-        }
+        };
+        Ok((sample, busy))
     }
 
     pub(in crate::write) fn commit_limits(&self, config: &CompactionConfig) -> CommitLimits {
@@ -537,7 +722,16 @@ impl State {
         if let Some([rows, pages, bytes]) = self.commit_override {
             return CommitLimits { rows, pages, bytes };
         }
-        self.budget_limits(config)
+        let mut limits = self.budget_limits(config);
+        let input = self
+            .candidate
+            .as_ref()
+            .map(|c| c.input_bytes)
+            .or_else(|| self.ordinal.as_ref().map(|o| o.input_bytes));
+        if let Some(input) = input {
+            limits.bytes = limits.bytes.min(self.in_flight_io.saturating_sub(input));
+        }
+        limits
     }
 
     #[cfg(test)]
@@ -578,6 +772,7 @@ impl State {
             });
         }
         self.pause = None;
+        self.ordinal_retry = None;
         self.paused_at = None;
         self.catalog_failure = None;
         self.dirty = true;
@@ -681,6 +876,9 @@ impl State {
     }
 
     pub(in crate::write) fn commit_start(&mut self, now: Instant) {
+        if self.ordinal.is_some() {
+            return;
+        }
         self.commit_started = Some(now);
         self.unknown_started = None;
         self.commit_window = Duration::ZERO;
@@ -707,8 +905,12 @@ impl State {
         }
     }
 
+    fn quiet(&self, config: &CompactionConfig, now: Instant) -> bool {
+        now.duration_since(self.last_flush) >= config.quiet_after
+    }
+
     fn threshold(&self, config: &CompactionConfig, now: Instant) -> usize {
-        if now.duration_since(self.last_flush) >= config.quiet_after {
+        if self.quiet(config, now) {
             config.quiet_fan_in
         } else {
             config.fan_in
@@ -735,6 +937,7 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     fn charge_io(
         &mut self,
         bytes: u64,
@@ -752,6 +955,11 @@ impl State {
                 resource: "compaction rolling IO budget",
             });
         }
+        self.record_io(bytes, now);
+        Ok(())
+    }
+
+    fn record_io(&mut self, bytes: u64, now: Instant) {
         self.io_bytes += bytes;
         // Coalesce at the newer timestamp when the bounded accounting ring fills.
         if self.io.len() == 1024 {
@@ -761,13 +969,10 @@ impl State {
         } else {
             self.io.push_back(IoCharge { at: now, bytes });
         }
-        Ok(())
     }
 
     /// Moves the in-flight reservation into the window. `consumed` is what a
-    /// published job actually read and uploaded; the window records it, at
-    /// most the reservation. Without it (failed or rejected jobs) the window
-    /// records the reservation.
+    /// published job actually read and uploaded. Failed jobs retain the reservation.
     fn settle_io(
         &mut self,
         config: &CompactionConfig,
@@ -775,13 +980,21 @@ impl State {
     ) -> Result<(), EngineError> {
         let reserved = mem::take(&mut self.in_flight_io);
         if reserved > 0 {
-            let bytes = consumed.map_or(reserved, |bytes| bytes.min(reserved));
-            self.charge_io(bytes, config, Instant::now())?;
+            let bytes = consumed.unwrap_or(reserved);
+            let now = Instant::now();
+            self.expire_io(config, now);
+            self.record_io(bytes, now);
+            if bytes > reserved {
+                return Err(checkpoint::corrupt("compaction IO reservation overrun"));
+            }
         }
         Ok(())
     }
 
     fn invalidate(&mut self, catalog: &Catalog, config: &CompactionConfig) -> Vec<Record> {
+        if self.records.is_empty() && !matches!(self.failure, LastFailure::NoBenefit(_)) {
+            return Vec::new();
+        }
         let files: Vec<_> = catalog.entries.values().cloned().collect();
         let mut retired = Vec::new();
         let mut kept = Vec::new();

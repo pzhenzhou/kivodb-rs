@@ -14,16 +14,8 @@ use crate::query::source::{
 };
 
 impl FileVisibility {
-    fn slot_field(&self, slot: &ProjectionSlot) -> crate::common::schema::FieldId {
-        let i = match slot {
-            ProjectionSlot::Real(i) => *i,
-            ProjectionSlot::Virtual(v) => v.source_index,
-        };
-        self.schema.fields()[i].id
-    }
-
-    pub(in crate::query::source) fn assigned(&self, slot: &ProjectionSlot) -> bool {
-        self.field_assigned(self.slot_field(slot))
+    pub(in crate::query::source) fn patched(&self, slot: &ProjectionSlot) -> bool {
+        self.field_patched(self.slot_field(slot))
     }
 
     fn has_runtime_update(&self, slot: &ProjectionSlot) -> bool {
@@ -51,6 +43,10 @@ impl FileVisibility {
         array: ArrayRef,
         rows: impl Iterator<Item = u64>,
     ) -> Result<ArrayRef, EngineError> {
+        #[cfg(test)]
+        if self.has_runtime_update(slot) {
+            crate::query::dynamic::probe::runtime_overlay(self.schema.identity());
+        }
         match slot {
             ProjectionSlot::Real(i) => {
                 self.updates
@@ -66,7 +62,7 @@ impl FileVisibility {
         }
     }
 
-    pub(in crate::query::source) fn assign_batch(
+    pub(in crate::query::source) fn apply_patches(
         &self,
         batch: RecordBatch,
         slots: &[ProjectionSlot],
@@ -75,8 +71,6 @@ impl FileVisibility {
         if !slots.iter().any(|s| self.has_runtime_update(s)) {
             return Ok(batch);
         }
-        #[cfg(test)]
-        crate::query::dynamic::probe::runtime_overlay(self.schema.identity());
         let columns = slots
             .iter()
             .zip(batch.columns())
@@ -114,12 +108,12 @@ impl BaseScan {
             .to_arrow_schema(opened.dtype())
             .map_err(from_vortex)?;
         let path_filter = options.pushdown.path_filter(&file.visibility);
-        let assigned = options
+        let patched = options
             .projection
             .slots_or_all(options.stored.fields().len())
             .iter()
-            .any(|slot| file.visibility.assigned(slot));
-        if !assigned && !options.projection.has_virtuals() {
+            .any(|slot| file.visibility.patched(slot));
+        if !patched && !options.projection.has_virtuals() {
             let projection =
                 options
                     .projection
@@ -175,7 +169,7 @@ impl BaseScan {
             let residual = applied.residual_for(output).map_err(from_datafusion)?;
             let adapter = applied.source;
             let adapter =
-                match options.fetch {
+                match options.fetch.filter(|_| residual.is_none()) {
                     Some(fetch) => adapter.with_fetch(Some(fetch)).ok_or_else(|| {
                         EngineError::ComponentFailed {
                             component: "query file scan",
@@ -235,6 +229,7 @@ impl BaseScan {
         let persisted = self.persisted(
             file,
             &plan.output_builds,
+            &slots,
             rows.clone(),
             ordered.then_some(&selection),
             charge,
@@ -299,7 +294,7 @@ impl BaseScan {
             .map_err(from_datafusion)?;
         let residual = applied.residual_for(output).map_err(from_datafusion)?;
         let adapter = applied.source;
-        let adapter = match options.fetch {
+        let adapter = match options.fetch.filter(|_| residual.is_none()) {
             Some(fetch) => {
                 adapter
                     .with_fetch(Some(fetch))
@@ -353,8 +348,11 @@ impl BaseScan {
                         .as_any()
                         .downcast_ref::<arrow_array::UInt64Array>()
                         .ok_or_else(|| to_datafusion(failure::corrupt("Vortex ordinal type")))?;
+                    let batch = persisted
+                        .apply_blocks(&visibility, &slots, batch, ids.values())
+                        .map_err(to_datafusion)?;
                     visibility
-                        .assign_batch(batch, &slots, ids.values())
+                        .apply_patches(batch, &slots, ids.values())
                         .map_err(to_datafusion)?
                 } else {
                     batch
