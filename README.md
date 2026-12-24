@@ -100,20 +100,20 @@ WITH (
 
 ## Benchmark
 
-Round 3 of `device-rich` ran on one AWS EC2 `m5.xlarge` (`4 vCPU`, `16 GiB RAM`, Amazon S3, `--features mimalloc`, warm read cache). The driver wrote `12,000 rows/s` (`100` rows/batch) and ran SQL queries at `24.0 QPS` over `4.20M → 6.60M` rows. The run covered `139` dynamic paths with zero errors, timeouts or unsent operations.
+**Background compaction stayed enabled during warmup and all three rounds** of the `device-rich` benchmark. One AWS EC2 `m5.xlarge` (4 vCPUs, 16 GiB RAM, Amazon S3, `mimalloc`) sustained **12,000 write rows/s and 24 queries/s** in Round 3. The table grew from 4.20M to 6.60M active rows. The run covered 139 dynamic paths with zero errors, timeouts or unsent operations.
 
-The table shows end-to-end latency. The 24 QPS total spans all query families and visibility modes.
+The table shows Round 3 end-to-end latency. The 24 queries/s span seven SQL families and three visibility modes. Each range shows the lowest and highest per-operation percentile. Each write batch contained 100 rows.
 
 | Operation | Load | p50 | p99 |
 | --- | --- | ---: | ---: |
-| Query (`indexed` / `real_time`) | Part of `24.0 QPS` (7 SQL families) | `7.2–55.2 ms` | `30.0–140.0 ms` |
-| Query (`wait_indexed`) | Part of `24.0 QPS` (`await_queryable`) | `7.0–54.7 ms` | `31.3–156.9 ms` |
-| Write `insert` | `85%` of `12,000 rows/s` | `6.8 ms` | `18.3 ms` |
-| Write `update` (partial) | `10%` of `12,000 rows/s` | `5.1 ms` | `26.8 ms` |
-| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `6.6 ms` | `17.4 ms` |
-| Write `delete` | `2%` of `12,000 rows/s` | `4.7 ms` | `22.6 ms` |
+| Query (`indexed` / `real_time`) | Part of 24 QPS | `6.6–50.0 ms` | `23.1–89.3 ms` |
+| Query (`wait_indexed`) | Part of 24 QPS | `7.1–48.5 ms` | `22.5–98.0 ms` |
+| Write `insert` | 85% of batches | `6.5 ms` | `16.8 ms` |
+| Write `update` (partial) | 10% of batches | `5.0 ms` | `23.6 ms` |
+| Write `correct` (dynamic) | 3% of batches | `6.4 ms` | `17.2 ms` |
+| Write `delete` | 2% of batches | `4.6 ms` | `23.1 ms` |
 
-Round 3 host CPU averaged `54.0%` and peaked at `86.8%`. Peak RSS was `7.35 GiB`. Peak local disk usage was `965.1 MiB`. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
+Round 3 host CPU averaged **48.5%** and peaked at **78.0%**. Peak RSS was **8.41 GiB** and peak local disk usage was **822.8 MiB**. After drain, **89 base Vortex files** remained. See the [benchmark report](docs/benchmark.md) for compaction activity, SQL, sizing and reproduction steps.
 
 ## Build
 

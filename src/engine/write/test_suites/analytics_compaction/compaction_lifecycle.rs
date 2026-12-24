@@ -443,5 +443,66 @@ async fn analytics_compaction_uploads_overlap_and_disable_drains_tickets() {
             .ready()
     );
     assert_eq!(service.resources.used("file upload"), 0);
+    let sample = table.maintenance_sample().compaction;
+    assert!(sample.lifecycle.upload_requests >= 3);
+    assert!(sample.lifecycle.failed_build_upload_bytes > 0);
+    assert_eq!(
+        sample.lifecycle.upload_attempt_bytes,
+        sample.lifecycle.failed_build_upload_bytes
+    );
+    assert_eq!(sample.lifecycle.settled_io_bytes, sample.io_window_bytes);
+    table.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_prefetch_suspends_after_open_and_expires() {
+    use crate::write::lanes::MaintenanceHost;
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = publication_tests::packing_config(&directory);
+    cfg.compaction.enabled = true;
+    cfg.compaction.fan_in = 2;
+    cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
+    let (service, table, _objects, reader) = setup(&cfg).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    compaction_flush_values(&table, vec![3, 4]).await;
+    tests::until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let rows = Arc::new(HeldCompactionSource {
+        reader,
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: rows.clone(),
+        })
+        .await
+        .unwrap();
+    let job = table.request_compaction().unwrap();
+    rows.entered.acquire_many(2).await.unwrap().forget();
+    let demand = table.inner.service.pressure.waiting();
+    rows.release.add_permits(2);
+    let work = super::super::compaction::work(&table.inner).unwrap();
+    while work.lock().unwrap().pauses() < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(service.compaction_space.available_permits(), 0);
+    assert_eq!(work.lock().unwrap().prefetches(), 0);
+    tokio::time::advance(cfg.checkpoint.retry_round_timeout).await;
+    assert!(matches!(
+        job.wait().await,
+        Err(EngineError::MaintenanceDeadline {
+            phase: "compaction retention watchdog"
+        })
+    ));
+    assert_eq!(service.compaction_space.available_permits(), 1);
+    let sample = table.maintenance_sample().compaction;
+    assert_eq!(sample.lifecycle.retention_watchdog, 1);
+    assert_eq!(sample.lifecycle.builds_completed, 0);
+    drop(demand);
+    table.inner.release_maintenance();
     table.close().await.unwrap();
 }

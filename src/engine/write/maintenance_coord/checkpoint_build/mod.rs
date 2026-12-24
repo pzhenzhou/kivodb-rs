@@ -132,6 +132,7 @@ pub(crate) struct Builder<S: DataObjects> {
     pub deletions: Arc<dyn DeletionSource>,
 }
 struct FreezeState {
+    physical: rebase::Physical,
     commit_lease: Option<crate::checkpoint::compaction::catalog::CommitLease>,
     exact: Option<Arc<crate::directory::checkpoint::PendingVersion>>,
     data: LocalData,
@@ -254,6 +255,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         loop {
             if check_compaction {
                 tokio::task::yield_now().await;
+                if let Some(job) = self.round.job() {
+                    job.step().await?;
+                }
                 check_compaction_enabled(self.table()?.as_ref())?;
             }
             let mut uploads = FuturesUnordered::new();
@@ -300,13 +304,15 @@ impl<S: DataObjects + 'static> Ready<S> {
                 match result {
                     Ok((target, name, object)) => {
                         state.objects.insert(name.clone(), object);
-                        // Immediately release the local temporary file once S3 confirms it.
+                        // Physical outputs remain available for local rebase.
                         match target {
                             Target::Override => {
                                 state.columns.remove(&name);
                             }
                             Target::Data(i) => {
-                                state.data.files[i].data.take();
+                                if self.mapping.is_none() {
+                                    state.data.files[i].data.take();
+                                }
                             }
                             Target::Sparse(i) => {
                                 state.data.files[i].sparse.take();
@@ -328,8 +334,21 @@ impl<S: DataObjects + 'static> Ready<S> {
         Ok(())
     }
 
+    /// Full decoded pages can exceed the discretionary part of the shared
+    /// metadata pool. Keep compaction scratch in its maintenance allowance.
+    fn decode_lease(&self, bytes: u64) -> Result<Arc<Lease>, EngineError> {
+        if self.compacting() {
+            crate::write::table_core::compaction_accounting(self.table()?.as_ref())?.reserve(bytes)
+        } else {
+            self.writer.reserve_artifact_metadata(bytes)
+        }
+    }
+
     async fn upload_build(&self, writer: &Arc<FileWriter<S>>) -> Result<(), EngineError> {
-        let deadline = Instant::now() + self.config.retry_round_timeout;
+        let deadline = self.round.job().map_or_else(
+            || Instant::now() + self.config.retry_round_timeout,
+            |job| job.deadline(),
+        );
         let mut checkout = self.checkout()?;
         let state = checkout.state.as_mut().expect("checked out freeze state");
         let limits = compaction_commit_limits(self.table()?.as_ref())?;
@@ -337,7 +356,11 @@ impl<S: DataObjects + 'static> Ready<S> {
         writer.limit_upload_work(work.clone())?;
         state.upload_work = Some(work);
         self.upload_files(state, writer, deadline, COMPACTION_UPLOADS, true)
-            .await
+            .await?;
+        if self.mapping.is_some() {
+            self.sort_relocations(state).await?;
+        }
+        Ok(())
     }
 
     fn table(&self) -> Result<Arc<Table>, EngineError> {
@@ -418,6 +441,8 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
             ProposalMode::OrdinalMaintenance
         } else if self.mapping.is_some() {
             ProposalMode::PhysicalRewrite
+        } else if !self.removed.is_empty() {
+            ProposalMode::DirectRetirement
         } else {
             ProposalMode::Checkpoint
         }
@@ -434,6 +459,48 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
 
     fn stats(&self) -> file_write::UploadStats {
         self.writer.upload_stats()
+    }
+
+    fn catch_up(&self, head: Option<Arc<ReadView>>) -> BoxFuture<'_, Result<(), EngineError>> {
+        Box::pin(async move {
+            let mut checkout = self.checkout()?;
+            let state = checkout
+                .state
+                .as_mut()
+                .expect("exclusive physical preparation");
+            let deadline = self.round.job().expect("physical job").deadline();
+            self.round.publishing(deadline)?;
+            state.deadline = Some(deadline);
+            state.frozen = None;
+            state.exact = None;
+            state.artifacts.clear();
+            state.packs.clear();
+            state.roots.clear();
+            state.objects.retain(|name, _| {
+                state.data.files.iter().any(|file| {
+                    name == &format!("data-{}", file.id)
+                        || name == &format!("sparse-{}", file.id)
+                        || name.starts_with(&format!("bloom-{}-", file.id))
+                })
+            });
+            // Rollover requeues only after invalidating the old proofs.
+            // Exact maintenance owns the next generation.
+            let Some(head) = head else {
+                return Ok(());
+            };
+            #[cfg(test)]
+            self.table()?
+                .publication_hooks
+                .physical_preparations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let prepared = self.prepare_physical(state, head.clone(), true).await?;
+            self.check_exact_origins(
+                state,
+                head.directories().expect("prepared parent"),
+                &prepared,
+            )?;
+            state.physical.prepared(head, prepared)
+        })
     }
 
     fn freeze(
@@ -465,30 +532,29 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
                     limits.pages,
                 )));
                 let previous = self.writer.upload_stats();
-                let remaining = limits
-                    .bytes
-                    .checked_sub(
-                        previous
-                            .attempt_bytes
-                            .saturating_add(previous.read_bytes)
-                            .saturating_add(previous.attempts_by_class[0])
-                            .saturating_add(previous.attempts_by_class[1]),
-                    )
-                    .ok_or(EngineError::ResourceExhausted {
+                let remaining = limits.bytes.checked_sub(previous.charged_bytes()).ok_or(
+                    EngineError::ResourceExhausted {
                         resource: "compaction directory upload bytes",
-                    })?;
-                let uploads = Arc::new(WorkLimit::new(
-                    "compaction directory upload bytes",
-                    remaining,
-                ));
+                    },
+                )?;
+                let uploads = state.upload_work.get_or_insert_with(|| {
+                    Arc::new(WorkLimit::new(
+                        "compaction directory upload bytes",
+                        remaining,
+                    ))
+                });
+                uploads.tighten(remaining);
                 self.writer.limit_upload_work(uploads.clone())?;
-                state.upload_work = Some(uploads);
             }
             let table_ref = self.table.upgrade();
             let _freeze_timer = table_ref.as_ref().map(|table| {
                 crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.freeze_us)
             });
-            let frozen = self.freeze_inner(state, head).await?;
+            let work = self.freeze_inner(state, head);
+            let frozen = match self.round.job() {
+                Some(job) => job.run(work).await?,
+                None => work.await?,
+            };
             state.frozen = Some(frozen.clone());
             Ok(frozen)
         })
@@ -516,3 +582,4 @@ mod freeze;
 mod zonemap;
 
 mod exact;
+mod rebase;

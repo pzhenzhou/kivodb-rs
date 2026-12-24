@@ -78,6 +78,36 @@ impl Queue {
     }
 }
 
+/// Keep a transport ticket and half the byte window available for a cut.
+/// A speculative upload must not block the checkpoint at the FIFO head.
+pub(crate) fn file(
+    ledger: &Arc<Ledger>,
+    deadline: Option<Instant>,
+    bytes: u64,
+    limit: u64,
+    optional: bool,
+) -> Result<Admission, EngineError> {
+    const TICKET: u64 = 1 << 20;
+    if deadline.is_some_and(|end| end <= Instant::now()) {
+        return Err(expired());
+    }
+    let metadata = ledger.upload_metadata_bytes();
+    let (deadline, limit, metadata) = if optional {
+        (None, limit / 2, metadata.saturating_sub(TICKET))
+    } else {
+        (deadline, limit, metadata)
+    };
+    admit(
+        ledger,
+        deadline,
+        vec![
+            Claim::global(BYTES, bytes, limit),
+            Claim::global(METADATA, TICKET, metadata),
+        ],
+        "data upload",
+    )
+}
+
 /// Reserve upload byte and metadata capacity atomically, or enqueue a bounded
 /// FIFO waiter when `deadline` is provided.
 ///
@@ -206,6 +236,27 @@ mod tests {
             Claim::global(BYTES, bytes, byte_limit),
             Claim::global(METADATA, 1, meta_limit),
         ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m9_s1a_upload_reserves_a_cut_without_head_of_line_blocking() {
+        let ledger = Arc::new(Ledger::default());
+        let deadline = Some(Instant::now() + Duration::from_secs(1));
+        let held = file(&ledger, deadline, 32, 64, true)
+            .unwrap()
+            .acquire()
+            .await
+            .unwrap();
+        assert!(file(&ledger, deadline, 1, 64, true).is_err());
+        assert_eq!(waiters(&ledger), 0);
+        let cut = file(&ledger, deadline, 32, 64, false)
+            .unwrap()
+            .acquire()
+            .await
+            .unwrap();
+        assert_eq!(ledger.used(BYTES), 64);
+        drop((held, cut));
+        assert_eq!(ledger.used(METADATA), 0);
     }
 
     #[tokio::test(start_paused = true)]

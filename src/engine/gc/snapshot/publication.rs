@@ -73,7 +73,10 @@ impl<S: DataObjects> SnapshotPublication<S> {
             if self.encoding.is_none() {
                 let snapshot = self.snapshot.clone();
                 let config = self.config.clone();
-                self.encoding = Some(self.writer.encode_artifact(
+                let writer = self
+                    .writer
+                    .for_round(crate::resources::encoding::EncodingRound::gc(deadline));
+                self.encoding = Some(writer.encode_artifact(
                     config.snapshot_bytes as u64,
                     config.snapshot_decoded_bytes,
                     move || {

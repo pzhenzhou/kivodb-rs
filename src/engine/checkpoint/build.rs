@@ -12,6 +12,7 @@ use crate::visibility::ReadView;
 pub(crate) struct Directory {
     pub path: PathBuf,
     pub bytes: u64,
+    job: Option<Arc<crate::resources::pressure::Job>>,
     permit: Option<OwnedSemaphorePermit>,
 }
 impl Directory {
@@ -19,8 +20,32 @@ impl Directory {
         Self {
             path,
             bytes: 0,
+            job: None,
             permit: Some(permit),
         }
+    }
+
+    pub(crate) fn with_job(mut self, job: Arc<crate::resources::pressure::Job>) -> Self {
+        self.job = Some(job);
+        self
+    }
+
+    pub(crate) fn job(&self) -> Option<&Arc<crate::resources::pressure::Job>> {
+        self.job.as_ref()
+    }
+
+    pub(crate) fn deadline(&self, timeout: std::time::Duration) -> tokio::time::Instant {
+        self.job.as_ref().map_or_else(
+            || tokio::time::Instant::now() + timeout,
+            |job| job.deadline(),
+        )
+    }
+
+    pub(crate) async fn step(&self) -> Result<(), EngineError> {
+        if let Some(job) = &self.job {
+            job.step().await?;
+        }
+        Ok(())
     }
 
     /// Move the directory reservation with blocking local work, including unwind.
@@ -31,10 +56,11 @@ impl Directory {
         let placeholder = Self {
             path: self.path.clone(),
             bytes: self.bytes,
+            job: None,
             permit: None,
         };
         let mut owned = std::mem::replace(self, placeholder);
-        let (returned, result) = tokio::task::spawn_blocking(move || {
+        let (returned, result) = crate::resources::pressure::blocking(move || {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(&mut owned)))
                     .unwrap_or_else(|_| {

@@ -153,6 +153,8 @@ pub(crate) struct Registry {
     entries: Mutex<Entries>,
     next: AtomicU64,
     active: watch::Sender<usize>,
+    queued: watch::Sender<usize>,
+    running: watch::Sender<usize>,
     #[cfg(test)]
     executing: AtomicUsize,
     #[cfg(test)]
@@ -168,6 +170,8 @@ impl Default for Registry {
             }),
             next: AtomicU64::new(1),
             active: watch::Sender::new(0),
+            queued: watch::Sender::new(0),
+            running: watch::Sender::new(0),
             #[cfg(test)]
             executing: AtomicUsize::new(0),
             #[cfg(test)]
@@ -240,6 +244,7 @@ impl Registry {
             // Count under the same lock as the `sealed` check. Otherwise Close
             // could seal and observe zero between the insert and the count.
             self.active.send_modify(|active| *active += 1);
+            self.queued.send_modify(|n| *n += 1);
         }
         Ok(Arc::new(Registration {
             opened: Default::default(),
@@ -296,6 +301,10 @@ impl Registry {
     }
 
     /// Wait until every registration has ended. There is no time limit.
+    pub(super) fn demand(&self) -> (watch::Receiver<usize>, watch::Receiver<usize>) {
+        (self.running.subscribe(), self.queued.subscribe())
+    }
+
     pub(crate) async fn drained(&self) {
         let mut active = self.active.subscribe();
         // The sender lives in `self`, so `wait_for` cannot observe a closed channel.
@@ -487,6 +496,8 @@ impl Registration {
         if progress.state == QueryState::Queued {
             #[cfg(test)]
             self.registry.executing.fetch_add(1, Ordering::AcqRel);
+            self.registry.running.send_modify(|n| *n += 1);
+            self.registry.queued.send_modify(|n| *n -= 1);
             progress.state = QueryState::Running;
         }
         Ok(())
@@ -498,6 +509,11 @@ impl Registration {
             && self.registry.executing.fetch_sub(1, Ordering::AcqRel) == 1
         {
             self.registry.idle.notify_waiters();
+        }
+        match progress.state {
+            QueryState::Queued => self.registry.queued.send_modify(|n| *n -= 1),
+            QueryState::Running => self.registry.running.send_modify(|n| *n -= 1),
+            QueryState::Finishing => {}
         }
         progress.state = QueryState::Finishing;
     }

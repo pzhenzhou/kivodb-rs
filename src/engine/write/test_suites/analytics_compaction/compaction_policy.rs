@@ -255,13 +255,13 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     table.close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn analytics_compaction_full_delete_requires_exact_eof() {
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_full_delete_carries_without_payload() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = publication_tests::configured(&dir);
     c.compaction.enabled = true;
     c.write.maintenance_bytes += c.compaction.memory_bytes;
-    let (_service, table, _memory, reader) = setup(&c).await;
+    let (_service, table, memory, reader) = setup(&c).await;
     for _ in 0..2 {
         let result = table.put(batch(vec![1, 2])).await.unwrap();
         table.await_indexed(result.commit_point()).await.unwrap();
@@ -301,13 +301,23 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
                 snapshot: snapshot.clone(),
                 files,
             }),
-            rows: reader.clone(),
+            rows: Arc::new(UnavailableCompactionSource),
         })
         .await
         .unwrap();
+    let pk = || memory.pk_puts.load(std::sync::atomic::Ordering::Relaxed);
+    let before_pk = pk();
     let local = table.request_compaction().unwrap().wait().await.unwrap();
     assert_eq!(local.utilization.winners, 0);
+    assert_eq!(local.utilization.artifact_count, 0);
+    assert_eq!(local.compaction.unwrap().output_files, 0);
     table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(pk(), before_pk);
+    let catalog = super::super::compaction::lock(&table.inner)
+        .unwrap()
+        .active_catalog()
+        .unwrap();
+    assert_eq!(catalog.layout.0, snapshot.generation + 1);
     let view = table.read_view().unwrap();
     assert_eq!(view.checkpoint_csn(), old.checkpoint_csn());
     assert_eq!(
@@ -337,6 +347,8 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
         })
         .collect::<Vec<_>>();
     assert_eq!(before, after);
+    let life = table.maintenance_sample().compaction.lifecycle;
+    assert_eq!((life.index_pause_count, life.pk_sorts), (0, 0));
     assert_eq!(view.directories().unwrap().operations, snapshot.operations);
     assert_eq!(
         fixture_files(&reader, view.directories().unwrap().clone())

@@ -24,6 +24,7 @@ pub struct CompactionConfig {
     pub fan_in: usize,
     /// Minimum weighted reduction in candidate files per reference query.
     pub min_read_gain: f64,
+    /// Deprecated. Accepted for configuration compatibility and ignored.
     pub reference_ranges: usize,
     pub max_boundaries: usize,
     #[serde(with = "humantime_serde")]
@@ -102,7 +103,6 @@ impl CompactionConfig {
             || !(2..=self.fan_in).contains(&self.quiet_fan_in)
             || !self.min_read_gain.is_finite()
             || self.min_read_gain <= 0.0
-            || self.reference_ranges < 3
             || self.max_boundaries < 2
             || self.catalog_bytes == 0
             || self.no_benefit_entries == 0

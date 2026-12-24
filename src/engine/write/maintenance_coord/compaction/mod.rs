@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::compaction_state::Admission;
 #[cfg(test)]
 pub(in crate::write) use super::compaction_state::PauseReason;
 #[cfg(test)]
 pub(in crate::write) use super::compaction_state::Sample;
 #[cfg(test)]
 pub(in crate::write) use super::compaction_state::State;
+use super::compaction_state::{Admission, Outcome};
 #[cfg(test)]
 pub(crate) use super::table_core::compaction_lock as lock;
 use super::table_core::{
@@ -91,41 +91,62 @@ pub(in crate::write) async fn prepare(
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
 ) -> Result<Option<Candidate>, EngineError> {
-    prepare_selection(table, snapshot, readers).await
+    prepare_selection(table, snapshot, readers, false).await
 }
 
-// One owner per history. A selected relocation supersedes any ordinal
-// work on those files. An exhausted physical layout stays exhausted.
+// One admitted job owns all work on its inputs, including persisted patches.
 async fn choose_job(
     table: &Arc<Table>,
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
-) -> Result<Option<f64>, EngineError> {
+    automatic: bool,
+) -> Result<Outcome, EngineError> {
     let config = &table.service.config.compaction;
     let catalog = ensure_catalog(table, snapshot.clone(), readers).await?;
-    let policy = compaction_lock(table)?;
-    if (!catalog.ordinal_due || policy.physical_due(config))
-        && let Some(candidate) = prepare_selection(table, snapshot, readers).await?
+    let ordinal = || super::compaction_state::Batch::select(&catalog, config);
+    let urgent = catalog.ordinal_due
+        && !catalog.entries.values().any(|f| f.live() == 0)
+        && ordinal().is_some_and(|batch| batch.urgent());
+    let admit = || {
+        update(table, |state| {
+            state.admit_ordinal(
+                ordinal(),
+                catalog.generation,
+                config,
+                table.service.config.analytics_write.retry_attempts,
+            )
+        })
+    };
+    if urgent && let Some(score) = admit()? {
+        return Ok(Outcome::Admitted(score));
+    }
+    match prepare_selection(table, snapshot, readers, automatic).await {
+        Ok(Some(candidate)) => return Ok(Outcome::Admitted(candidate.score)),
+        Err(EngineError::ResourceExhausted {
+            resource: "compaction rolling IO budget",
+        })
+        | Ok(None) => {}
+        Err(error) => return Err(error),
+    }
+    if catalog.ordinal_due
+        && !urgent
+        && let Some(score) = admit()?
     {
-        return Ok(Some(candidate.score));
+        return Ok(Outcome::Admitted(score));
     }
-    if !catalog.ordinal_due {
-        return Ok(None);
-    }
-    update(table, |state| {
-        state.admit_ordinal(
-            super::compaction_state::Batch::select(&catalog, config),
-            catalog.generation,
-            config,
-            table.service.config.analytics_write.retry_attempts,
-        )
-    })
+    update(table, |state| Ok(state.finish_search(config)))
+}
+
+pub(super) fn account_headroom(table: &Table) -> Result<u64, EngineError> {
+    let account = accounting(table)?;
+    Ok(account.available())
 }
 
 async fn prepare_selection(
     table: &Arc<Table>,
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
+    automatic: bool,
 ) -> Result<Option<Candidate>, EngineError> {
     let config = &table.service.config.compaction;
     // Data and its format-bound artifacts must fit the rewrite target.
@@ -147,15 +168,29 @@ async fn prepare_selection(
         super::table_core::exact_rewrite_requested(table)?,
     );
     let catalog = ensure_catalog(table, snapshot, readers).await?;
+    let free = account_headroom(table)?;
     let now = Instant::now();
+    let (installed, indexed, _, _) = super::table_core::checkpoint_debt(table)?;
+    let idle = table.service.pressure.idle() && installed == indexed;
     let Admission {
+        remaining,
+        resume,
         threshold,
         quiet,
         serve_dead,
         mut settings,
         moved_rows,
         excluded,
-    } = update(table, |state| state.begin_selection(config, now))?;
+    } = update(table, |state| {
+        state.observe_foreground(table.service.pressure.last_write());
+        let mut pass = state.begin_selection(config, now)?;
+        if !idle {
+            pass.quiet = false;
+            pass.threshold = config.fan_in;
+        }
+        state.limit_workspace(&mut pass, free, config);
+        Ok(pass)
+    })?;
     let moved_rows = crate::directory::bbtree::persist::relocation_limit(
         moved_rows,
         table.service.config.exact_limits().write_ipc,
@@ -181,6 +216,13 @@ async fn prepare_selection(
         select::choose_for_rewrite(
             &work,
             select::Limits {
+                io: Some((
+                    remaining,
+                    table.service.config.analytics_write.retry_attempts,
+                )),
+                resume,
+                automatic,
+                windows: settings.max_boundaries,
                 quiet,
                 config: &settings,
                 exact,
@@ -199,6 +241,7 @@ async fn prepare_selection(
             .estimated
             .iter()
             .chain(&candidate.protected)
+            .chain(&candidate.witnesses)
             .map(|bounds| bounds.min.len() + bounds.max.len() + 48)
             .sum::<usize>();
         candidate.allocation = Some(account.reserve(
@@ -283,7 +326,7 @@ mod schedule;
 pub(super) use schedule::{Request, request, stop_queued};
 
 mod work;
-pub(super) use work::{close_work, handoff};
+pub(super) use work::{catch_up, close_work, handoff, preempt_compaction};
 
 #[test]
 fn compaction_patch_age_and_size_never_authorize_physical_rewrite() {

@@ -578,6 +578,3 @@ mod projection;
 
 #[path = "group_commit/tests.rs"]
 mod group_commit_tests;
-
-#[path = "group_commit/profile.rs"]
-mod group_commit_profile;

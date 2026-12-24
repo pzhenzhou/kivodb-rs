@@ -15,13 +15,92 @@ pub(crate) const JOBS: &str = "file encoding jobs";
 #[derive(Debug)]
 pub(crate) struct EncodingRound {
     deadline: Mutex<Instant>,
+    mode: Mode,
+}
+
+#[derive(Debug)]
+enum Mode {
+    Checkpoint,
+    Gc,
+    Compaction(Arc<super::pressure::Job>),
+    Publication(Option<Arc<super::pressure::Job>>),
 }
 
 impl EncodingRound {
     pub fn new(deadline: Instant) -> Arc<Self> {
         Arc::new(Self {
             deadline: Mutex::new(deadline),
+            mode: Mode::Checkpoint,
         })
+    }
+
+    pub fn compaction(job: Arc<super::pressure::Job>) -> Arc<Self> {
+        Arc::new(Self {
+            deadline: Mutex::new(job.deadline()),
+            mode: Mode::Compaction(job),
+        })
+    }
+
+    pub fn publication(deadline: Instant, lane: Option<Arc<super::pressure::Job>>) -> Arc<Self> {
+        Arc::new(Self {
+            deadline: Mutex::new(deadline),
+            mode: Mode::Publication(lane),
+        })
+    }
+
+    pub(crate) fn gc(deadline: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            deadline: Mutex::new(deadline),
+            mode: Mode::Gc,
+        })
+    }
+
+    pub fn optional(&self) -> bool {
+        matches!(self.mode, Mode::Compaction(_) | Mode::Publication(_))
+    }
+
+    fn deadline(&self) -> Result<Instant, EngineError> {
+        self.deadline.lock().map(|d| *d).map_err(|_| failed())
+    }
+
+    pub fn job(&self) -> Option<&Arc<super::pressure::Job>> {
+        match &self.mode {
+            Mode::Compaction(job) => Some(job),
+            _ => None,
+        }
+    }
+
+    /// Publication keeps serialization but does not yield for foreground load.
+    pub(crate) async fn compute(
+        &self,
+        encoder: bool,
+        must_release: impl Fn() -> bool,
+    ) -> Result<Option<super::pressure::Compute>, EngineError> {
+        match &self.mode {
+            Mode::Compaction(job) => {
+                // Encoder admission already paid for its slice. A holder can
+                // yield the slot to a real checkpoint waiter, but never sleep
+                // on the foreground timer while holding the lease.
+                if !encoder {
+                    job.step().await?;
+                }
+                let check = || {
+                    job.check()?;
+                    if encoder && must_release() {
+                        return Err(EngineError::ResourceExhausted {
+                            resource: "checkpoint encoder reserve",
+                        });
+                    }
+                    Ok(())
+                };
+                check()?;
+                let compute = job.acquire().await;
+                check()?;
+                Ok(Some(compute))
+            }
+            Mode::Publication(Some(job)) => Ok(Some(job.acquire().await)),
+            Mode::Checkpoint | Mode::Gc | Mode::Publication(None) => Ok(None),
+        }
     }
 
     pub fn publishing(&self, deadline: Instant) -> Result<(), EngineError> {
@@ -51,13 +130,19 @@ pub(super) struct Waiter {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Queue(VecDeque<Arc<Waiter>>);
+pub(super) struct Queue(VecDeque<Arc<Waiter>>, Arc<Notify>);
 
 impl Queue {
     pub(super) fn wake_front(&self) {
         if let Some(first) = self.0.front() {
             first.ready.notify_one();
+        } else {
+            self.1.notify_waiters();
         }
+    }
+
+    pub(super) fn released(&self) -> tokio::sync::futures::OwnedNotified {
+        self.1.clone().notified_owned()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -113,9 +198,19 @@ impl Queue {
 pub(crate) fn admit(
     ledger: &Arc<Ledger>,
     round: Option<&Arc<EncodingRound>>,
-    claims: Vec<Claim>,
+    mut claims: Vec<Claim>,
     phase: &'static str,
 ) -> Result<Admission, EngineError> {
+    let jobs = claims[0].limit;
+    if round.is_some_and(|r| r.optional()) {
+        for claim in &mut claims {
+            if jobs > 1 {
+                claim.limit -= claim.limit / jobs;
+            } else if matches!(claim.key.dimension, "file temporary" | "file metadata") {
+                claim.limit /= 2;
+            }
+        }
+    }
     let mut transaction = ledger.lock();
     let slot = &claims[0];
     debug_assert_eq!(slot.key.dimension, JOBS);
@@ -124,9 +219,16 @@ pub(crate) fn admit(
             return Err(refused(claim, transaction.available(claim), phase));
         }
     }
-    let deadline = round
-        .map(|owner| owner.deadline.lock().map(|d| *d).map_err(|_| failed()))
-        .transpose()?;
+    if let Some(job) = round.and_then(|round| round.job()) {
+        return Ok(Admission::Paced {
+            ledger: ledger.clone(),
+            job: job.clone(),
+            claims,
+            phase,
+            sole: jobs == 1,
+        });
+    }
+    let deadline = round.map(|owner| owner.deadline()).transpose()?;
     let now = Instant::now();
     if deadline.is_some_and(|end| end <= now) {
         return Err(expired());
@@ -140,6 +242,19 @@ pub(crate) fn admit(
     let (Some(round), Some(deadline)) = (round, deadline) else {
         return Err(refused(slot, 0, phase));
     };
+    // GC and publication can contend for the sole slot. Neither may queue
+    // ahead of a checkpoint or hold a new byte claim while waiting.
+    if !matches!(round.mode, Mode::Checkpoint) {
+        if jobs > 1 {
+            return Err(refused(slot, transaction.available(slot), phase));
+        }
+        return Ok(Admission::Publication {
+            ledger: ledger.clone(),
+            claims,
+            phase,
+            deadline,
+        });
+    }
     let waiter = Arc::new(Waiter {
         round: round.clone(),
         deadline,
@@ -174,6 +289,19 @@ fn refused(claim: &Claim, available: u64, phase: &'static str) -> EngineError {
 pub(crate) enum Admission {
     Granted(Lease),
     Queued(Waiting),
+    Publication {
+        ledger: Arc<Ledger>,
+        claims: Vec<Claim>,
+        phase: &'static str,
+        deadline: Instant,
+    },
+    Paced {
+        ledger: Arc<Ledger>,
+        job: Arc<super::pressure::Job>,
+        sole: bool,
+        claims: Vec<Claim>,
+        phase: &'static str,
+    },
 }
 
 impl Admission {
@@ -181,6 +309,58 @@ impl Admission {
         match self {
             Self::Granted(lease) => Ok(lease),
             Self::Queued(mut waiting) => waiting.acquire().await,
+            Self::Publication {
+                ledger,
+                claims,
+                phase,
+                deadline,
+            } => loop {
+                let released = {
+                    let mut tx = ledger.lock();
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(expired());
+                    }
+                    tx.expire_encoding(now);
+                    if tx.encoding_empty() && tx.available(&claims[0]) >= claims[0].amount {
+                        return ledger.reserve(&mut tx, claims, phase);
+                    }
+                    tx.encoding_released()
+                };
+                time::timeout_at(deadline, released)
+                    .await
+                    .map_err(|_| expired())?;
+            },
+            Self::Paced {
+                ledger,
+                job,
+                claims,
+                phase,
+                sole,
+            } => loop {
+                job.step().await?;
+                let released = {
+                    let mut tx = ledger.lock();
+                    job.check()?;
+                    tx.expire_encoding(Instant::now());
+                    let slot = &claims[0];
+                    if tx.encoding_empty() && tx.available(slot) >= slot.amount {
+                        // A byte shortage fails immediately. Waiting on bytes
+                        // retained by our own earlier files cannot make progress.
+                        return ledger.reserve(&mut tx, claims, phase);
+                    }
+                    if !sole {
+                        return Err(refused(slot, tx.available(slot), phase));
+                    }
+                    // Subscribe under the transaction lock. Discretionary work
+                    // owns no new claims and never joins the mandatory FIFO.
+                    tx.encoding_released()
+                };
+                tokio::select! {
+                    _=released=>{},
+                    error=job.stopped()=>return Err(error),
+                }
+            },
         }
     }
 }
@@ -234,6 +414,76 @@ mod tests {
             Claim::global(JOBS, 1, 1),
             Claim::global("file scratch", scratch, 64),
         ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m9_sole_encoder_publication_waits_behind_checkpoint() {
+        let ledger = Arc::new(Ledger::with_encoding_wait_limit(2));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let request = |round: &Arc<EncodingRound>| {
+            admit(&ledger, Some(round), claims(1), "binary artifact encoding")
+        };
+        for round in [
+            EncodingRound::publication(deadline, None),
+            EncodingRound::gc(deadline),
+        ] {
+            let cut = EncodingRound::new(deadline);
+            let held = request(&cut).unwrap().acquire().await.unwrap();
+            let waiting = request(&round).unwrap().acquire();
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert_eq!(waiters(&ledger), 0);
+            let checkpoint = request(&cut).unwrap();
+            drop(held);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            let grant = checkpoint.acquire().await.unwrap();
+            assert_eq!(waiters(&ledger), 0);
+            drop(grant);
+            let lease = waiting.await.unwrap();
+            assert_eq!(ledger.used(JOBS), 1);
+            drop(lease);
+        }
+        let held = request(&EncodingRound::new(deadline))
+            .unwrap()
+            .acquire()
+            .await
+            .unwrap();
+        let round = EncodingRound::publication(deadline, None);
+        assert!(matches!(
+            request(&round).unwrap().acquire().await,
+            Err(EngineError::MaintenanceDeadline { .. })
+        ));
+        assert_eq!(Instant::now(), deadline);
+        drop(held);
+        assert_eq!(ledger.used(JOBS), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m9_s1a_optional_encoder_leaves_a_cut() {
+        let ledger = Arc::new(Ledger::with_encoding_wait_limit(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let optional = EncodingRound::publication(deadline, None);
+        let checkpoint = EncodingRound::new(deadline);
+        let request = |round: &Arc<EncodingRound>| {
+            admit(
+                &ledger,
+                Some(round),
+                vec![
+                    Claim::global(JOBS, 1, 2),
+                    Claim::global("file scratch", 32, 64),
+                    Claim::global("file temporary", 64, 128),
+                    Claim::global("file metadata", 8, 16),
+                ],
+                "test",
+            )
+        };
+        let parked = request(&optional).unwrap().acquire().await.unwrap();
+        assert!(request(&optional).is_err());
+        assert_eq!(waiters(&ledger), 0);
+        let advancing = request(&checkpoint).unwrap().acquire().await.unwrap();
+        assert_eq!(ledger.used(JOBS), 2);
+        drop((parked, advancing));
+        assert_eq!(ledger.used(JOBS), 0);
     }
 
     #[tokio::test(start_paused = true)]

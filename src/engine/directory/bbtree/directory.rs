@@ -110,6 +110,7 @@ impl BbtreeDirectory {
     fn build_layer<K, I>(
         &self,
         kind: LayerKind,
+        checkpoint_reserve: u64,
         entries: impl Fn() -> Result<I, EngineError>,
     ) -> Result<Arc<ChargedLayer>, EngineError>
     where
@@ -136,7 +137,9 @@ impl BbtreeDirectory {
             KeyLayout::Variable
         };
         let bound = Layer::build_bound(layout, count, key_bytes)?;
-        let reservation = self.resources.reserve(&self.identity, bound, kind)?;
+        let reservation =
+            self.resources
+                .reserve(&self.identity, bound, kind, checkpoint_reserve)?;
         let mut stream_err: Option<EngineError> = None;
         let mut iter = entries()?;
         let input = iter::from_fn(|| {
@@ -310,13 +313,13 @@ impl BbtreeDirectory {
                 files.encode(mutation.value.as_ref())?,
             );
         }
-        let delta = self.build_layer(LayerKind::Delta, || {
+        let delta = self.build_layer(LayerKind::Delta, 0, || {
             Ok(winners.iter().map(|(key, value)| Ok((*key, *value))))
         })?;
         let (tier, mut deltas) = if self.deltas.len() == EXACT_L0_LAYERS {
             // Merge only existing L0 into T; the incoming generation remains L0.
             (
-                Some(self.build_layer(LayerKind::Tier, || Ok(self.merged_layers().map(Ok)))?),
+                Some(self.build_layer(LayerKind::Tier, 0, || Ok(self.merged_layers().map(Ok)))?),
                 Vec::new(),
             )
         } else {
@@ -341,6 +344,7 @@ impl BbtreeDirectory {
     pub(crate) fn updated_stream(
         &self,
         generation: Generation,
+        checkpoint_reserve: u64,
         mutations: &crate::directory::change_run::PkChangeRun,
     ) -> Result<Self, EngineError> {
         if self.generation.0.checked_add(1) != Some(generation.0) {
@@ -353,7 +357,7 @@ impl BbtreeDirectory {
             let mutation = item?;
             let _ = files.encode(mutation.value.as_ref())?;
         }
-        let delta = self.build_layer(LayerKind::Delta, || {
+        let delta = self.build_layer(LayerKind::Delta, checkpoint_reserve, || {
             let mut encoder = files.clone();
             Ok(mutations.iter()?.map(move |item| {
                 let mutation = item?;
@@ -363,7 +367,9 @@ impl BbtreeDirectory {
         })?;
         let (tier, mut deltas) = if self.deltas.len() == EXACT_L0_LAYERS {
             (
-                Some(self.build_layer(LayerKind::Tier, || Ok(self.merged_layers().map(Ok)))?),
+                Some(self.build_layer(LayerKind::Tier, checkpoint_reserve, || {
+                    Ok(self.merged_layers().map(Ok))
+                })?),
                 Vec::new(),
             )
         } else {

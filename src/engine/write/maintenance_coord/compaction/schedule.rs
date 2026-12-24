@@ -3,16 +3,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::checkpoint_state::PendingCheckpointBuild;
-use super::super::compaction_state::{BeginCheck, Queued};
+use super::super::compaction_state::{BeginCheck, Outcome, Queued};
 use super::super::table_core::{
     ServiceCore, Table, check_available, check_compaction_enabled, compaction_work,
     mark_service_failed,
 };
-use super::work::{complete_check, turn};
+use super::work::{complete_check, preempt_compaction, turn};
 use crate::checkpoint;
 use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
-use crate::index::IndexSnapshot;
 use crate::write::failed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,31 +34,24 @@ pub(in crate::write) fn request(
     if table.index_stopped.load(Ordering::Acquire) {
         return Err(EngineError::Closed);
     }
-    let input = {
+    let (target, snapshot) = {
         let publication = table.publication.lock().map_err(|_| failed())?;
-        let mut view = (*publication.index.view).clone();
+        let view = &publication.index.view;
         if view.history_format().is_none() || view.checkpoint_csn() == 0 {
             return Err(EngineError::Unsupported {
                 operation: "compaction requires analytics base",
             });
         }
-        view.indexed_csn = view.checkpoint_csn();
-        view.tail = publication.runs.pin(
-            view.identity().clone(),
-            view.checkpoint_csn(),
-            view.checkpoint_csn(),
-        )?;
-        view.roots = Arc::new(IndexSnapshot::empty(&table.definition));
-        checkpoint::build::Input::IndexedView(Arc::new(view))
+        (
+            CommitPoint {
+                history: view.identity().clone(),
+                csn: view.checkpoint_csn(),
+            },
+            view.directories().cloned(),
+        )
     };
     let work = compaction_work(table)?;
-    let observer = match work
-        .lock()
-        .map_err(|_| failed())?
-        .begin_check(CommitPoint {
-            history: input.capture().identity().clone(),
-            csn: input.capture().checkpoint_csn(),
-        })? {
+    let observer = match work.lock().map_err(|_| failed())?.begin_check(target)? {
         BeginCheck::Existing(observer) => return Ok(observer),
         BeginCheck::Started(observer) => observer,
     };
@@ -77,7 +69,7 @@ pub(in crate::write) fn request(
         .spawn(async move {
             let child = owner.clone();
             if let Err(error) =
-                tokio::spawn(check_and_queue(child, input, eligible_since, request)).await
+                tokio::spawn(check_and_queue(child, snapshot, eligible_since, request)).await
             {
                 mark_service_failed(&owner.service);
                 complete_check(&owner, Err(checkpoint::worker_error(error)));
@@ -88,7 +80,7 @@ pub(in crate::write) fn request(
 
 async fn check_and_queue(
     table: Arc<Table>,
-    input: checkpoint::build::Input,
+    snapshot: Option<Arc<crate::directory::DirectorySnapshot>>,
     eligible_since: std::time::Instant,
     request: Request,
 ) {
@@ -101,16 +93,26 @@ async fn check_and_queue(
             return;
         }
     };
-    let selected = match (input.capture().directories(), readers) {
+    if request == Request::Automatic {
+        match preempt_compaction(&table) {
+            Ok(false) => {}
+            result => {
+                complete_check(&table, result.map(|_| ()));
+                table.service.maintenance_lane.request(&table);
+                return;
+            }
+        }
+    }
+    let selected = match (snapshot, readers) {
         (Some(snapshot), Some(readers)) => {
-            super::choose_job(&table, snapshot.clone(), &readers).await
+            super::choose_job(&table, snapshot, &readers, request == Request::Automatic).await
         }
         _ => Err(EngineError::Unsupported {
             operation: "analytics compaction readers",
         }),
     };
     match selected {
-        Ok(Some(score)) => {
+        Ok(Outcome::Admitted(score)) => {
             let service = table.service.clone();
             let start = {
                 let Ok(mut queue) = service.compaction_queue.lock() else {
@@ -120,7 +122,9 @@ async fn check_and_queue(
                     );
                     return;
                 };
-                if table.index_stopped.load(Ordering::Acquire) {
+                if table.index_stopped.load(Ordering::Acquire)
+                    || check_compaction_enabled(&table).is_err()
+                {
                     drop(queue);
                     complete_check(&table, Err(EngineError::Closed));
                     return;
@@ -129,7 +133,6 @@ async fn check_and_queue(
                     table,
                     eligible_since,
                     automatic: request == Request::Automatic,
-                    input,
                     score,
                 });
                 let start = !queue.running;
@@ -144,11 +147,16 @@ async fn check_and_queue(
                     .spawn(dispatch(service));
             }
         }
-        Ok(None) => {
-            if let Ok(mut maintenance) = table.maintenance.lock() {
+        Ok(outcome) => {
+            if matches!(outcome, Outcome::Empty)
+                && let Ok(mut maintenance) = table.maintenance.lock()
+            {
                 maintenance.serviced();
             }
             complete_check(&table, Ok(()));
+            if matches!(outcome, Outcome::Incomplete) && request == Request::Automatic {
+                table.service.maintenance_lane.request(&table);
+            }
         }
         Err(error) => complete_check(&table, Err(error)),
     }
@@ -194,6 +202,22 @@ async fn dispatch(service: Arc<ServiceCore>) {
                 continue;
             }
         }
+        let control = crate::resources::pressure::Job::new(
+            service.pressure.clone(),
+            tokio::time::Instant::now() + service.config.checkpoint.retry_round_timeout,
+        );
+        let input = match capture(&job.table) {
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                complete_check(&job.table, Ok(()));
+                service.maintenance_lane.request(&job.table);
+                continue;
+            }
+            Err(error) => {
+                complete_check(&job.table, Err(error));
+                continue;
+            }
+        };
         {
             let Ok(work) = compaction_work(&job.table) else {
                 continue;
@@ -202,7 +226,7 @@ async fn dispatch(service: Arc<ServiceCore>) {
                 mark_service_failed(&job.table.service);
                 continue;
             };
-            state.queued();
+            state.queued(control.clone());
         }
         let queue_us = job.eligible_since.elapsed().as_micros() as u64;
         job.table
@@ -212,10 +236,7 @@ async fn dispatch(service: Arc<ServiceCore>) {
         tokio::spawn(async move {
             let worker = job.table.clone();
             if let Err(error) = tokio::spawn(async move {
-                turn(&worker, job.input, permit, queue_us).await;
-                if job.automatic {
-                    worker.service.maintenance_lane.request(&worker);
-                }
+                turn(&worker, input, permit, queue_us, control, job.automatic).await;
             })
             .await
             {
@@ -226,8 +247,36 @@ async fn dispatch(service: Arc<ServiceCore>) {
     }
 }
 
+fn capture(table: &Table) -> Result<Option<checkpoint::build::Input>, EngineError> {
+    let input = super::work::persisted(table)?;
+    let policy = super::compaction_lock(table)?;
+    if !policy.building_ordinal() {
+        let (candidate, catalog) = policy.commit_inputs()?;
+        if input
+            .capture()
+            .directories()
+            .is_none_or(|snapshot| snapshot.generation != catalog.generation.0)
+            || candidate.inputs.iter().any(|old| {
+                catalog
+                    .entries
+                    .get(&old.key.encoded())
+                    .is_none_or(|new| new.state != old.state)
+            })
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(input))
+}
+
 /// Remove only queued work. Active work keeps its owner and close joins it.
 pub(in crate::write) fn stop_queued(table: &Arc<Table>) {
+    if let Ok(work) = compaction_work(table) {
+        match work.lock() {
+            Ok(state) => state.cancel(),
+            Err(_) => mark_service_failed(&table.service),
+        }
+    }
     let removed = {
         let Ok(mut queue) = table.service.compaction_queue.lock() else {
             mark_service_failed(&table.service);
@@ -242,17 +291,4 @@ pub(in crate::write) fn stop_queued(table: &Arc<Table>) {
     if removed.is_some() {
         complete_check(table, Err(EngineError::Closed));
     }
-}
-
-fn preempt_compaction(table: &Table) -> Result<bool, EngineError> {
-    let cfg = &table.service.config.checkpoint;
-    let (c, q, bytes, rows) = super::super::table_core::checkpoint_debt(table)?;
-    let pressure = super::super::table_core::checkpoint_pressure(table)?;
-    Ok(cfg.publish
-        && c < q
-        && table
-            .maintenance
-            .lock()
-            .map_err(|_| failed())?
-            .checkpoint_priority(c, pressure, bytes, rows, cfg))
 }

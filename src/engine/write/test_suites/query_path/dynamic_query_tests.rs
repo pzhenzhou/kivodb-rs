@@ -1126,3 +1126,6 @@ mod extract_tests;
 
 #[path = "../cache/resolved_block_tests.rs"]
 mod resolved_block_tests;
+
+#[path = "../analytics_compaction/compaction_rebase_tests.rs"]
+mod compaction_rebase_tests;

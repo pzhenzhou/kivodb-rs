@@ -58,12 +58,6 @@ async fn compete(schedule: Schedule) {
     compaction_flush_values(&holder, vec![3, 4]).await;
     let put = publisher.put(batch(vec![100])).await.unwrap();
     publisher.await_indexed(put.commit_point()).await.unwrap();
-    let ready = publisher
-        .request_checkpoint()
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
     let before = publisher.watermarks().unwrap().checkpointed().csn;
     holder.set_compaction_enabled(true).unwrap();
 
@@ -84,15 +78,6 @@ async fn compete(schedule: Schedule) {
     let ledger = publisher.inner.service.resources.clone();
     assert_eq!(actual, *holder.identity());
     assert_eq!(ledger.used("file encoding jobs"), 1);
-    println!(
-        "held {schedule:?} compaction={actual:?} writer={path:?} checkpoint={:?} jobs=1 scratch={} temporary={} C={before} target={:?} publication={:?}",
-        publisher.identity(),
-        ledger.used("file scratch"),
-        ledger.used("file temporary"),
-        ready.target,
-        ready.publication
-    );
-
     let wait = compaction.wait();
     tokio::pin!(wait);
     if schedule == Schedule::ReleasedFirst {
@@ -100,13 +85,9 @@ async fn compete(schedule: Schedule) {
         wait.as_mut().await.unwrap();
         assert_eq!(ledger.used("file encoding jobs"), 0);
     }
-    let publication = publisher.publish_checkpoint().unwrap();
-    assert_eq!(
-        Some(&publication.publication_id),
-        ready.publication.as_ref()
-    );
-    let observer = publication.clone();
-    let original = publication.wait();
+    let checkpoint = publisher.request_checkpoint().unwrap();
+    let observer = checkpoint.clone();
+    let original = checkpoint.wait();
     tokio::pin!(original);
     if schedule != Schedule::ReleasedFirst {
         tokio::select! {
@@ -115,7 +96,7 @@ async fn compete(schedule: Schedule) {
                     tokio::task::yield_now().await;
                 }
             }) => registered.expect("encoding waiter must register"),
-            result = &mut original => panic!("publication completed before grant: {result:?}"),
+            result = &mut original => panic!("checkpoint completed before grant: {result:?}"),
         }
         let mut cancelled = Box::pin(observer.wait());
         assert!(futures_util::poll!(&mut cancelled).is_pending());
@@ -129,13 +110,29 @@ async fn compete(schedule: Schedule) {
             assert!(holder.inner.close_done.borrow().is_none());
         }
         release.send(()).unwrap();
-        wait.as_mut().await.unwrap();
+        let failure = wait.as_mut().await.unwrap_err();
+        if schedule == Schedule::SameHistory {
+            assert!(matches!(
+                failure,
+                crate::domain::error::EngineError::ResourceExhausted {
+                    resource: "checkpoint encoder reserve"
+                }
+            ));
+        } else {
+            assert!(matches!(failure, crate::domain::error::EngineError::Closed));
+        }
         if schedule == Schedule::CrossHistory {
             let report = closing.await.unwrap();
             assert!(report.failures.is_empty() && report.unresolved_publications.is_empty());
         }
     }
-    let installed = original.await.unwrap();
+    let ready = original.await.unwrap();
+    let publication = publisher.publish_checkpoint().unwrap();
+    assert_eq!(
+        Some(&publication.publication_id),
+        ready.publication.as_ref()
+    );
+    let installed = publication.wait().await.unwrap();
     assert_eq!(installed, ready.target);
     assert_eq!(installed, put.commit_point());
     assert_eq!(publisher.watermarks().unwrap().checkpointed(), installed);

@@ -96,6 +96,7 @@ impl OutputScope {
 /// recreate it from a saved string.
 #[must_use]
 pub(crate) struct Output {
+    compaction: bool,
     scope: Arc<OutputScope>,
     evidence: Mutex<EvidenceState>,
 }
@@ -150,6 +151,13 @@ pub(crate) struct SealedConstruction {
 
 impl Output {
     pub(crate) fn open(registry: &Arc<Registry>) -> Result<Arc<Self>, EngineError> {
+        Self::open_for(registry, false)
+    }
+
+    pub(crate) fn open_for(
+        registry: &Arc<Registry>,
+        compaction: bool,
+    ) -> Result<Arc<Self>, EngineError> {
         let publication = identity::fresh_id();
         let prefix = format!("rust-analytics-1/checkpoint/{publication}/");
         let pin = registry.protect(Protection::Prefix(prefix))?;
@@ -161,6 +169,7 @@ impl Output {
         });
         Ok(Arc::new(Self {
             scope,
+            compaction,
             evidence: Mutex::new(EvidenceState::Open(Evidence::default())),
         }))
     }
@@ -206,10 +215,11 @@ impl Output {
             .map(|object| object.key.as_str().len() as u64 + object.version.0.len() as u64 + 128)
             .sum::<u64>()
             .saturating_add(256);
-        let lease = self
-            .scope
-            .registry
-            .reserve_proof(bytes, "construction reference proof")?;
+        let lease = self.scope.registry.reserve_proof(
+            self.compaction,
+            bytes,
+            "construction reference proof",
+        )?;
         Ok(Arc::new(EdgeProof {
             object,
             children,
@@ -312,10 +322,11 @@ impl Output {
             .sum::<u64>()
             .saturating_mul(2)
             .saturating_add(64 << 10);
-        let _scratch = self
-            .scope
-            .registry
-            .reserve_proof(scratch, "construction traversal")?;
+        let _scratch = self.scope.registry.reserve_proof(
+            self.compaction,
+            scratch,
+            "construction traversal",
+        )?;
         let mut known = BTreeMap::new();
         for input in &inputs {
             for object in input.children()? {

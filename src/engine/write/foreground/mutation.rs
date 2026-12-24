@@ -12,8 +12,6 @@ use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
 use super::input;
 pub(super) use super::input_shape::MutationKind as Kind;
-#[cfg(test)]
-use super::preparation_profile::{CpuScope, Stage};
 use super::table_core::{
     Accepted, MutationTiming, PrefetchedMutation, Prepared, Table, Work, WriteSample,
     mark_service_failed, pin_active_write, poisoned, wal_rejected,
@@ -393,8 +391,6 @@ fn materialize(
     let table = &accepted.table;
     let config = &table.service.config;
     let queue_wait = timing.queue_wait(attempt.started);
-    #[cfg(test)]
-    let _cpu = CpuScope::start(Stage::Mutation);
     let is_patch = matches!(found.matches, MutationMatches::Patch { .. });
     let (batch, mutations, effect_digest, index_cost) = match found.matches {
         MutationMatches::Patch {

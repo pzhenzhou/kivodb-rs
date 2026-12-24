@@ -251,12 +251,14 @@ impl<S: DataObjects> Commit<S> {
         if let Some(confirmed) = &publication.confirmed {
             return Ok(confirmed.clone());
         }
-        publication.snapshot.work = self.work.finish(&publication.writer, deadline).await?;
-        publication.snapshot.source = self.source.finish(&publication.writer, deadline).await?;
-        publication.snapshot.graph = self.graph.finish(&publication.writer, deadline).await?;
-        publication.snapshot.graph_job =
-            self.graph_job.finish(&publication.writer, deadline).await?;
-        publication.snapshot.sweep = self.sweep.finish(&publication.writer, deadline).await?;
+        let writer = publication
+            .writer
+            .for_round(crate::resources::encoding::EncodingRound::gc(deadline));
+        publication.snapshot.work = self.work.finish(&writer, deadline).await?;
+        publication.snapshot.source = self.source.finish(&writer, deadline).await?;
+        publication.snapshot.graph = self.graph.finish(&writer, deadline).await?;
+        publication.snapshot.graph_job = self.graph_job.finish(&writer, deadline).await?;
+        publication.snapshot.sweep = self.sweep.finish(&writer, deadline).await?;
         publication.finish(deadline).await
     }
 }

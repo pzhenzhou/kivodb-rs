@@ -158,40 +158,66 @@ pub(super) fn relieves_warning(inputs: &[Arc<Entry>], catalog: &[Segment], warn:
     })
 }
 
-#[derive(Default)]
-pub(super) struct Mass {
-    rows: f64,
-    opens: f64,
-    peak: usize,
+/// The common interval is closed, even when it consists of a single endpoint.
+pub(super) fn intersection(inputs: &[Arc<Entry>]) -> Option<Bounds> {
+    let min = inputs.iter().map(|f| f.bounds().0).max()?;
+    let max = inputs.iter().map(|f| f.bounds().1).min()?;
+    (min <= max).then(|| Bounds {
+        min: min.to_vec(),
+        max: max.to_vec(),
+    })
 }
 
-impl Mass {
-    pub fn add(&mut self, rows: f64, fanout: usize) {
-        if rows > 0.0 {
-            self.rows += rows;
-            self.opens += rows * fanout as f64;
-            self.peak = self.peak.max(fanout);
+/// Earliest finish maximizes the number of disjoint closed intervals.
+pub(super) fn witnesses(
+    inputs: &[Arc<Entry>],
+    files: &[Arc<Entry>],
+    common: &Bounds,
+) -> Vec<Bounds> {
+    let left = inputs
+        .iter()
+        .map(|f| f.bounds().0)
+        .min()
+        .expect("intersection");
+    let right = inputs
+        .iter()
+        .map(|f| f.bounds().1)
+        .max()
+        .expect("intersection");
+    let mut external: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            let (min, max) = f.bounds();
+            f.live() > 0
+                && left <= min
+                && max <= right
+                && (max < common.min.as_slice() || min > common.max.as_slice())
+        })
+        .collect();
+    external.sort_by(|a, b| {
+        a.bounds()
+            .1
+            .cmp(b.bounds().1)
+            .then_with(|| a.bounds().0.cmp(b.bounds().0))
+    });
+    let mut result = Vec::new();
+    for file in external {
+        if result
+            .last()
+            .is_none_or(|prev: &Bounds| prev.max.as_slice() < file.bounds().0)
+        {
+            result.push(Bounds::of(file));
         }
     }
+    result
+}
 
-    pub fn excess(&self) -> f64 {
-        self.opens / self.rows - 1.0
-    }
-
-    /// A verified disjoint output opens exactly one file at each live key.
-    pub fn gain(
-        &self,
-        threshold: usize,
-        urgent: bool,
-        config: &crate::common::config::CompactionConfig,
-    ) -> Option<f64> {
-        if self.rows <= 0.0 || self.opens <= 0.0 {
-            return None;
-        }
-        let gain = 1.0 - self.rows / self.opens;
-        (self.peak >= threshold
-            && (urgent || self.opens >= self.rows * config.merge_base as f64)
-            && gain >= config.min_read_gain)
-            .then_some(gain)
-    }
+pub(super) fn separated(outputs: &[Bounds], witnesses: &[Bounds]) -> bool {
+    outputs.iter().all(|out| {
+        witnesses
+            .iter()
+            .filter(|w| w.min <= out.max && out.min <= w.max)
+            .count()
+            <= witnesses.len().div_ceil(2)
+    })
 }

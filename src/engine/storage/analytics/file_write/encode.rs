@@ -177,7 +177,9 @@ impl<S: DataObjects> FileWriter<S> {
             let joined = async move {
                 let mut lease = admission.acquire().await?;
                 let temporary = Arc::new(lease.take("file temporary"));
+                let compute = owner.compute(true).await?;
                 task::spawn_blocking(move || {
+                    let _compute = compute;
                     let _active = held;
                     let _scratch = lease;
                     let ArtifactBytes { bytes, metadata } = encode()?;
@@ -347,6 +349,19 @@ impl<S: DataObjects> FileWriter<S> {
         Ok(PendingFileWrite { result })
     }
 
+    // Only physical writers need the per-job stream. Keep ordinary digest
+    // chunks on the blocking worker without entering the async runtime.
+    fn encoder_step(
+        &self,
+        runtime: &Handle,
+    ) -> Result<Option<crate::resources::pressure::Compute>, EngineError> {
+        if self.round.as_ref().is_some_and(|round| round.optional()) {
+            runtime.block_on(self.compute(true))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn encode_blocking(
         &self,
         batch: RecordBatch,
@@ -376,6 +391,7 @@ impl<S: DataObjects> FileWriter<S> {
             let mut closing = (offset != 0).then_some(super::ClosingReason::SplitConstraint);
             let mut allow_shredding = self.config.shred_max_fields > 0;
             loop {
+                let compute = self.encoder_step(runtime)?;
                 // A split leaves at least one more nonempty output. Abort
                 // before another take or write, retaining normal cleanup.
                 if limits.rewrite.is_some_and(|policy| {
@@ -559,6 +575,7 @@ impl<S: DataObjects> FileWriter<S> {
                     rows = rows.div_ceil(2);
                     continue;
                 }
+                drop(compute);
                 sink.file.sync_all().map_err(local)?;
                 #[cfg(test)]
                 crate::write::encoding_contention_tests::after_sync(
@@ -567,7 +584,7 @@ impl<S: DataObjects> FileWriter<S> {
                 );
                 let length = sink.bytes;
                 sink.file.seek(SeekFrom::Start(0)).map_err(local)?;
-                let digest = digest_file(&mut sink.file, length)?;
+                let digest = digest_file(&mut sink.file, length, || self.encoder_step(runtime))?;
                 drop(sink);
                 // The completed owner now has the same path and lease; disarm the temporary guard.
                 let is_shredded = dynamic_layout.is_some();
@@ -697,7 +714,8 @@ impl<S: DataObjects> FileWriter<S> {
                 let _active = work_active;
                 let _work = work;
                 let mut file = File::open(&source).map_err(local)?;
-                let encoded = digest_file(&mut file, length)?;
+                let runtime = Handle::current();
+                let encoded = digest_file(&mut file, length, || owner.encoder_step(&runtime))?;
                 if encoded.whole != digest {
                     return Err(EngineError::Corruption {
                         reason: "encoded source digest changed".into(),
@@ -730,7 +748,11 @@ impl<S: DataObjects> FileWriter<S> {
 
 /// Hash a completed local encoding without buffering the whole file. The owner
 /// runs this blocking operation off async workers and retains its file lease.
-fn digest_file(source: &mut impl Read, expected_length: u64) -> Result<FileDigest, EngineError> {
+fn digest_file(
+    source: &mut impl Read,
+    expected_length: u64,
+    mut compute: impl FnMut() -> Result<Option<crate::resources::pressure::Compute>, EngineError>,
+) -> Result<FileDigest, EngineError> {
     if expected_length == 0 || expected_length > ANALYTICS_DATA_MAX_BYTES {
         return Err(format_error(FormatError::ResourceExhausted(
             "encoded data file length",
@@ -740,6 +762,7 @@ fn digest_file(source: &mut impl Read, expected_length: u64) -> Result<FileDiges
     let mut buffer = [0; 64 << 10];
     let mut remaining = expected_length;
     while remaining != 0 {
+        let _compute = compute()?;
         let length = remaining.min(buffer.len() as u64) as usize;
         let n = read_retrying(source, &mut buffer[..length])?;
         if n == 0 {

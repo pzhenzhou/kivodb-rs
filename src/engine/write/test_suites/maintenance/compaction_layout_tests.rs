@@ -63,11 +63,7 @@ async fn file_shapes(table: &WriteTable, reader: &Reader<Memory>) -> Vec<RealFil
                 rows: file.data().row_count(),
                 deleted: file.deleted().cardinality(),
             };
-            RealFile {
-                shape,
-                bytes: file.data().data().length(),
-                name: file.data().file_id().to_string(),
-            }
+            RealFile { shape, state: file }
         })
         .collect()
 }
@@ -213,18 +209,23 @@ async fn analytics_compaction_layout_model_matches_write_path() {
                 let after = file_shapes(&table, &reader).await;
                 let inputs: Vec<_> = before
                     .into_iter()
-                    .filter(|file| !after.iter().any(|other| other.name == file.name))
+                    .filter(|file| {
+                        !after.iter().any(|other| {
+                            other.state.data().file_id() == file.state.data().file_id()
+                        })
+                    })
                     .map(|file| file.shape)
                     .collect();
                 let mut real_inputs = inputs.clone();
                 real_inputs.sort_unstable();
-                assert!(
-                    predicted.as_ref() == Some(&real_inputs),
+                assert_eq!(
+                    predicted.as_ref(),
+                    Some(&real_inputs),
                     "{name} step {step}: selected inputs differ"
                 );
                 let mut layout: Vec<_> = after.into_iter().map(|file| file.shape).collect();
                 layout.sort_unstable();
-                if mirror.rewrite(&inputs, &layout) == SplitPlan::NonInputBoundaries {
+                if mirror.rewrite(&inputs, &layout, cluster_id) == SplitPlan::NonInputBoundaries {
                     non_input_plans += 1;
                 }
                 jobs += 1;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::catalog::{Catalog, Entry};
+use super::catalog::{Catalog, Entry, Generation};
 use super::fanout::{self, Segment};
 use super::plan::{self, Candidate, Evaluation, PlanIdentity, Reason, Rejection, Rejections};
 use crate::checkpoint;
@@ -11,6 +11,8 @@ use crate::common::config::CompactionConfig;
 use crate::domain::error::EngineError;
 
 pub(crate) struct Selection {
+    pub resume: Option<Cursor>,
+    pub deferred: bool,
     pub quiet: bool,
     pub candidate: Option<Candidate>,
     pub max_fanout: usize,
@@ -58,6 +60,11 @@ fn cost(
 #[derive(Clone, Copy)]
 pub(crate) struct Limits<'a> {
     pub config: &'a CompactionConfig,
+    pub resume: Option<Cursor>,
+    pub automatic: bool,
+    pub windows: usize,
+    /// Remaining rolling bytes and configured retries, when scheduling a real job.
+    pub io: Option<(u64, usize)>,
     pub quiet: bool,
     pub canonical_target: u64,
     pub exact: crate::directory::checkpoint::RelocationCost,
@@ -66,6 +73,10 @@ pub(crate) struct Limits<'a> {
 #[cfg(test)]
 pub(crate) fn test_limits(config: &CompactionConfig, quiet: bool) -> Limits<'_> {
     Limits {
+        resume: None,
+        io: None,
+        automatic: false,
+        windows: config.max_boundaries,
         config,
         quiet,
         canonical_target: config.target_bytes,
@@ -79,14 +90,13 @@ pub(crate) fn evaluate(
     files: &[Arc<Entry>],
     config: &CompactionConfig,
     threshold: usize,
-    optional: bool,
+    _optional: bool,
 ) -> Result<Evaluation, EngineError> {
     evaluate_set(
         inputs,
         files,
         test_limits(config, false),
         threshold,
-        optional,
         &fanout::scan(files, config.max_boundaries)?,
         &mut 0,
     )
@@ -97,7 +107,6 @@ fn evaluate_set(
     files: &[Arc<Entry>],
     limits: Limits<'_>,
     threshold: usize,
-    optional: bool,
     catalog: &[Segment],
     canonical_rejections: &mut u64,
 ) -> Result<Evaluation, EngineError> {
@@ -119,127 +128,113 @@ fn evaluate_set(
     }) {
         return rejected(Rejection::Incompatible);
     }
-    let input_bytes = inputs
-        .iter()
-        .try_fold(0u64, |sum, f| sum.checked_add(f.bytes()))
-        .ok_or_else(|| checkpoint::corrupt("compaction input size overflow"))?;
+    let retirement = inputs.len() == 1 && inputs[0].live() == 0;
+    let mut urgent = false;
+    let mut witnesses = Vec::new();
+    let (reason, gain) = if inputs.len() == 1 {
+        let file = &inputs[0];
+        let isolated = || {
+            !files.iter().any(|other| {
+                other.key != file.key
+                    && other.live() > 0
+                    && other.bounds().0 <= file.bounds().1
+                    && file.bounds().0 <= other.bounds().1
+            })
+        };
+        if !(retirement || file.purge(config) || limits.quiet && file.deleted() > 0 && isolated()) {
+            return rejected(Rejection::DeadRatio);
+        }
+        (Reason::DeadRows, file.deleted() as f64 / file.rows() as f64)
+    } else if inputs.iter().any(|f| f.live() == 0) {
+        return rejected(Rejection::Incompatible);
+    } else if let Some(common) = fanout::intersection(&inputs) {
+        urgent = !limits.quiet && fanout::relieves_warning(&inputs, catalog, config.warn_fanout);
+        let minimum = if limits.quiet {
+            config.quiet_fan_in
+        } else {
+            threshold.max(config.merge_base)
+        };
+        if !urgent && inputs.len() < minimum {
+            return rejected(Rejection::NoOverlap);
+        }
+        if !limits.quiet
+            && !urgent
+            && (!plan::balanced(&inputs, config.merge_base) || !plan::homogeneous(&inputs, config))
+        {
+            return rejected(Rejection::Unbalanced);
+        }
+        witnesses = fanout::witnesses(&inputs, files, &common);
+        (Reason::Overlap, 1.0 - 1.0 / inputs.len() as f64)
+    } else {
+        if inputs.len()
+            < if limits.quiet {
+                2
+            } else {
+                threshold.max(config.merge_base)
+            }
+            || !inputs.iter().all(|f| f.packable(config))
+            || inputs.windows(2).any(|pair| pair[0].key >= pair[1].key)
+        {
+            return rejected(Rejection::NoOverlap);
+        }
+        // The full catalog, including large files, owns adjacency.
+        let first = &inputs[0].key;
+        let last = &inputs[inputs.len() - 1].key;
+        if files.iter().any(|f| {
+            f.live() > 0
+                && first < &f.key
+                && &f.key < last
+                && !inputs.iter().any(|i| i.key == f.key)
+        }) {
+            return rejected(Rejection::NoOverlap);
+        }
+        (Reason::SmallFiles, 0.0)
+    };
+    let input_bytes = if retirement {
+        first.metadata().length()
+    } else {
+        inputs
+            .iter()
+            .try_fold(0u64, |sum, f| sum.checked_add(f.bytes()))
+            .ok_or_else(|| checkpoint::corrupt("compaction input size overflow"))?
+    };
     if input_bytes > config.input_bytes {
         return rejected(Rejection::InputBytes);
     }
-    if inputs.len() == 1 {
-        if !inputs[0].purge(config) {
-            return rejected(Rejection::DeadRatio);
-        }
-    } else if inputs.iter().any(|f| f.live() == 0) || !plan::balanced(&inputs, config.merge_base) {
-        return rejected(Rejection::Unbalanced);
-    }
-    if plan::exceeds_outputs(&inputs, canonical_target) {
+    let limit = reason.limit(&inputs, limits.quiet, config);
+    if !retirement && plan::exceeds_outputs(&inputs, canonical_target, limit) {
         *canonical_rejections += 1;
         return rejected(Rejection::MoreOutputs);
     }
     let protected = fanout::gaps(&inputs, files);
     let mut cuts: Vec<_> = protected.iter().map(|gap| gap.max.clone()).collect();
-    if optional {
-        let min = inputs
-            .iter()
-            .filter(|f| f.live() > 0)
-            .map(|f| f.bounds().0)
-            .min();
-        let max = inputs
-            .iter()
-            .filter(|f| f.live() > 0)
-            .map(|f| f.bounds().1)
-            .max();
-        if let (Some(min), Some(max)) = (min, max) {
-            for file in files
-                .iter()
-                .filter(|f| f.live() > 0 && !inputs.iter().any(|i| i.key == f.key))
-            {
-                for bound in [file.bounds().0, file.bounds().1] {
-                    if min < bound && bound < max {
-                        cuts.push(bound.to_vec());
-                    }
-                    if cuts.len() > config.max_boundaries {
-                        return rejected(Rejection::Boundaries);
-                    }
-                }
-            }
-        }
+    if witnesses.len() >= 2 {
+        cuts.push(witnesses[witnesses.len() / 2].min.clone());
     }
     cuts.sort();
     cuts.dedup();
+    if cuts.len() > config.max_boundaries {
+        return rejected(Rejection::Boundaries);
+    }
     let estimated = match plan::estimate(&inputs, &cuts, config) {
         Ok(outputs) => outputs,
-        Err(EngineError::ResourceExhausted {
-            resource: "compaction estimated outputs",
-        }) => return rejected(Rejection::OutputCapacity),
+        Err(EngineError::ResourceExhausted { .. }) => return rejected(Rejection::OutputCapacity),
         Err(error) => return Err(error),
     };
-    if estimated.len() > inputs.len() {
+    if estimated.len() > limit {
         return rejected(Rejection::MoreOutputs);
     }
-    let horizon = config.reference_ranges as f64;
-    let metadata = inputs
-        .iter()
-        .map(|file| file.state.data().metadata().length() as f64)
-        .sum::<f64>();
-    let mut urgent = false;
-    let (reason, gain, saved) = if inputs.len() == 1 {
-        let file = &inputs[0];
-        let dead = (file.bytes() as f64 - file.live_bytes()).max(0.0);
-        // Reclaim one copy. The descriptor survives a partial purge.
-        let removed = if file.live() == 0 { metadata } else { 0.0 };
-        (
-            Reason::DeadRows,
-            file.deleted() as f64 / file.rows() as f64,
-            dead * (1.0 + horizon) + removed * horizon,
-        )
+    let gain = if reason == Reason::SmallFiles {
+        1.0 - estimated.len() as f64 / inputs.len() as f64
     } else {
-        if inputs.len() < threshold {
-            return rejected(Rejection::NoOverlap);
-        }
-        urgent = fanout::relieves_warning(&inputs, catalog, config.warn_fanout);
-        if !limits.quiet && !urgent && !plan::homogeneous(&inputs, config) {
-            return rejected(Rejection::Incompatible);
-        }
-        let segments = fanout::scan(&inputs, config.max_boundaries)?;
-        let mut mass = fanout::Mass::default();
-        for cell in &segments {
-            mass.add(cell.weight, cell.fanout);
-        }
-        // A narrow range reads the weighted fanout of input files, then
-        // one output. Packing alone avoids only fixed descriptor work.
-        let overlap = mass.gain(threshold, urgent, config).map(|gain| {
-            let fanout = mass.excess() + 1.0;
-            let fraction = (fanout / inputs.len() as f64 - 1.0 / estimated.len() as f64).max(0.0);
-            let live = inputs.iter().map(|file| file.live_bytes()).sum::<f64>();
-            (
-                Reason::Overlap,
-                gain,
-                (fraction * live + gain * metadata) * horizon,
-            )
-        });
-        let packing = plan::packing_gain(&inputs, estimated.len(), threshold, config)
-            .map(|gain| (Reason::SmallFiles, gain, gain * metadata * horizon));
-        // Use the stronger proof once. Prefer packing on ties because it
-        // does not require a live overlap witness at commit.
-        match (overlap, packing) {
-            (Some(a), Some(b)) if a.2 > b.2 => a,
-            (_, Some(b)) => b,
-            (Some(a), None) => a,
-            _ if segments.iter().any(|s| s.fanout >= threshold) => {
-                return rejected(Rejection::ReadGain);
-            }
-            _ => return rejected(Rejection::NoOverlap),
-        }
+        gain
     };
-    let (bytes, relocation_bytes, metadata_bytes) = cost(&inputs, estimated.len(), limits.exact);
-    let benefit_bytes = saved - bytes;
-    if benefit_bytes <= 0.0 {
-        return rejected(Rejection::ReadGain);
-    }
-    // The shared queue still compares normalized gain per byte across histories.
-    let score = gain / bytes;
+    let (bytes, relocation_bytes, metadata_bytes) = if retirement {
+        (input_bytes as f64, 0, config.target_bytes)
+    } else {
+        cost(&inputs, estimated.len(), limits.exact)
+    };
+    let score = gain / bytes.max(1.0);
     let identity = PlanIdentity {
         inputs: inputs.iter().map(|f| f.key.clone()).collect(),
         cuts: cuts.clone(),
@@ -248,8 +243,7 @@ fn evaluate_set(
     Ok(Evaluation::Candidate(Candidate {
         allocation: None,
         quiet: limits.quiet,
-        benefit_bytes,
-        roi: benefit_bytes / bytes,
+        witnesses,
         inputs,
         cuts,
         protected,
@@ -287,16 +281,67 @@ pub(crate) fn choose(
     )
 }
 
-fn rank(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
-    left.roi
-        .total_cmp(&right.roi)
-        .then_with(|| left.benefit_bytes.total_cmp(&right.benefit_bytes))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchKey {
+    layout: Generation,
+    generation: Generation,
+    quiet: bool,
+    automatic: bool,
+    threshold: usize,
+    moved_rows: u64,
+    input: u64,
+    memory: u64,
+    io: Option<(u64, usize)>,
+    target: (usize, u64, usize),
 }
 
-fn windows(files: &[Arc<Entry>], limit: usize) -> impl Iterator<Item = &[Arc<Entry>]> {
-    (0..files.len()).flat_map(move |start| {
-        (start + 1..=files.len().min(start + limit)).map(move |end| &files[start..end])
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Retirement,
+    Overlap,
+    Large,
+    Small,
+    Pairs,
+    Packing,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cursor {
+    key: SearchKey,
+    phase: Phase,
+    start: usize,
+    width: usize,
+    blocked: bool,
+    deferred: bool,
+}
+
+impl Cursor {
+    fn advance(&mut self, len: usize, max: usize) {
+        self.width += 1;
+        if self.width > max || self.start + self.width > len {
+            self.start += 1;
+            self.width = 1;
+        }
+    }
+}
+
+impl Selection {
+    // A large, high-ranking plan must not hide a feasible smaller set.
+    fn fits_window(&mut self, plan: &Candidate, limits: Limits<'_>) -> bool {
+        let Some((remaining, retries)) = limits.io else {
+            return true;
+        };
+        let charge = plan.reservation(limits.config, retries);
+        if charge <= remaining {
+            return true;
+        }
+        if charge > limits.config.io_budget_bytes_per_window {
+            self.capacity_conflict = true;
+        } else {
+            self.deferred = true;
+        }
+        false
+    }
 }
 
 pub(crate) fn choose_for_rewrite(
@@ -308,135 +353,250 @@ pub(crate) fn choose_for_rewrite(
     deadline: Instant,
     mut excluded: impl FnMut(&Candidate) -> bool,
 ) -> Result<Selection, EngineError> {
-    let Limits {
-        config,
-        canonical_target,
-        ..
-    } = limits;
-    let files: Vec<_> = catalog.entries.values().cloned().collect();
-    let segments = fanout::scan(&files, config.max_boundaries)?;
-    let max_fanout = segments.iter().map(|s| s.fanout).max().unwrap_or(0);
-    let warnings: Vec<_> = segments
-        .into_iter()
-        .filter(|s| s.point && s.fanout >= config.warn_fanout)
-        .collect();
+    let config = limits.config;
+    let key = SearchKey {
+        layout: catalog.layout,
+        generation: catalog.descriptors,
+        quiet: limits.quiet,
+        automatic: limits.automatic,
+        threshold,
+        moved_rows,
+        input: config.input_bytes,
+        memory: config.memory_bytes,
+        io: limits.io,
+        target: (
+            config.target_rows,
+            config.target_bytes,
+            config.max_output_files,
+        ),
+    };
+    let mut cursor = limits.resume.filter(|c| c.key == key).unwrap_or(Cursor {
+        key,
+        phase: Phase::Retirement,
+        start: 0,
+        width: 1,
+        blocked: false,
+        deferred: false,
+    });
     let mut result = Selection {
         quiet: limits.quiet,
         candidate: None,
-        max_fanout,
+        max_fanout: 0,
         examined: 0,
-        capacity_conflict: false,
         dead_waiting: false,
         rejections: Rejections::default(),
         canonical_rejections: 0,
         policy_exclusions: 0,
+        resume: None,
+        capacity_conflict: cursor.blocked,
+        deferred: cursor.deferred,
     };
-    let mut best_open: Option<Candidate> = None;
-    let mut best_dead: Option<Candidate> = None;
-    // Preserve FileKey order within both size classes. Only the search
-    // windows are filtered. Gap and neighborhood proofs see the full catalog.
-    let mut tiers = [Vec::new(), Vec::new()];
-    if !limits.quiet {
-        for file in &files {
-            tiers[usize::from(file.small(config))].push(file.clone());
+    // Bound all resident scratch, including cloned endpoint keys and candidate neighborhoods.
+    let mut scratch = 0u64;
+    for file in catalog.entries.values() {
+        scratch = scratch
+            .saturating_add(1024 + 32 * (file.bounds().0.len() + file.bounds().1.len()) as u64);
+        if scratch > config.memory_bytes {
+            result.capacity_conflict = true;
+            return Ok(result);
         }
     }
-    let homogeneous = tiers
-        .iter()
-        .flat_map(|tier| windows(tier, config.max_inputs));
-    let all = if limits.quiet || !warnings.is_empty() {
-        files.as_slice()
-    } else {
-        &[]
-    };
-    let search = homogeneous
-        .map(|w| (w, false))
-        .chain(windows(all, config.max_inputs).map(|w| (w, !limits.quiet)));
-    for (window, mixed_only) in search {
-        if Instant::now() >= deadline {
-            return Err(EngineError::MaintenanceDeadline {
-                phase: "compaction selection",
-            });
-        }
-        let largest = window
+    let files: Vec<_> = catalog.entries.values().cloned().collect();
+    let live: Vec<_> = files.iter().filter(|f| f.live() > 0).cloned().collect();
+    let mut warnings = Vec::new();
+    if cursor.phase == Phase::Retirement {
+        for file in files
             .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.live_bytes().total_cmp(&b.live_bytes()))
-            .map(|(i, _)| i)
-            .expect("nonempty window");
-        for omit in [false, true] {
-            if omit && window.len() < 3 {
-                continue;
+            .filter(|file| file.live() == 0)
+            .skip(cursor.start)
+        {
+            if result.examined >= limits.windows || Instant::now() >= deadline {
+                result.resume = Some(cursor);
+                return Ok(result);
             }
-            let inputs: Vec<_> = window
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !omit || *i != largest)
-                .map(|(_, f)| f.clone())
-                .collect();
-            if mixed_only && plan::homogeneous(&inputs, config) {
-                continue;
-            }
-            let live = inputs.iter().map(|f| f.live()).sum::<u64>();
-            if live > moved_rows
-                || super::catalog::commit_bytes(live, inputs.len()) > config.memory_bytes
-            {
-                result.examined += 1;
-                result.rejections.add(Rejection::MovedRows);
-                continue;
-            }
-            for optional in [false, true] {
-                if optional && inputs.len() == 1 {
-                    continue;
-                }
-                result.examined += 1;
-                let evaluation = evaluate_set(
-                    inputs.clone(),
-                    &files,
-                    limits,
-                    threshold,
-                    optional,
-                    &warnings,
-                    &mut result.canonical_rejections,
-                )?;
-                let candidate = match evaluation {
-                    Evaluation::Candidate(candidate) => candidate,
-                    Evaluation::Rejected(rejection) => {
-                        result.rejections.add(rejection);
-                        if inputs.len() == 1
-                            && inputs[0].deleted() > 0
-                            && (inputs[0].live() > config.target_rows as u64
-                                || inputs[0].live_bytes() > config.target_bytes as f64 * 0.9
-                                || inputs[0].canonical_bytes(canonical_target) > canonical_target)
-                        {
-                            result.capacity_conflict = true;
-                        }
+            result.examined += 1;
+            cursor.start += 1;
+            match evaluate_set(
+                vec![file.clone()],
+                &files,
+                limits,
+                threshold,
+                &[],
+                &mut result.canonical_rejections,
+            )? {
+                Evaluation::Candidate(plan) if !excluded(&plan) => {
+                    if !result.fits_window(&plan, limits) {
+                        cursor.deferred = result.deferred;
+                        cursor.blocked = result.capacity_conflict;
                         continue;
                     }
-                };
-                if excluded(&candidate) {
-                    result.rejections.add(Rejection::Excluded);
-                    continue;
+                    result.candidate = Some(plan);
+                    return Ok(result);
                 }
-                let best = if candidate.reason == Reason::DeadRows {
-                    result.dead_waiting = true;
-                    &mut best_dead
-                } else {
-                    &mut best_open
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|old| rank(&candidate, old).is_gt())
-                {
-                    *best = Some(candidate);
+                _ => {
+                    cursor.blocked = true;
+                    result.capacity_conflict = true;
                 }
             }
         }
+        cursor.phase = Phase::Overlap;
+        cursor.start = 0;
     }
-    result.candidate = match (best_open, best_dead) {
-        (Some(open), Some(dead)) if !serve_dead && !rank(&open, &dead).is_lt() => Some(open),
-        (open, dead) => dead.or(open),
-    };
+    match fanout::scan(&live, config.max_boundaries) {
+        Ok(segments) => {
+            result.max_fanout = segments.iter().map(|s| s.fanout).max().unwrap_or(0);
+            warnings.extend(
+                segments
+                    .into_iter()
+                    .filter(|s| s.point && s.fanout >= config.warn_fanout),
+            );
+        }
+        Err(EngineError::ResourceExhausted { .. }) => {
+            result.capacity_conflict = true;
+            return Ok(result);
+        }
+        Err(error) => return Err(error),
+    }
+    let mut tiers = [Vec::new(), Vec::new()];
+    if !limits.quiet {
+        for file in &live {
+            tiers[usize::from(file.small(config))].push(file.clone());
+        }
+        if tiers.iter().any(Vec::is_empty) {
+            tiers = Default::default();
+        }
+    }
+    // Overlap windows first, then pairs beyond a contiguous window, then
+    // adjacent packing and single-file purges. Never skip a live neighbor for packing.
+    let mut best: Option<Candidate> = None;
+    loop {
+        let phase = cursor.phase;
+        let source = match phase {
+            Phase::Large => &tiers[0],
+            Phase::Small => &tiers[1],
+            _ => &live,
+        };
+        if cursor.start >= source.len() {
+            cursor.phase = match phase {
+                Phase::Retirement => unreachable!("handled before overlap scan"),
+                Phase::Overlap => Phase::Large,
+                Phase::Large => Phase::Small,
+                Phase::Small => Phase::Pairs,
+                Phase::Pairs if best.is_none() => Phase::Packing,
+                Phase::Pairs | Phase::Packing => break,
+            };
+            cursor.start = 0;
+            cursor.width = 1;
+            continue;
+        }
+        if result.examined >= limits.windows || Instant::now() >= deadline {
+            if best.is_none() {
+                cursor.blocked = result.capacity_conflict;
+                cursor.deferred = result.deferred;
+                result.resume = Some(cursor);
+            }
+            break;
+        }
+        let start = cursor.start;
+        let width = cursor.width;
+        let window = &source[start..start + width];
+        result.examined += 1;
+        let pair = phase == Phase::Pairs;
+        let last = &window[width - 1];
+        let disjoint = window[0].bounds().1 < last.bounds().0;
+        let max_width = if !pair {
+            config.max_inputs
+        } else if disjoint {
+            1
+        } else {
+            source.len()
+        };
+        cursor.advance(source.len(), max_width);
+        if phase != Phase::Packing && (width < 2 || disjoint || pair && width < 3) {
+            continue;
+        }
+        // A partially overlapping window with no common intersection can
+        // only pack in full catalog order. It gets no extra overlap output.
+        if width > 1
+            && !pair
+            && !disjoint
+            && (phase == Phase::Packing) == fanout::intersection(window).is_some()
+        {
+            continue;
+        }
+        let inputs = if pair {
+            vec![window[0].clone(), last.clone()]
+        } else {
+            window.to_vec()
+        };
+        let rows = inputs.iter().map(|f| f.live()).sum::<u64>();
+        let evaluation = evaluate_set(
+            inputs,
+            &files,
+            limits,
+            threshold,
+            &warnings,
+            &mut result.canonical_rejections,
+        )?;
+        let candidate = match evaluation {
+            Evaluation::Rejected(reason) => {
+                result.rejections.add(reason);
+                if matches!(
+                    reason,
+                    Rejection::InputBytes | Rejection::OutputCapacity | Rejection::Boundaries
+                ) || reason == Rejection::MoreOutputs && (width == 1 || !disjoint)
+                {
+                    result.capacity_conflict = true;
+                }
+                continue;
+            }
+            Evaluation::Candidate(plan) => plan,
+        };
+        if rows > moved_rows
+            || super::catalog::commit_bytes(rows, candidate.inputs.len()) > config.memory_bytes
+        {
+            result.rejections.add(Rejection::MovedRows);
+            result.capacity_conflict = true;
+            continue;
+        }
+        if limits.automatic
+            && !limits.quiet
+            && candidate.reason == Reason::Overlap
+            && candidate
+                .inputs
+                .iter()
+                .any(|f| f.changed.is_some_and(|at| at.elapsed() < config.interval))
+        {
+            result.deferred = true;
+            continue;
+        }
+        if !result.fits_window(&candidate, limits) {
+            continue;
+        }
+        if excluded(&candidate) {
+            result.rejections.add(Rejection::Excluded);
+            result.capacity_conflict = true;
+            continue;
+        }
+        result.dead_waiting |= candidate.reason == Reason::DeadRows;
+        let rank = |plan: &Candidate| {
+            (
+                serve_dead && plan.reason == Reason::DeadRows,
+                plan.urgent,
+                plan.inputs.len(),
+            )
+        };
+        if best.as_ref().is_none_or(|old| {
+            rank(&candidate)
+                .cmp(&rank(old))
+                .then_with(|| candidate.gain.total_cmp(&old.gain))
+                .then_with(|| candidate.score.total_cmp(&old.score))
+                .is_gt()
+        }) {
+            best = Some(candidate);
+        }
+    }
+    result.candidate = best;
     Ok(result)
 }
 
@@ -445,89 +605,22 @@ mod tests {
     use super::super::select;
     use super::super::tests::{choose, config, example};
     #[test]
-    fn m9_dead_rows_credit_space_and_scan_but_not_surviving_metadata() {
+    fn m9_dead_rows_do_not_need_forecast_profit() {
         use super::super::tests::entry;
-        let mut cfg = super::CompactionConfig::default();
-        let purge = |file, cfg: &super::CompactionConfig| {
-            select::evaluate(vec![file], &[], cfg, cfg.fan_in, false)
-                .unwrap()
-                .candidate()
-        };
-        let file = entry("dead", 1, 100, 100, 30, 10000);
-        let (cost, _, _) = select::cost(std::slice::from_ref(&file), 1, Default::default());
-        let plan = purge(file, &cfg).unwrap();
-        assert_eq!(plan.benefit_bytes, 3000.0 * 33.0 - cost);
-        assert_eq!(plan.roi, plan.benefit_bytes / cost);
-        cfg.deleted_percent = 1;
-        assert!(purge(entry("tiny", 1, 65, 65, 1, 6500), &cfg).is_none());
-        let file = entry("gone", 1, 100, 100, 100, 10000);
-        let (cost, _, _) = select::cost(std::slice::from_ref(&file), 0, Default::default());
-        assert_eq!(
-            purge(file, &cfg).unwrap().benefit_bytes,
-            10000.0 * 65.0 - cost
-        );
-    }
-
-    #[test]
-    fn m9_overlap_prices_fanout_per_output_and_pk_relocation() {
-        use super::super::tests::{entry, with_patch};
         let cfg = super::CompactionConfig {
-            target_rows: 160000,
+            deleted_percent: 1,
             ..Default::default()
         };
-        // A four-file overlap and two disjoint spans. Redistribute the same
-        // 480k rows to vary weighted fanout without changing relocation cost.
-        for (shared, fanout, eligible) in [(64000, 2.6, false), (88000, 3.2, true)] {
-            let files: Vec<_> = (0..6)
-                .map(|i| {
-                    let rows = if i < 4 {
-                        shared
-                    } else {
-                        (480000 - 4 * shared) / 2
-                    };
-                    let start = if i < 4 { 1 } else { i * 200000 };
-                    with_patch(
-                        &entry(&format!("f{i}"), start, start + rows - 1, rows, 0, 4096),
-                        rows * 46 - 4096,
-                    )
-                })
-                .collect();
-            let (cost, pk, _) = select::cost(&files, 3, Default::default());
-            let saved = ((fanout / 6.0 - 1.0 / 3.0) * 480000.0 * 46.0
-                + (1.0 - 1.0 / fanout) * 6.0 * 4096.0)
-                * 32.0;
-            assert!(saved > cost - pk as f64);
-            assert_eq!(saved > cost, eligible);
-            let choice = select::evaluate_set(
-                files.clone(),
-                &files,
-                select::test_limits(&cfg, true),
-                cfg.fan_in,
-                false,
-                &[],
-                &mut 0,
-            )
-            .unwrap();
-            if eligible {
-                let plan = choice.candidate().unwrap();
-                assert_eq!(plan.estimated.len(), 3);
-                assert!((plan.benefit_bytes - (saved - cost)).abs() < 0.01);
-            } else {
-                assert!(matches!(
-                    choice,
-                    super::Evaluation::Rejected(super::Rejection::ReadGain)
-                ));
-            }
+        for deleted in [1, 30, 100] {
+            let file = entry("dead", 1, 100, 100, deleted, 10000);
+            let plan = select::evaluate(vec![file], &[], &cfg, cfg.fan_in, false)
+                .unwrap()
+                .candidate()
+                .unwrap();
+            assert_eq!(plan.retirement(), deleted == 100);
+            assert_eq!(plan.max_outputs(&cfg), usize::from(deleted != 100));
+            assert_eq!(plan.gain, deleted as f64 / 100.0);
         }
-        let files: Vec<_> = (0..4)
-            .map(|i| entry(&format!("f{i}"), 1, 80000, 80000, 0, 4000000))
-            .collect();
-        let plan = select::evaluate(files.clone(), &files, &cfg, 4, false)
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(plan.estimated.len(), 2);
-        assert_eq!(plan.reason, super::Reason::Overlap);
     }
 
     #[test]
@@ -578,4 +671,33 @@ fn m9_cross_tier_priority_stays_per_byte() {
     // still compares normalized gain per byte with ordinal jobs.
     let (bytes, _, _) = cost(&files, 2, Default::default());
     assert_eq!(plan.score, 0.75 / bytes);
+}
+
+#[test]
+fn m9_adjacent_partial_overlap_requires_packing_reduction() {
+    use super::tests::{choose, config, entry};
+    let mut cfg = config(100);
+    cfg.max_output_files = 2;
+    // The first four intervals form a staircase. A wide first interval
+    // can also span the last neighbor without a common intersection.
+    for end in [2, 8] {
+        let files = [(0, end), (1, 3), (1, 5), (4, 6), (7, 7)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (a, b))| entry(&format!("f{i}"), a, b, 30, 0, 500))
+            .collect::<Vec<_>>();
+        let plan = choose(&files, &cfg).candidate.unwrap();
+        assert_eq!(plan.reason, Reason::SmallFiles);
+        assert_eq!(plan.inputs.len(), 5);
+        assert_eq!(plan.max_outputs(&cfg), 2);
+        assert_eq!(plan.estimated.len(), 2);
+        let mut skipped = files.clone();
+        skipped.remove(2);
+        assert!(
+            evaluate(skipped, &files, &cfg, 4, false)
+                .unwrap()
+                .candidate()
+                .is_none()
+        );
+    }
 }

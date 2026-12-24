@@ -560,57 +560,6 @@ async fn profile_index_publication() {
     close(&service, &tables).await;
 }
 
-#[test]
-#[ignore = "compare index builders on identical revisions"]
-fn profile_revision_reduction() {
-    // Final-mutation reduction, measured on identical fixed raw input.
-    let def = super::tests::definition("comparison");
-    let cfg = crate::common::config::WriteConfig {
-        index_cpu_budget: Duration::from_secs(1),
-        ..Default::default()
-    };
-    for (name, duplicate) in [("unique", false), ("duplicate", true)] {
-        let input = batch((0..2048).map(|i| if duplicate { 1 } else { i }).collect());
-        let raw = raw_store(&def, vec![input]);
-        let pin = raw.pin(def.identity().clone(), 0, 1).unwrap();
-        let empty = crate::index::IndexSnapshot::empty(&def);
-        let mut baseline = Vec::new();
-        let mut reduced = Vec::new();
-        for sample in 0..10 {
-            let sequential =
-                || crate::index::snapshot::build_sequential(&empty, &def, &pin, &cfg).unwrap();
-            let reduced_build =
-                || crate::index::snapshot::build(&empty, &def, &pin, &cfg, || false).unwrap();
-            let (a, b) = if sample % 2 == 0 {
-                (sequential(), reduced_build())
-            } else {
-                let b = reduced_build();
-                (sequential(), b)
-            };
-            roots_equal(&a.roots, &b.roots, &def);
-            assert_eq!(a.edits, 2048);
-            assert_eq!(b.edits, if duplicate { 1 } else { 2048 });
-
-            baseline.push(a.cpu.as_nanos());
-            reduced.push(b.cpu.as_nanos());
-            eprintln!(
-                "index_sample,{name},rep={sample},sequential_ns={},reduced_ns={},rows={},tree_updates={}",
-                a.cpu.as_nanos(),
-                b.cpu.as_nanos(),
-                b.rows,
-                b.edits
-            );
-        }
-        eprintln!(
-            "q_reduction,{name},rows=2048,samples=10,sequential_p50_ns={},reduced_p50_ns={},sequential_p95_ns={},reduced_p95_ns={}",
-            percentile(&mut baseline, 50),
-            percentile(&mut reduced, 50),
-            percentile(&mut baseline, 95),
-            percentile(&mut reduced, 95)
-        );
-    }
-}
-
 impl WriteTable {
     pub(crate) fn hold_accepted_for_test(&self, available: u64) -> crate::resources::Lease {
         use crate::resources::Claim;

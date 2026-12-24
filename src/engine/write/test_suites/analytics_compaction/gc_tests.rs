@@ -18,7 +18,7 @@ use crate::object_store::{ObjectError, ObjectIdentity, ReadTarget};
 use crate::resources::Retained;
 use crate::storage::analytics::file_write::FileWriter;
 
-struct CachedGraph;
+pub(in crate::write) struct CachedGraph;
 impl GraphSource for CachedGraph {
     fn children(&self, _: GraphRequest) -> BoxFuture<'_, Result<Vec<ObjectIdentity>, EngineError>> {
         Box::pin(async { panic!("collector must use its persisted graph") })

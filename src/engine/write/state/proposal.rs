@@ -80,9 +80,12 @@ impl Backend for UnavailableBackend {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProposalMode {
     Checkpoint,
+    DirectRetirement,
     PhysicalRewrite,
     OrdinalMaintenance,
 }
+
+pub(crate) const PHYSICAL_LANE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) trait Proposal: Send + Sync {
     fn mode(&self) -> ProposalMode;
@@ -93,6 +96,7 @@ pub(crate) trait Proposal: Send + Sync {
     fn stage_ordinal_fixture(&mut self);
     fn view(&self) -> &Arc<ReadView>;
     fn stats(&self) -> file_write::UploadStats;
+    fn catch_up(&self, head: Option<Arc<ReadView>>) -> BoxFuture<'_, Result<(), EngineError>>;
     fn freeze(
         &self,
         head: Arc<ReadView>,
@@ -119,6 +123,11 @@ pub(crate) struct Relocation {
 }
 
 pub(crate) struct Bundle {
+    pub waiter: Option<
+        tokio::sync::watch::Sender<
+            Option<Result<crate::common::identity::CommitPoint, EngineError>>,
+        >,
+    >,
     pub proposal: Arc<dyn Proposal>,
     pub directory: Directory,
     pub report: LocalReady,

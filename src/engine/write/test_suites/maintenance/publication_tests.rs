@@ -34,6 +34,9 @@ impl From<CheckpointPhase> for Hold {
 pub(super) struct Hooks {
     phase: Mutex<Option<Hold>>,
     pub(super) pause_acquisitions: AtomicUsize,
+    pub(super) exact_fault: Mutex<Option<crate::directory::checkpoint::Rollover>>,
+    pub(super) physical_seals: AtomicUsize,
+    pub(super) physical_preparations: AtomicUsize,
     pub(super) busy: AtomicUsize,
     pub(super) advisory: AtomicBool,
     pub(super) expire: AtomicBool,
@@ -366,6 +369,10 @@ pub(super) fn packing_config(dir: &tempfile::TempDir) -> KivoConfig {
     let mut c = configured(dir);
     c.compaction.reference_ranges = 256;
     c
+}
+
+pub(crate) async fn clear_read_cache(table: &WriteTable) {
+    crate::query::cache_tests::clear(&table.inner.service.queries).await;
 }
 
 pub(crate) fn configured(dir: &tempfile::TempDir) -> KivoConfig {

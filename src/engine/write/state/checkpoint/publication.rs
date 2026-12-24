@@ -47,14 +47,14 @@ pub(in crate::write) struct PhysicalCompletionBudget {
 pub(in crate::write) enum InstallMode {
     Paused(String),
     Physical(Box<PhysicalCompletionBudget>),
-    OrdinalMaintenance,
+    Carry,
     Advancing(Box<Mutex<Option<CatchUp>>>),
 }
 impl InstallMode {
     pub(in crate::write) fn pause(&self) -> Option<&str> {
         match self {
             Self::Paused(token) => Some(token),
-            Self::Advancing(_) | Self::Physical(_) | Self::OrdinalMaintenance => None,
+            Self::Advancing(_) | Self::Physical(_) | Self::Carry => None,
         }
     }
 }
@@ -238,7 +238,43 @@ pub(super) enum Round {
     },
 }
 
+/// Demand follows an advancing round through local readiness and resolution.
+#[derive(Default)]
+pub(super) struct Activity {
+    service: Option<crate::resources::pressure::Pressure>,
+    advancing: Option<crate::resources::pressure::Demand>,
+}
+
+impl Activity {
+    pub(super) fn new(service: crate::resources::pressure::Pressure) -> Self {
+        Self {
+            service: Some(service),
+            advancing: None,
+        }
+    }
+
+    pub(super) fn observe(&mut self, round: &Round) {
+        match round {
+            Round::Queued { input }
+                if input.capture().indexed_csn() > input.capture().checkpoint_csn() =>
+            {
+                self.advancing = self.service.as_ref().map(|s| s.checkpoint());
+            }
+            Round::Idle | Round::Installed { .. } | Round::Debt { .. } | Round::Cleaning { .. } => {
+                self.advancing = None
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Round {
+    pub(in crate::write) fn compaction_uploaded_bytes(&self) -> Option<u64> {
+        self.bundle()
+            .filter(|bundle| bundle.proposal.compacting())
+            .map(|bundle| bundle.proposal.stats().charged_bytes())
+    }
+
     pub(super) fn bundle(&self) -> Option<&Bundle> {
         match self {
             Round::Ready { bundle, .. }
@@ -437,6 +473,17 @@ impl Round {
     }
 }
 impl Round {
+    pub(super) fn return_physical(&mut self) -> Option<Bundle> {
+        if !matches!(self,Round::Publishing{bundle,step:Step::Upload} if bundle.proposal.mode()==crate::write::proposal::ProposalMode::PhysicalRewrite)
+        {
+            return None;
+        }
+        let Round::Publishing { bundle, .. } = self.take() else {
+            unreachable!()
+        };
+        Some(bundle)
+    }
+
     pub(super) fn start_upload(&mut self) -> Result<(), EngineError> {
         *self = match self.take() {
             Round::Ready {

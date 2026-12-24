@@ -525,40 +525,6 @@ async fn admission_counters_follow_i_q_c_recovery_and_last_buffer_owner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "admission cost with fixed live PK and growing original result history"]
-async fn profile_admission_result_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = configured(&dir);
-    c.backlog.enabled = true;
-    // Keep the v1 full rewrite capacity from confounding the admission measurement.
-    c.checkpoint.memory_bytes = 256 << 20;
-    c.checkpoint.resident_bytes = 512 << 20;
-    c.write.maintenance_bytes = 1 << 30;
-    c.checkpoint.retry_interval = Duration::from_millis(20);
-    let (_, service, tables) = fixture(&c, &["profile"]).await;
-    let t = &tables[0];
-    bind(t, &c).await;
-    let mut count = 0;
-    for target in [16, 128, 1024] {
-        while count < target {
-            t.put(batch(vec![1])).await.unwrap();
-            count += 1;
-        }
-        checkpoint(t).await;
-        assert_admission_counters(t);
-        let gate = t.inner.gate.lock().unwrap();
-        let started = Instant::now();
-        for _ in 0..100_000 {
-            std::hint::black_box(t.admit_backlog(&gate, 0)).unwrap();
-        }
-        let ns = started.elapsed().as_nanos() / 100_000;
-        eprintln!("admission results={target} live_pk=1 samples=100000 mean_wall_ns={ns}");
-        drop(gate);
-    }
-    close(&service, &tables).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_rounds_recover_and_terminal_sources_stay_stopped() {
     use crate::domain::error::{RemotePhase, RetryClass};
     use crate::object_store::ObjectError;

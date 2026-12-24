@@ -1,63 +1,24 @@
 //! PK artifacts use the same output identity, receipt cache and CAS as data.
-use std::collections::{BTreeMap, BTreeSet};
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use tokio::task;
 
 use super::{FreezeState, Ready, RetirementCandidates};
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
 use crate::common::metrics::ElapsedMicros;
 use crate::directory::checkpoint::base_snapshot;
-use crate::directory::{DirectorySnapshot, ExactLocation, Generation};
+use crate::directory::{DirectorySnapshot, Generation};
 use crate::domain::error::EngineError;
-use crate::index::EncodedKey;
 use crate::storage::analytics::file_write::{DataObjects, EncodedFile};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects + 'static> Ready<S> {
-    // Freeze runs under the publication CPU permit. Bound each lookup batch
-    // independently of the number of compaction output rows.
-    pub(super) fn check_exact_origins(
-        &self,
-        previous: &DirectorySnapshot,
-        expectations: &BTreeMap<Vec<u8>, ExactLocation>,
-        expected_skips: &BTreeSet<Vec<u8>>,
-    ) -> Result<(), EngineError> {
-        if expectations.is_empty() {
-            return Ok(());
-        }
-        let exact = previous
-            .exact
-            .as_ref()
-            .ok_or_else(|| checkpoint::corrupt("compaction exact directory absent"))?;
-        let mut inputs = expectations.iter().peekable();
-        while inputs.peek().is_some() {
-            let batch: Vec<_> = inputs.by_ref().take(128).collect();
-            let keys = batch
-                .iter()
-                .map(|(key, _)| EncodedKey::from_record(key))
-                .collect::<Result<Vec<_>, _>>()?;
-            let values = exact.lookup_batch(&keys, self.config.memory_bytes)?;
-            if values.len() != batch.len() {
-                return Err(checkpoint::corrupt("compaction PK result association"));
-            }
-            for ((key, expected), value) in batch.into_iter().zip(values) {
-                let matches = value.as_ref() == Some(expected);
-                if matches == expected_skips.contains(key) {
-                    return Err(checkpoint::corrupt(
-                        "compaction exact PK mismatch outside D_new",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(super) async fn exact_directory(
         &self,
         state: &mut FreezeState,
@@ -87,22 +48,72 @@ impl<S: DataObjects + 'static> Ready<S> {
             .map_err(|_| EngineError::Closed)?;
         let cached = state.exact.clone();
         let requested = crate::write::table_core::exact_rewrite_requested(self.table()?.as_ref())?;
-        let prepared = task::spawn_blocking(move || {
+        // Protect one ordinary bounded L0 layer, in addition to the tier rebuild allowance.
+        let reserve = if self.mapping.is_some() {
+            crate::common::config::EXACT_MIN_MEMORY_BYTES
+                / crate::common::config::EXACT_L0_LAYERS as u64
+        } else {
+            0
+        };
+        #[cfg(test)]
+        let fault = self
+            .table()?
+            .publication_hooks
+            .exact_fault
+            .lock()
+            .unwrap()
+            .take();
+        let prepared = crate::resources::pressure::blocking(move || {
             let _permit = permit;
-            build.prepare(cached, requested, checkpoint, caps)
+            build.prepare(
+                cached,
+                requested,
+                checkpoint,
+                caps,
+                reserve,
+                #[cfg(test)]
+                fault,
+            )
         })
         .await
         .map_err(checkpoint::worker_error)?;
         drop(prepare_timer);
         let prepared = match prepared {
+            Err(
+                e @ EngineError::ResourceExhausted {
+                    resource: "physical exact rollover",
+                },
+            ) => {
+                crate::write::table_core::request_exact_rewrite(
+                    self.table()?.as_ref(),
+                    &previous.identity,
+                )?;
+                return Err(e);
+            }
             Err(EngineError::ReservationRejected(rejection))
                 if rejection.dimension == "exact memory layers" =>
             {
+                use crate::write::table_core::request_exact_rewrite;
+                let table = self.table()?;
+                if self.mapping.is_some() {
+                    request_exact_rewrite(&table, &previous.identity)?;
+                    if let Some(other) = rejection
+                        .history
+                        .as_ref()
+                        .filter(|h| **h != previous.identity)
+                    {
+                        // A victim can disappear between admission and routing.
+                        match request_exact_rewrite(&table, other) {
+                            Ok(()) | Err(EngineError::Closed) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    return Err(EngineError::ResourceExhausted {
+                        resource: "physical exact rollover",
+                    });
+                }
                 if let Some(history) = &rejection.history {
-                    crate::write::table_core::request_exact_rewrite(
-                        self.table()?.as_ref(),
-                        history,
-                    )?;
+                    request_exact_rewrite(&table, history)?;
                 }
                 return Err(EngineError::ReservationRejected(rejection));
             }
@@ -114,15 +125,40 @@ impl<S: DataObjects + 'static> Ready<S> {
         }
         state.exact = Some(candidate.clone());
         let encoded = encoded_caps(bytes.len());
-        let delta = self
-            .object(
-                state,
-                &format!("pk-delta-{}", generation.0),
-                ObjectKind::PkDelta,
-                bytes,
-                encoded,
-            )
-            .await?;
+        let patches = if self.mapping.is_some() {
+            std::mem::take(&mut state.columns)
+        } else {
+            BTreeMap::new()
+        };
+        let deadline = state
+            .deadline
+            .ok_or_else(|| checkpoint::corrupt("exact deadline"))?;
+        let delta_name = format!("pk-delta-{}", generation.0);
+        let delta = self.object(state, &delta_name, ObjectKind::PkDelta, bytes, encoded);
+        // One patch ticket beside the parent-bound PK ticket. Join both on
+        // failure, so no accepted upload outlives the proposal.
+        let upload = async {
+            let mut receipts = Vec::new();
+            for (name, file) in patches {
+                let object = self
+                    .writer
+                    .upload_before(
+                        crate::storage::analytics::file_write::DataRole::Patch,
+                        file,
+                        self.key(&name)?,
+                        deadline,
+                        Some(self.output.clone()),
+                    )?
+                    .wait()
+                    .await?
+                    .data;
+                receipts.push((name, object));
+            }
+            Ok::<_, EngineError>(receipts)
+        };
+        let (delta, receipts) = tokio::join!(delta, upload);
+        state.objects.extend(receipts?);
+        let delta = delta?;
         let mut directory = (*candidate).clone();
         if directory.requires_snapshot() {
             // Authentication of the old index proves that reused children were

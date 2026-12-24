@@ -67,6 +67,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
     let result = commit::prepare(
         mapping,
         &candidate,
+        &mut commit::Rejection::LostProgress,
         snapshot.clone(),
         snapshot,
         &catalog,
@@ -404,6 +405,12 @@ async fn m9_manifest_retries_are_charged_once_on_success_and_exhaustion() {
         assert_eq!(job.installed, !exhaust);
         assert_eq!(job.upload_attempt_bytes, attempts);
         assert_eq!(attempts[5], observed);
+        assert_eq!(
+            sample.lifecycle.upload_attempt_bytes,
+            attempts.iter().sum::<u64>()
+        );
+        assert!(sample.lifecycle.upload_requests > failures as u64);
+        assert_eq!(sample.lifecycle.settled_io_bytes, sample.io_window_bytes);
         assert_eq!(
             attempts.iter().sum::<u64>(),
             after.upload_attempt_bytes - before.upload_attempt_bytes

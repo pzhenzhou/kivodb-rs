@@ -409,6 +409,10 @@ impl QueryService {
         self.spill.get().unwrap().manager().spilling_progress()
     }
 
+    pub(crate) fn demand(&self) -> (watch::Receiver<usize>, watch::Receiver<usize>) {
+        self.registry.demand()
+    }
+
     #[cfg(test)]
     pub(crate) fn active_queries(&self) -> usize {
         self.registry.active_queries()

@@ -1,9 +1,7 @@
 //! A model that follows the real write path for fidelity checks.
-use std::sync::Arc;
 
-use super::model::{File, FileId, Measured, Model, Operation, Phase, PolicyState, policy_step};
-use crate::checkpoint::compaction::fanout;
-use crate::checkpoint::compaction::plan::PlanIdentity;
+use super::model::{File, Model, Operation, Phase, PolicyState, policy_step};
+use crate::checkpoint::compaction::plan::Candidate;
 use crate::common::config::CompactionConfig;
 
 /// Integer shape of one data file, compared between the model and the real
@@ -30,7 +28,7 @@ pub(crate) struct Shape {
 pub(crate) struct Mirror {
     model: Model,
     policy: PolicyState,
-    predicted: Option<Arc<PlanIdentity>>,
+    predicted: Option<Candidate>,
 }
 impl Mirror {
     pub(crate) fn new(rows_per_file: usize, target_rows: usize) -> Self {
@@ -57,8 +55,8 @@ impl Mirror {
         shapes
     }
 
-    /// Runs the simulator's own selection twice: with the real encoded sizes
-    /// and file ids in `files`, which advances the failure records like the
+    /// Runs the simulator's own selection twice: with the real file descriptors
+    /// (including metadata lengths) in `files`, which advances the failure records like the
     /// real check, and with the model's fixed bytes per row and its own names,
     /// which changes no state.
     pub(crate) fn predict(&mut self, files: &[RealFile]) -> Prediction {
@@ -77,13 +75,7 @@ impl Mirror {
         assert_eq!(model.len(), real.len(), "file counts differ");
         for ((shape, id), file) in model.into_iter().zip(real) {
             assert_eq!(shape, file.shape, "file shapes differ");
-            self.model.measured.insert(
-                id,
-                Measured {
-                    bytes: file.bytes,
-                    name: file.name,
-                },
-            );
+            self.model.measured.insert(id, file.state);
         }
         let real_bytes = select(&self.model, &mut self.policy).map(|(shapes, identity)| {
             self.predicted = Some(identity);
@@ -98,7 +90,7 @@ impl Mirror {
     /// Records that the real publication gate rejected the predicted plan.
     pub(crate) fn reject_predicted(&mut self) {
         let identity = self.predicted.take().expect("a predicted plan");
-        self.policy.rejected.push(identity);
+        self.policy.rejected.push(identity.identity);
     }
 
     /// The visible keys: one live row per key, in key order.
@@ -113,92 +105,48 @@ impl Mirror {
         Shape {
             dead_rows: potential.dead_rows,
             files: potential.files,
-            live_fanout: potential.live_fanout,
+            live_fanout: potential.excess + self.model.live_rows() as u64,
             live_rows: self.model.owners.len(),
         }
     }
 
-    /// Rewrites the files with these input shapes and returns the split plan
-    /// that reproduces the real layout `after`. The selector chooses between
-    /// the protected-gap plan and the plan with non-input boundaries; the
-    /// model must reproduce the real result with exactly one of them.
-    pub(crate) fn rewrite(&mut self, inputs: &[FileShape], after: &[FileShape]) -> SplitPlan {
-        let mut chosen = Vec::new();
-        for input in inputs {
-            let id = self
-                .model
-                .files
-                .iter()
-                .find(|(id, file)| file.shape() == *input && !chosen.contains(*id))
-                .map(|(id, _)| *id)
-                .expect("real input exists in the model");
-            chosen.push(id);
-        }
-        let mut predictions = Vec::new();
-        for plan in [SplitPlan::ProtectedGaps, SplitPlan::NonInputBoundaries] {
-            let cuts = self.cuts(&chosen, plan);
-            let mut model = self.model.clone();
-            let merged = model.merge(&chosen);
-            let split = model.split(&merged, &cuts, chosen.len());
-            model.publish(&chosen, split.outputs);
-            let mut shapes: Vec<_> = model.files.values().map(File::shape).collect();
-            shapes.sort_unstable();
-            if shapes == after {
-                self.model = model;
-                return plan;
-            }
-            predictions.push((plan, shapes));
-        }
-        panic!("no split plan reproduces the real layout {after:?}: {predictions:?}");
-    }
-
-    /// The cuts of `select::evaluate` for one plan, in key order.
-    fn cuts(&self, chosen: &[FileId], plan: SplitPlan) -> Vec<Vec<u8>> {
-        let catalog = self.model.catalog();
-        let entries: Vec<_> = catalog.entries.values().cloned().collect();
-        let input_entries: Vec<_> = entries
+    /// Replay only the predicted cuts and check the actual published layout.
+    pub(crate) fn rewrite(
+        &mut self,
+        inputs: &[FileShape],
+        after: &[FileShape],
+        decode: fn(&[u8]) -> u64,
+    ) -> SplitPlan {
+        let plan = self.predicted.take().expect("predicted job");
+        let chosen: Vec<_> = plan
+            .inputs
             .iter()
-            .filter(|entry| chosen.contains(&self.model.file_of(entry.state.data().file_id())))
-            .cloned()
+            .map(|f| self.model.file_of(f.state.data().file_id()))
             .collect();
-        let mut cuts: Vec<_> = fanout::gaps(&input_entries, &entries)
-            .into_iter()
-            .map(|gap| gap.max)
+        assert_eq!(inputs.len(), chosen.len());
+        let merged = self.model.merge(&chosen);
+        let cuts: Vec<_> = plan
+            .cuts
+            .iter()
+            .map(|cut| decode(cut).to_be_bytes().to_vec())
             .collect();
-        if plan == SplitPlan::NonInputBoundaries {
-            let live = || {
-                chosen
-                    .iter()
-                    .map(|id| &self.model.files[id])
-                    .filter(|file| file.live > 0)
-            };
-            if let (Some(low), Some(high)) =
-                (live().map(File::min).min(), live().map(File::max).max())
-            {
-                for (id, file) in &self.model.files {
-                    if file.live == 0 || chosen.contains(id) {
-                        continue;
-                    }
-                    for bound in [file.min(), file.max()] {
-                        if low < bound && bound < high {
-                            cuts.push(bound.to_be_bytes().to_vec());
-                        }
-                    }
-                }
-            }
+        let split = self.model.split(&merged, &cuts, chosen.len());
+        self.model
+            .publish(&chosen, split.outputs, plan.max_outputs(&self.model.config));
+        assert_eq!(self.files(), after);
+        if plan.witnesses.len() >= 2 {
+            SplitPlan::NonInputBoundaries
+        } else {
+            SplitPlan::ProtectedGaps
         }
-        cuts.sort();
-        cuts.dedup();
-        cuts
     }
 }
 
-/// One file of the real path: its shape, encoded data bytes and file id.
+/// One file of the real path: its shape and persisted descriptor.
 #[derive(Clone, Debug)]
 pub(crate) struct RealFile {
     pub shape: FileShape,
-    pub bytes: u64,
-    pub name: String,
+    pub state: crate::format::FileState,
 }
 
 /// Sorted input shapes that the simulator's selector chooses.
@@ -207,7 +155,7 @@ pub(crate) struct Prediction {
     pub model_bytes: Option<Vec<FileShape>>,
 }
 
-fn select(model: &Model, policy: &mut PolicyState) -> Option<(Vec<FileShape>, Arc<PlanIdentity>)> {
+fn select(model: &Model, policy: &mut PolicyState) -> Option<(Vec<FileShape>, Candidate)> {
     let step = policy_step(&model.catalog(), &model.config, policy, Phase::Writing);
     let candidate = step.candidate?;
     let mut shapes: Vec<_> = candidate
@@ -216,10 +164,10 @@ fn select(model: &Model, policy: &mut PolicyState) -> Option<(Vec<FileShape>, Ar
         .map(|entry| model.files[&model.file_of(entry.state.data().file_id())].shape())
         .collect();
     shapes.sort_unstable();
-    Some((shapes, candidate.identity.clone()))
+    Some((shapes, candidate))
 }
 
-/// The two split plans that the selector evaluates for a candidate.
+/// Whether an external separator was required.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SplitPlan {
     ProtectedGaps,

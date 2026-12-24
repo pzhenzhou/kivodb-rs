@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use super::catalog::{Catalog, Generation};
 use super::fanout::Bounds;
 use super::mapping::Mapping;
-use super::plan::{Candidate, Reason};
+use super::plan::Candidate;
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
 use crate::domain::error::EngineError;
@@ -15,8 +15,15 @@ use crate::index::base::{DeletionRequest, DeletionSource, DirectorySnapshot};
 use crate::resources::Retained;
 use crate::storage::analytics::{FileState, SelectionMode};
 
+#[derive(Clone, Copy)]
+pub(crate) enum Rejection {
+    ChangedBase,
+    ChangedPatch,
+    ExternalOverlap,
+    LostProgress,
+}
+
 pub(crate) struct Commit {
-    pub live_inputs: Vec<Bounds>,
     pub origins: BTreeMap<(usize, u64), Origin>,
     pub positions: Vec<Vec<super::mapping::Record>>,
     pub deleted: Vec<Vec<u64>>,
@@ -31,6 +38,7 @@ pub(crate) struct Origin {
 pub(crate) async fn prepare(
     mapping: Arc<Mapping>,
     candidate: &Candidate,
+    rejection: &mut Rejection,
     capture: Arc<DirectorySnapshot>,
     head: Arc<DirectorySnapshot>,
     catalog: &Catalog,
@@ -47,11 +55,9 @@ pub(crate) async fn prepare(
     {
         return Err(checkpoint::corrupt("compaction head catalog identity"));
     }
-    checkpoint::bound(
-        "compaction head boundaries",
-        catalog.entries.len() as u64 * 2,
-        config.max_boundaries as u64,
-    )?;
+    if candidate.inputs.len() != mapping.inputs.len() {
+        return Err(checkpoint::corrupt("compaction input count"));
+    }
     let reject = || EngineError::CompactionNoBenefit;
     let mut inputs = Vec::new();
     let mut added = Vec::new();
@@ -60,8 +66,9 @@ pub(crate) async fn prepare(
     let mut deletion_bytes = 0u64;
     for old in &mapping.inputs {
         let key = crate::format::page::FileKey::from_file(old.data());
+        *rejection = Rejection::ChangedBase;
         let current = catalog.entries.get(&key.encoded()).ok_or_else(reject)?;
-        if current.state.data() != old.data() || current.state.patches() != old.patches() {
+        if current.state.data() != old.data() {
             return Err(reject());
         }
         // A dense selection now needs one u64 per deleted row. Check the
@@ -103,7 +110,7 @@ pub(crate) async fn prepare(
     let files: Vec<_> = catalog.entries.values().cloned().collect();
     let old_mapping = mapping.clone();
     let output_rows: Vec<_> = outputs.iter().map(|(_, rows)| *rows).collect();
-    let mut commit = tokio::task::spawn_blocking(move || {
+    let commit = crate::resources::pressure::blocking(move || {
         let _lease = lease;
         let mut origins = BTreeMap::new();
         let mut positions = Vec::with_capacity(added.len());
@@ -167,7 +174,6 @@ pub(crate) async fn prepare(
             return Err(checkpoint::corrupt("compaction output mapping coverage"));
         }
         Ok::<_, EngineError>(Commit {
-            live_inputs: Vec::new(),
             origins,
             positions,
             deleted: output_deleted,
@@ -186,98 +192,72 @@ pub(crate) async fn prepare(
         .filter(|input| input.live() > 0)
         .map(|input| Bounds::of(input))
         .collect();
-    for output in &live_outputs {
-        for other in files
-            .iter()
-            .filter(|file| file.live() > 0 && !inputs.iter().any(|input| input.key == file.key))
-        {
-            let minimum = output.min.as_slice().max(other.bounds().0);
-            let maximum = output.max.as_slice().min(other.bounds().1);
-            if minimum <= maximum && !covered(minimum, maximum, &live_inputs) {
-                return Err(reject());
-            }
+    *rejection = Rejection::LostProgress;
+    let overlap = candidate.reason == super::plan::Reason::Overlap;
+    if overlap {
+        let common = super::fanout::intersection(&inputs).ok_or_else(reject)?;
+        let witnesses = super::fanout::witnesses(&inputs, &files, &common);
+        let emitted: Vec<_> = outputs.iter().map(|(bounds, _)| bounds.clone()).collect();
+        if !super::fanout::separated(&emitted, &witnesses) {
+            return Err(reject());
         }
     }
-    if outputs.len() > inputs.len()
+    if outputs.len() > candidate.max_outputs(config)
         || outputs
             .windows(2)
             .any(|pair| pair[0].0.max >= pair[1].0.min)
-        || (inputs.len() > 1 && !super::plan::balanced(&inputs, config.merge_base))
     {
         return Err(reject());
     }
-    // D_new stays physically present. It cannot supply a purge or improve
-    // the packing ratio. Reject a disappearing input before using its span.
-    match candidate.reason {
-        Reason::DeadRows if capture_dead > 0 && candidate.inputs[0].purge(config) => {}
-        Reason::SmallFiles
-            if super::plan::packing_gain(&inputs, outputs.len(), candidate.threshold, config)
-                .is_some() => {}
-        Reason::Overlap if inputs.len() == live_inputs.len() => {
-            let segments = super::fanout::scan(&files, config.max_boundaries)?;
-            let urgent = super::fanout::relieves_warning(&inputs, &segments, config.warn_fanout);
-            if !candidate.quiet && !urgent && !super::plan::homogeneous(&inputs, config) {
-                return Err(reject());
-            }
-            // Output files partition the sorted merge. Discount new tombstones
-            // from each coverage run without reading any row a second time.
-            let mut mass = super::fanout::Mass::default();
-            let mut runs = mapping.coverage.iter();
-            let mut run = runs.next();
-            let mut offset = 0;
-            for ((_, rows), deleted) in outputs.iter().zip(&commit.deleted) {
-                let mut pos = 0;
-                while pos < *rows {
-                    let &(end, count) = run.ok_or_else(reject)?;
-                    if end <= offset + pos {
-                        return Err(reject());
-                    }
-                    let stop = (end - offset).min(*rows);
-                    let removed = deleted.partition_point(|&n| n < stop)
-                        - deleted.partition_point(|&n| n < pos);
-                    mass.add((stop - pos - removed as u64) as f64, count);
-                    pos = stop;
-                    if end == offset + pos {
-                        run = runs.next();
-                    }
-                }
-                offset += rows;
-            }
-            if run.is_some() || mass.gain(candidate.threshold, urgent, config).is_none() {
-                return Err(reject());
-            }
-        }
-        _ => return Err(reject()),
+    let cuts: Vec<_> = live_outputs
+        .iter()
+        .flat_map(|b| [b.min.clone(), b.max.clone()])
+        .collect();
+    let cells = super::fanout::scan_with(&files, &cuts, config.max_boundaries)?;
+    // Every added tombstone is still present in the output, so only
+    // deletions already omitted at capture count as physical purges.
+    if let Err(reason) = certify(
+        &cells,
+        &live_inputs,
+        &live_outputs,
+        !overlap && (capture_dead > 0 || outputs.len() < inputs.len()),
+    ) {
+        *rejection = reason;
+        return Err(reject());
     }
     if Instant::now() >= deadline {
         return Err(EngineError::MaintenanceDeadline {
             phase: "compaction head validation",
         });
     }
-    commit.live_inputs = live_inputs;
     Ok(commit)
 }
 
-fn covered(minimum: &[u8], maximum: &[u8], inputs: &[Bounds]) -> bool {
-    let mut cursor = minimum;
-    loop {
-        let Some(end) = inputs
-            .iter()
-            .filter(|bounds| bounds.min.as_slice() <= cursor && bounds.max.as_slice() >= cursor)
-            .map(|bounds| bounds.max.as_slice())
-            .max()
-        else {
-            return false;
+// The sweep cuts at every old and new endpoint. An interval covers an
+// entire cell or none of its interior, even when the endpoints touch.
+fn certify(
+    cells: &[super::fanout::Segment],
+    inputs: &[Bounds],
+    outputs: &[Bounds],
+    mut improved: bool,
+) -> Result<(), Rejection> {
+    for cell in cells {
+        let count = |bounds: &[Bounds]| {
+            bounds
+                .iter()
+                .filter(|b| b.min <= cell.bounds.min && b.max >= cell.bounds.max)
+                .count()
         };
-        if end >= maximum {
-            return true;
+        let before = cell.fanout.saturating_sub(1);
+        let after = (cell.fanout - count(inputs) + count(outputs)).saturating_sub(1);
+        if after > before {
+            return Err(Rejection::ExternalOverlap);
         }
-        if end == cursor {
-            return false;
-        }
-        cursor = end;
+        improved |= after < before;
     }
+    improved.then_some(()).ok_or(Rejection::LostProgress)
 }
+
 /// Merge sorted, unique deletion positions. A missing captured deletion means
 /// that the newer head violates the monotonic-deletion contract.
 fn added_deletions(before: &[u64], after: &[u64]) -> Result<Vec<u64>, EngineError> {
@@ -360,14 +340,6 @@ async fn deleted(
     Ok(result)
 }
 
-/// The original witness is useful only while multiple live head inputs cover it.
-pub(crate) fn live_overlap(inputs: &[Bounds], cluster: &[u8]) -> bool {
-    inputs
-        .iter()
-        .filter(|bounds| bounds.min.as_slice() <= cluster && cluster <= bounds.max.as_slice())
-        .count()
-        > 1
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,21 +371,41 @@ mod tests {
         assert!(added_deletions(&[u64::MAX], &[]).is_err());
     }
 
-    #[test]
-    fn live_overlap_requires_two_head_inputs_covering_the_witness() {
-        let overlapping = Bounds {
-            min: vec![1],
-            max: vec![9],
+    #[tokio::test(start_paused = true)]
+    async fn m9_s11_closed_endpoints_open_gaps_and_strict_progress() {
+        use super::super::fanout::Segment;
+        let range = |a, b| Bounds {
+            min: vec![a],
+            max: vec![b],
         };
-        let unrelated = Bounds {
-            min: vec![10],
-            max: vec![12],
+        let inputs = [range(1, 2), range(4, 5)];
+        let outputs = [range(1, 5)];
+        let cell = |a, b, n| Segment {
+            bounds: range(a, b),
+            point: a == b,
+            fanout: n,
+            weight: 0.0,
         };
-        assert!(live_overlap(
-            &[overlapping.clone(), overlapping.clone()],
-            &[5]
+        assert!(certify(&[cell(2, 4, 0)], &inputs, &outputs, true).is_ok());
+        for hidden in [cell(2, 4, 1), cell(3, 3, 1)] {
+            assert!(matches!(
+                certify(&[hidden], &inputs, &outputs, true),
+                Err(Rejection::ExternalOverlap)
+            ));
+        }
+        assert!(matches!(
+            certify(&[cell(1, 1, 1)], &inputs, &inputs, false),
+            Err(Rejection::LostProgress)
         ));
-        assert!(!live_overlap(&[overlapping.clone(), unrelated], &[5]));
-        assert!(!live_overlap(&[overlapping], &[5]));
+        assert!(
+            certify(
+                &[cell(2, 2, 2)],
+                &[range(1, 2), range(2, 4)],
+                &outputs,
+                false
+            )
+            .is_ok()
+        );
+        assert!(super::super::fanout::scan_with(&[], &[vec![1], vec![2]], 1).is_err());
     }
 }

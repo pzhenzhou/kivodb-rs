@@ -26,6 +26,24 @@ use crate::write::table_core::Table;
 use crate::write::{failed, indexing};
 use crate::{checkpoint, common};
 
+/// Freeze drives remote requests. Charge only the polls that execute work.
+async fn with_cpu<T>(
+    table: &Table,
+    work: impl Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    let mut work = std::pin::pin!(work);
+    let mut acquire = std::pin::pin!(cpu(table));
+    std::future::poll_fn(|cx| {
+        let _permit = std::task::ready!(acquire.as_mut().poll(cx))?;
+        let result = work.as_mut().poll(cx);
+        if result.is_pending() {
+            acquire.set(cpu(table));
+        }
+        result
+    })
+    .await
+}
+
 pub(super) async fn start_analytics(
     table: &Arc<Table>,
     remote: &Remote,
@@ -34,9 +52,12 @@ pub(super) async fn start_analytics(
     proposal: Arc<dyn Proposal>,
 ) -> Result<CommitPoint, EngineError> {
     let capture = proposal.view().clone();
-    let ordinal = proposal.mode() == ProposalMode::OrdinalMaintenance;
+    let carry = matches!(
+        proposal.mode(),
+        ProposalMode::OrdinalMaintenance | ProposalMode::DirectRetirement
+    );
     let physical_rewrite = proposal.mode() == ProposalMode::PhysicalRewrite;
-    if ordinal
+    if carry
         && (capture.identity() != &head.current.history
             || capture.base_manifest() != Some(&head.current.manifest)
             || capture.checkpoint_csn() != head.current.checkpoint
@@ -77,8 +98,12 @@ pub(super) async fn start_analytics(
         .lock()
         .map_err(|_| failed())?
         .require_round_deadline()?;
+    let deadline = if physical_rewrite {
+        deadline.min(tokio::time::Instant::now() + crate::write::proposal::PHYSICAL_LANE)
+    } else {
+        deadline
+    };
     hook(table, CheckpointPhase::Upload).await;
-    let permit = cpu(table).await?;
     let head_view = table
         .publication
         .lock()
@@ -92,12 +117,20 @@ pub(super) async fn start_analytics(
         return Err(checkpoint::corrupt("compaction publication head changed"));
     }
     let build = proposal.clone();
-    let result = task::spawn(async move {
-        let _permit = permit;
-        build.freeze(head_view, deadline).await
-    })
-    .await;
+    let owner = table.clone();
+    let result =
+        task::spawn(async move { with_cpu(&owner, build.freeze(head_view, deadline)).await }).await;
     let stats = proposal.stats();
+    // A reversible handoff retains the cumulative writer. Only the final
+    // freeze contributes its upload totals to checkpoint statistics.
+    if let Ok(Err(
+        e @ EngineError::ResourceExhausted {
+            resource: "physical catch-up required" | "physical exact rollover",
+        },
+    )) = &result
+    {
+        return Err(e.clone());
+    }
     table
         .checkpoint
         .lock()
@@ -107,7 +140,7 @@ pub(super) async fn start_analytics(
     // Snapshot cumulative writer counters before propagating any failure.
     if proposal.compacting() {
         crate::write::table_core::compaction_update(table, |state| {
-            state.record_freeze(&id, stats.attempts_by_class);
+            state.record_uploads(Some(&id), &stats);
             Ok(())
         })?;
     }
@@ -162,7 +195,7 @@ pub(super) async fn start_analytics(
     let manifest_attempt_bytes = manifest_size.saturating_mul(attempts as u64);
     if proposal.compacting() {
         crate::write::table_core::compaction_update(table, |state| {
-            state.record_manifest(&id, manifest_attempt_bytes);
+            state.record_manifest(&id, attempts as u64, manifest_attempt_bytes);
             if manifest.is_err() {
                 return Ok(());
             }
@@ -190,7 +223,7 @@ pub(super) async fn start_analytics(
     frozen.snapshot.lease = Some(Retained::new((frozen.snapshot.lease.take(), pin.clone())));
     drop(frozen.construction);
     drop(proposal);
-    let (prepared, mode) = if ordinal {
+    let (prepared, mode) = if carry {
         table
             .checkpoint
             .lock()
@@ -205,7 +238,7 @@ pub(super) async fn start_analytics(
             reader: None,
             ..capture.as_ref().clone()
         };
-        (Arc::new(template), InstallMode::OrdinalMaintenance)
+        (Arc::new(template), InstallMode::Carry)
     } else if let Some(relocation) = frozen.relocation {
         table
             .checkpoint
@@ -525,4 +558,28 @@ async fn prepare_analytics(
         roots,
         tail: pin,
     })
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_remote_wait_returns_compute_permit() {
+    use crate::api::ServiceLifecycle;
+    use crate::write::tests::{config, fixture};
+    let dir = tempfile::tempdir().unwrap();
+    let (_wal, _service, tables) = fixture(&config(&dir), &["cpu"]).await;
+    let table = &tables[0].inner;
+    let slots = &table.service.checkpoint_cpu;
+    let before = slots.available_permits();
+    let (send, wait) = tokio::sync::oneshot::channel();
+    let mut freeze = Box::pin(with_cpu(table, async {
+        assert_eq!(slots.available_permits(), before - 1);
+        wait.await.unwrap();
+        assert_eq!(slots.available_permits(), before - 1);
+        Ok(())
+    }));
+    assert!(futures_util::poll!(&mut freeze).is_pending());
+    assert_eq!(slots.available_permits(), before);
+    send.send(()).unwrap();
+    freeze.await.unwrap();
+    assert_eq!(slots.available_permits(), before);
+    tables[0].close().await.unwrap();
 }

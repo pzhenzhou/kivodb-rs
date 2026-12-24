@@ -308,54 +308,6 @@ async fn dictionary_and_hot_put_fit_default_budgets_and_replay() {
     db.close().await.unwrap();
 }
 
-/// Fixed size that both the baseline and the revised estimator admit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measure Put through queryable publication"]
-async fn profile_put_to_queryable() {
-    for (label, hot) in [("unique", false), ("hot", true)] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::initialize(Arc::new(Memory::default()), configured(&dir), "db".into())
-            .await
-            .unwrap();
-        let t = create(&db, "events").await;
-        let batch = rows(
-            Arc::new(Int64Array::from_iter_values(
-                (0..128).map(|i| if hot { 1 } else { i }),
-            )),
-            vec!["x"; 128],
-        );
-        let start = std::time::Instant::now();
-        let commit = t
-            .put(Put {
-                records: batch.records,
-                timeout: None,
-            })
-            .await
-            .unwrap();
-        let ingest = start.elapsed();
-        t.await_indexed(commit.commit_point()).await.unwrap();
-        let indexed_csn = start.elapsed();
-        let pin = t
-            .inner
-            .publication
-            .lock()
-            .unwrap()
-            .runs
-            .pin(t.identity().clone(), 0, 1)
-            .unwrap();
-        let record = pin.records().next().unwrap();
-        eprintln!(
-            "public_put,{label},rows=128,put_ns={},queryable_ns={},workspace={},retained={}",
-            ingest.as_nanos(),
-            indexed_csn.as_nanos(),
-            record.q_workspace,
-            record.q_lease.as_ref().unwrap().amount("Q retained")
-        );
-        assert_eq!(commit.original.affected_rows, 128);
-        db.close().await.unwrap();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn indexed_put_shrinks_q_retained_and_real_time_tolerates_unindexed_lag() {
     use arrow_array::{Int64Array, RecordBatch, StringArray};

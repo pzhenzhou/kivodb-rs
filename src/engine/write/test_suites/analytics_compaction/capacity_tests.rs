@@ -64,7 +64,7 @@ fn snapshot_artifacts(table: &super::super::WriteTable) -> u64 {
 }
 
 /// The rolling I/O window records what a published job read and uploaded,
-/// not its worst-case reservation (`target_bytes` per input and attempt).
+/// not its worst-case reservation (`target_bytes` per allowed output plus upload attempts).
 /// The window here holds one reservation and a half, so the second job is
 /// admitted only when the first job settled at its actual bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -77,7 +77,7 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
     config.checkpoint.rows_per_file = 64;
     config.checkpoint.max_files = 1024;
     let attempts = config.analytics_write.retry_attempts as u64 + 1;
-    let reservation = config.compaction.target_bytes * 3 * attempts;
+    let reservation = config.compaction.target_bytes * 4 * (1 + attempts);
     config.compaction.io_budget_bytes_per_window = reservation * 3 / 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (service, table, _memory, reader) = setup(&config).await;
@@ -233,24 +233,21 @@ async fn m9_writer_limit_and_premature_flush() {
                 .unwrap();
             let result = table.request_compaction().unwrap().wait().await.unwrap();
             assert_eq!(
-                result.compaction.is_some(),
-                !full,
-                "rows={rows} full={full}"
+                result.compaction.unwrap().output_files,
+                if full { 2 } else { 1 }
             );
-            if !full {
-                table.publish_checkpoint().unwrap().wait().await.unwrap();
-                table.discard_local_checkpoint().await.unwrap();
-            }
+            table.publish_checkpoint().unwrap().wait().await.unwrap();
+            table.discard_local_checkpoint().await.unwrap();
             let snapshot = table.read_view().unwrap().directories().unwrap().clone();
             let files = fixture_files(&reader, snapshot).await;
-            assert_eq!(files.len(), if full { 4 } else { 1 });
+            assert_eq!(files.len(), if full { 2 } else { 1 });
             assert_eq!(
                 files.iter().map(|f| f.data().row_count()).sum::<u64>(),
                 4 * count as u64
             );
             let sample = table.maintenance_sample().compaction;
             let mut jobs = sample.lifecycle.jobs();
-            assert_eq!(jobs.len(), usize::from(!full));
+            assert_eq!(jobs.len(), 1);
             if let Some(job) = jobs.next_back() {
                 assert_eq!(job.reason, "SmallFiles");
                 assert_eq!(job.input_rows, job.output_rows);
@@ -278,6 +275,17 @@ async fn m9_writer_limit_and_premature_flush() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m9_drain_advances_during_construction_and_revalidates_parked_work() {
+    for patch in [false, true] {
+        advance_during_build(patch, false).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1d_sole_encoder_two_outputs_survive_advancing_cut() {
+    advance_during_build(true, true).await;
+}
+
+async fn advance_during_build(patch: bool, two_outputs: bool) {
     use std::time::Duration;
 
     use tokio::sync::Semaphore;
@@ -286,20 +294,26 @@ async fn m9_drain_advances_during_construction_and_revalidates_parked_work() {
     use crate::write::lanes::MaintenanceHost;
     use crate::write::maintenance;
     use crate::write::tests::until;
-    for patch in [false, true] {
+    {
         let dir = tempfile::tempdir().unwrap();
         let mut c = super::super::publication_tests::packing_config(&dir);
         c.compaction.enabled = true;
         c.compaction.fan_in = 4;
         c.checkpoint.rows_per_file = 128;
         c.checkpoint.max_files = 1024;
-        c.compaction.target_rows = 256;
+        c.compaction.target_rows = if two_outputs { 128 } else { 256 };
+        assert_eq!(c.analytics_write.jobs, 1);
         c.write.maintenance_bytes += c.compaction.memory_bytes;
-        let (_, table, memory, reader) = setup(&c).await;
+        let (service, table, memory, reader) = setup(&c).await;
         // Keep the one-cell update sparse. A two-row file triggers dense
         // promotion, which needs a range reader absent in this isolated fixture.
         for start in [0, 128, 256, 384] {
-            super::compaction_flush_values(&table, (start..start + 64).collect()).await;
+            let ids = if two_outputs {
+                (0..64).map(|i| i * 4 + start / 128).collect()
+            } else {
+                (start..start + 64).collect()
+            };
+            super::compaction_flush_values(&table, ids).await;
         }
         until(|| table.inner.try_claim_maintenance()).await;
         table.inner.begin_maintenance_turn();
@@ -326,10 +340,16 @@ async fn m9_drain_advances_during_construction_and_revalidates_parked_work() {
             result = &mut job => panic!("unexpected completion {result:?}"),
         }
         let committed = if patch {
-            table
-                .update(crate::api::Update::new(batch(vec![2]).records))
-                .await
-                .unwrap()
+            let mut update = batch(vec![2]).records;
+            update = arrow_array::RecordBatch::try_new(
+                update.schema(),
+                vec![
+                    update.column(0).clone(),
+                    Arc::new(arrow_array::StringArray::from(vec!["z-new-value"])),
+                ],
+            )
+            .unwrap();
+            table.update(crate::api::Update::new(update)).await.unwrap()
         } else {
             table.put(batch(vec![500])).await.unwrap()
         };
@@ -357,8 +377,13 @@ async fn m9_drain_advances_during_construction_and_revalidates_parked_work() {
         });
         assert!(table.maintenance_sample().compaction_active);
         memory.attempts.lock().unwrap().clear();
+        // The cut has changed the persisted parent. Keep checkpoint demand
+        // active without a FIFO waiter through both output encodes.
+        let upload = two_outputs.then(|| service.pressure.checkpoint());
+        let load = two_outputs.then(|| service.pressure.waiting());
         rows.release.add_permits(4);
         assert!(job.await.unwrap().compaction.is_some());
+        drop((upload, load));
         tokio::time::timeout(Duration::from_secs(10), async {
             while table.maintenance_sample().compaction_active {
                 table.request_maintenance().unwrap();
@@ -374,30 +399,350 @@ async fn m9_drain_advances_during_construction_and_revalidates_parked_work() {
                 table.maintenance_sample().failure
             )
         });
-        assert_eq!(memory.attempts.lock().unwrap().len(), usize::from(!patch));
+        assert_eq!(memory.attempts.lock().unwrap().len(), 1);
         let sample = table.maintenance_sample().compaction;
-        assert_eq!(sample.lifecycle.publications, u64::from(!patch));
+        assert_eq!(sample.lifecycle.publications, 1);
+        assert_eq!(sample.lifecycle.changed_patch, 0);
+        assert_eq!(sample.lifecycle.changed_base, 0);
         table.request_maintenance().unwrap();
         maintenance::turn(&table.inner).await;
         assert_eq!(table.maintenance_sample().compaction.checks, sample.checks);
+        assert_eq!(sample.lifecycle.builds_completed, 1);
+        assert_eq!(sample.lifecycle.pk_sorts, 1);
+        assert_eq!(sample.lifecycle.index_pause_count, 0);
+        if two_outputs {
+            assert_eq!(sample.lifecycle.output_files, 2);
+            assert_eq!(sample.lifecycle.abandoned, 0);
+            assert!(sample.lifecycle.pauses > 0);
+            assert_eq!(service.resources.used("file encoding jobs"), 0);
+        }
         if patch {
-            // The patch invalidated the parked rewrite. The same four files
-            // must still be eligible when the next build reads the new patch.
-            rows.release.add_permits(4);
-            let retry = table.request_compaction().unwrap().wait().await.unwrap();
-            assert!(
-                retry.compaction.is_some(),
-                "patch-only checkpoint suppressed retry: {:?}",
-                table.maintenance_sample().compaction
-            );
-            assert_eq!(sample.no_benefit_entries, 0);
-            table.publish_checkpoint().unwrap().wait().await.unwrap();
+            let view = table.read_view().unwrap();
+            let files = fixture_files(&reader, view.directories().unwrap().clone()).await;
             assert_eq!(
-                table.maintenance_sample().compaction.lifecycle.publications,
+                files
+                    .iter()
+                    .filter(|file| file.patches().objects().next().is_some())
+                    .count(),
                 1
             );
+            assert!(sample.lifecycle.rebased_rows > 0);
         }
         table.inner.release_maintenance();
         table.close().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_dispatch_recaptures_checkpoint_and_expires_ready() {
+    use crate::write::lanes::MaintenanceHost;
+    use crate::write::tests::until;
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = super::super::publication_tests::packing_config(&directory);
+    cfg.compaction.enabled = true;
+    cfg.compaction.fan_in = 2;
+    cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
+    let (service, table, _memory, reader) = setup(&cfg).await;
+    for values in [vec![1, 2], vec![3, 4]] {
+        super::compaction_flush_values(&table, values).await;
+    }
+    until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(LiveFiles {
+                reader: reader.clone(),
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    let queued = || {
+        table
+            .inner
+            .service
+            .compaction_queue
+            .lock()
+            .unwrap()
+            .ready_count()
+            == 1
+    };
+    let hold = || service.compaction_space.clone().acquire_owned();
+    let slot = hold().await.unwrap();
+    let ticket = table.request_compaction().unwrap();
+    until(queued).await;
+    let put = table.put(batch(vec![99])).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
+    let token = table.request_maintenance().unwrap();
+    assert_eq!(token, put.commit_point());
+    drop(slot);
+    assert!(ticket.wait().await.unwrap().compaction.is_none());
+    assert_eq!(table.maintenance_sample().compaction.lifecycle.builds, 0);
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(
+        table.publish_checkpoint().unwrap().wait().await.unwrap(),
+        token
+    );
+    table.discard_local_checkpoint().await.unwrap();
+    let slot = hold().await.unwrap();
+    let ticket = table.request_compaction().unwrap();
+    until(queued).await;
+    super::compaction_flush_values(&table, vec![100]).await;
+    let latest = table.read_view().unwrap().checkpoint_csn();
+    drop(slot);
+    let ready = ticket.wait().await.unwrap();
+    assert!(ready.compaction.is_some());
+    assert_eq!(ready.target.csn, latest);
+    assert_eq!(ready.utilization.result_records, 0);
+    let put = table.put(batch(vec![101])).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
+    let drive = table.request_maintenance().unwrap();
+    assert!(table.publish_checkpoint().is_err());
+    assert!(table.maintenance_sample().compaction_active);
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(
+        table.publish_checkpoint().unwrap().wait().await.unwrap(),
+        drive
+    );
+    table.discard_local_checkpoint().await.unwrap();
+    assert!(table.maintenance_sample().compaction_active);
+    tokio::time::advance(cfg.checkpoint.retry_round_timeout).await;
+    until(|| {
+        service.compaction_space.available_permits() == 1
+            && !table.maintenance_sample().compaction_active
+    })
+    .await;
+    assert_eq!(
+        table
+            .maintenance_sample()
+            .compaction
+            .lifecycle
+            .retention_watchdog,
+        1
+    );
+    assert!(!table.maintenance_sample().compaction_active);
+    table.inner.release_maintenance();
+    table.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s10_same_c_rollover_keeps_waiter_and_rebinds_pk_parent() {
+    rollover(None, 3).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s10_global_layer_refusal() {
+    rollover(
+        Some(crate::directory::checkpoint::Rollover::Layers(None)),
+        1,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s10_other_layer_refusal() {
+    let victim = crate::common::identity::TableHistory {
+        table_id: "victim".into(),
+        history_id: "older".into(),
+    };
+    rollover(
+        Some(crate::directory::checkpoint::Rollover::Layers(Some(victim))),
+        1,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s10_recovery_limit() {
+    rollover(Some(crate::directory::checkpoint::Rollover::Recovery), 1).await;
+}
+
+async fn rollover(mut fault: Option<crate::directory::checkpoint::Rollover>, rounds: u64) {
+    use std::sync::atomic::Ordering;
+
+    use crate::write::lanes::MaintenanceHost;
+    use crate::write::tests::until;
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = super::super::publication_tests::packing_config(&directory);
+    cfg.compaction.enabled = true;
+    cfg.compaction.fan_in = 2;
+    cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
+    let (_, table, memory, reader) = setup(&cfg).await;
+    for values in [vec![1, 2], vec![3, 4]] {
+        super::compaction_flush_values(&table, values).await;
+    }
+    until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(LiveFiles {
+                reader: reader.clone(),
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    let build = table.request_compaction().unwrap().wait().await.unwrap();
+    let id = build.publication.unwrap();
+    let before = table.read_view().unwrap();
+    let start = before.directories().unwrap().generation;
+    let work = crate::write::compaction::work(&table.inner).unwrap();
+    let mut waiters = Vec::new();
+    let hooks = &table.inner.publication_hooks;
+    let control = work
+        .lock()
+        .unwrap()
+        .directory_mut()
+        .unwrap()
+        .job()
+        .unwrap()
+        .clone();
+    let deadline = control.deadline();
+    let coordinator = &table.inner.service.exact_maintenance;
+    let victim = match &fault {
+        Some(crate::directory::checkpoint::Rollover::Layers(Some(id))) => {
+            // Record both requests without starting a second maintenance loop.
+            coordinator.register(id.clone(), &table.inner).unwrap();
+            Some(id.clone())
+        }
+        _ => None,
+    };
+    for round in 1..=rounds {
+        if fault.is_some() {
+            *hooks.exact_fault.lock().unwrap() = fault.take();
+        } else {
+            table.request_exact_rewrite(table.identity()).unwrap();
+        }
+        let waiter = table.publish_checkpoint().unwrap();
+        assert_eq!(waiter.publication_id, id);
+        tokio::select! {
+            _=async{while !work.lock().unwrap().ready(){tokio::task::yield_now().await;}}=>{},
+            result=waiter.clone().wait()=>panic!("premature rollover result {result:?}"),
+        }
+        waiters.push(waiter);
+        if let Some(id) = &victim {
+            assert!(coordinator.requested(id).unwrap());
+        }
+        assert_eq!(hooks.physical_preparations.load(Ordering::Relaxed), 0);
+        assert_eq!(hooks.physical_seals.load(Ordering::Relaxed), 0);
+        assert!(
+            table
+                .inner
+                .service
+                .exact_maintenance
+                .requested(table.identity())
+                .unwrap()
+        );
+        assert_eq!(control.deadline(), deadline);
+        assert_eq!(
+            table.checkpoint_sample().phase,
+            crate::api::CheckpointPhase::Idle
+        );
+        let life = table.maintenance_sample().compaction.lifecycle;
+        assert_eq!((life.lane_exits, life.abandoned), (round, 0));
+        assert_eq!(life.pk_sorts, 1);
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+        let head = table.read_view().unwrap();
+        assert_eq!(head.directories().unwrap().generation, start + round);
+        assert_eq!(head.checkpoint_csn(), before.checkpoint_csn());
+    }
+    let final_waiter = table.publish_checkpoint().unwrap();
+    let point = final_waiter.wait().await.unwrap();
+    assert_eq!(hooks.physical_seals.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        start + rounds + 1
+    );
+    for waiter in waiters {
+        assert_eq!(waiter.wait().await.unwrap(), point);
+    }
+    let life = table.maintenance_sample().compaction.lifecycle;
+    assert_eq!(
+        (
+            life.publications,
+            life.index_pause_count,
+            life.builds_completed
+        ),
+        (1, 0, 1)
+    );
+    {
+        let objects = memory.objects.lock().unwrap();
+        let deltas = objects
+            .iter()
+            .filter(|(key, _)| key.as_str().contains(&format!("/{id}/pk-delta-")))
+            .collect::<Vec<_>>();
+        assert_eq!(deltas.len(), 1);
+        let delta = arrow_ipc::reader::FileReader::try_new(
+            std::io::Cursor::new(deltas[0].1.bytes.as_slice()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            delta.schema().metadata()["kivodb.parent_generation"],
+            (start + rounds).to_string()
+        );
+    }
+    table.inner.release_maintenance();
+    table.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1c_automatic_installs_under_uninterrupted_load() {
+    use crate::write::lanes::MaintenanceHost;
+    use crate::write::tests::until;
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = super::super::publication_tests::packing_config(&directory);
+    cfg.compaction.enabled = true;
+    cfg.compaction.fan_in = 2;
+    cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
+    let (service, table, _memory, reader) = setup(&cfg).await;
+    for values in [vec![1, 2], vec![3, 4]] {
+        super::compaction_flush_values(&table, values).await;
+    }
+    until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(LiveFiles {
+                reader: reader.clone(),
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    let load = service.pressure.waiting();
+    let request = crate::write::compaction::request(
+        &table.inner,
+        crate::write::compaction::Request::Automatic,
+    )
+    .unwrap();
+    let ready = request.wait().await.unwrap();
+    assert!(
+        ready.compaction.is_some(),
+        "active foreground suppressed automatic compaction"
+    );
+    let job = crate::write::compaction::work(&table.inner)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .directory_mut()
+        .unwrap()
+        .job()
+        .unwrap()
+        .clone();
+    crate::write::maintenance::turn(&table.inner).await;
+    until(|| table.maintenance_sample().compaction.lifecycle.publications == 1).await;
+    let life = table.maintenance_sample().compaction.lifecycle;
+    assert!(life.pauses > 0);
+    assert_eq!(job.peak_compute(), 1);
+    assert_eq!(
+        (life.builds, life.abandoned, life.retention_watchdog),
+        (1, 0, 0)
+    );
+    assert!(tokio::time::Instant::now() < job.deadline());
+    drop(load);
+    table.inner.release_maintenance();
+    table.close().await.unwrap();
 }

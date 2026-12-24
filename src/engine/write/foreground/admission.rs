@@ -179,8 +179,6 @@ impl WriteTable {
             || q_state > resources.available(&history)
         {
             drop(resources);
-            #[cfg(test)]
-            super::preparation_profile::record_fallback();
             let measured = match kind {
                 Some(crate::write::mutation::Kind::Delete) => input::delete_input_cost,
                 Some(crate::write::mutation::Kind::Update) => input::update_input_cost,
@@ -260,9 +258,14 @@ impl WriteTable {
         records: arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
     ) -> Result<PendingWrite, EngineError> {
+        let demand = self.inner.service.pressure.enter();
         let prepared = self.prepare_submit(&records, kind)?;
         let mut resources = self.inner.service.resources.lock();
-        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = self
+            .inner
+            .gate
+            .lock()
+            .map_err(|_| super::table_core::poisoned(&self.inner))?;
         check_available(&self.inner, &gate)?;
         self.inner.service.admission.check()?;
         self.admit_backlog(&gate, prepared.bytes)?;
@@ -283,6 +286,7 @@ impl WriteTable {
         gate.accepted += 1;
         gate.pending_bytes += prepared.bytes;
         let accepted = Arc::new(Accepted {
+            _demand: demand,
             table: self.inner.clone(),
             operation: OnceLock::new(),
             completion,
@@ -316,9 +320,14 @@ impl WriteTable {
         if effective_timeout.is_zero() {
             return self.try_submit(records, kind);
         }
+        let demand = self.inner.service.pressure.enter();
         let prepared = self.prepare_submit(&records, kind)?;
         {
-            let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let gate = self
+                .inner
+                .gate
+                .lock()
+                .map_err(|_| super::table_core::poisoned(&self.inner))?;
             check_available(&self.inner, &gate)?;
             self.admit_backlog(&gate, prepared.bytes)?;
         }
@@ -339,12 +348,17 @@ impl WriteTable {
                 // drive the heaviest floating borrower to checkpoint first.
                 let target = heaviest_floating.unwrap_or_else(|| self.identity().clone());
                 self.tables.request_urgent_checkpoint(&target);
+                let _queued = self.inner.service.pressure.waiting();
                 waiter.acquire().await?
             }
         };
         let (accepted, receiver) = loop {
             let mut retired = {
-                let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+                let mut gate = self
+                    .inner
+                    .gate
+                    .lock()
+                    .map_err(|_| super::table_core::poisoned(&self.inner))?;
                 check_available(&self.inner, &gate)?;
                 self.inner.service.admission.check()?;
                 self.admit_backlog(&gate, prepared.bytes)?;
@@ -355,6 +369,7 @@ impl WriteTable {
                     gate.accepted += 1;
                     gate.pending_bytes += prepared.bytes;
                     let accepted = Arc::new(Accepted {
+                        _demand: demand,
                         table: self.inner.clone(),
                         operation: OnceLock::new(),
                         completion,
@@ -371,6 +386,7 @@ impl WriteTable {
             // The write-credit lease bounds waiters. No table lock or
             // operation ID is held while accepted indexing drains.
             let remaining = effective_timeout.saturating_sub(started.elapsed());
+            let _queued = self.inner.service.pressure.waiting();
             if tokio::time::timeout(remaining, retired.changed())
                 .await
                 .is_err()
@@ -422,7 +438,11 @@ impl WriteTable {
                 return Err(error);
             }
         };
-        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = self
+            .inner
+            .gate
+            .lock()
+            .map_err(|_| super::table_core::poisoned(&self.inner))?;
         if gate.pending.contains_key(&operation) {
             let error = EngineError::Conflict {
                 reason: "operation ID collision".into(),

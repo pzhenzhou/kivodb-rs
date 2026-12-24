@@ -30,11 +30,7 @@ pub(super) fn owns_parent(
                     && view.indexed_csn == pending.prepared.indexed_csn
                     && view.view_generation.checked_add(1) == Some(pending.prepared.view_generation)
             }
-            None if matches!(
-                pending.mode,
-                InstallMode::OrdinalMaintenance | InstallMode::Physical(_)
-            ) =>
-            {
+            None if matches!(pending.mode, InstallMode::Carry | InstallMode::Physical(_)) => {
                 index.pause.is_none()
                     && pending.current.checkpoint == original.checkpoint
                     && view
@@ -85,7 +81,7 @@ pub(super) async fn switch(
     }
     let local = pending.confirmed.get().ok_or_else(failed)?;
     let head = local.head.clone();
-    let ordinal = matches!(pending.mode, InstallMode::OrdinalMaintenance);
+    let carry = matches!(pending.mode, InstallMode::Carry);
     let mut prepared = candidate.view;
     let mut anchors = candidate.anchors;
     let mut released = None;
@@ -102,8 +98,8 @@ pub(super) async fn switch(
                 "confirmed publication lost parent",
             ));
         }
-        if ordinal {
-            // The descriptor rewrite preserves every Base ordinal. Take the
+        if carry {
+            // Both carry modes preserve every surviving Base ordinal. Take the
             // latest roots and run pin together under the publication lock.
             let live = &p.index.view;
             prepared = Arc::new(crate::visibility::ReadView {
@@ -170,7 +166,7 @@ pub(super) async fn switch(
             &old,
         );
         maintenance.authority_resolved();
-        if !ordinal {
+        if !carry {
             maintenance.record_installed(&old, pending.current.checkpoint);
         }
         (old, retired, uploaded, previous_head)
@@ -186,7 +182,7 @@ pub(super) async fn switch(
     #[cfg(test)]
     crate::write::recovery_crashpoint("after_install");
     let flushed = pending.current.checkpoint > old.checkpoint_csn();
-    let exact = if ordinal {
+    let exact = if carry {
         Ok(())
     } else {
         table.service.exact_maintenance.installed(&prepared)
@@ -210,6 +206,7 @@ pub(super) async fn switch(
         if let Some(elapsed) = released {
             state.release_pause(elapsed);
         }
+        let ordinal = carry && state.building_ordinal();
         if ordinal {
             state.installed_ordinal(&table.service.config.compaction, uploaded)?;
         }

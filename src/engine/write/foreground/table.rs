@@ -92,7 +92,7 @@ impl WriteTable {
             analytics_full_rebases: AtomicU64::new(0),
             #[cfg(test)]
             analytics_overlay_rows: AtomicU64::new(0),
-            checkpoint: Mutex::new(CheckpointState::default()),
+            checkpoint: Mutex::new(CheckpointState::new(service.pressure.clone())),
             compaction: Mutex::new(Arc::new(CompactionState::default())),
             checkpoint_idle: watch::channel(true).0,
             maintenance: Mutex::new(MaintenanceState::default()),
@@ -186,26 +186,28 @@ impl WriteTable {
     pub(crate) fn seal(&self) {
         self.inner.gc_owner.seal();
         self.inner.index_stopped.store(true, Ordering::Release);
+        compaction::stop_queued(&self.inner);
+        match self.inner.maintenance.lock() {
+            Ok(mut owner) => owner.pressure(false, &self.inner.service.pressure),
+            Err(_) => mark_service_failed(&self.inner.service),
+        }
         self.inner
             .index_changed
             .send_modify(|n| *n = n.wrapping_add(1));
-        self.inner
-            .gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .closed = true;
+        match self.inner.gate.lock() {
+            Ok(mut gate) => gate.closed = true,
+            Err(_) => mark_service_failed(&self.inner.service),
+        }
         self.tables.unregister(self.identity());
         self.inner
             .service
             .resources
             .unregister_write_table(self.identity(), EngineError::Closed);
-        for owner in self
-            .inner
-            .file_writers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
+        let Ok(owners) = self.inner.file_writers.lock() else {
+            mark_service_failed(&self.inner.service);
+            return;
+        };
+        for owner in owners.iter() {
             owner.seal();
         }
     }
@@ -641,7 +643,7 @@ impl WriteTable {
     /// Capture T=Q once. Repeated requests coalesce through LocalReady. This
     /// method neither waits for I nor publishes remote checkpoint authority.
     pub fn request_checkpoint(&self) -> Result<PendingCheckpointBuild, EngineError> {
-        checkpointing::request_build(&self.inner, false)
+        checkpointing::request_build(&self.inner)
     }
 
     /// Check immediately for structurally eligible maintenance at fixed C.
@@ -722,7 +724,11 @@ impl WriteTable {
         compaction_update(&self.inner, |state| {
             state.set_enabled(enabled, &self.inner.service.config.compaction);
             Ok(())
-        })
+        })?;
+        if !enabled {
+            compaction::stop_queued(&self.inner);
+        }
+        Ok(())
     }
 
     /// Resume finite attempts without erasing valid no-benefit records.

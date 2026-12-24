@@ -31,13 +31,17 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
         stage: &'a mut AttemptStage,
     ) -> BoxFuture<'a, Result<Bundle, Failure>> {
         Box::pin(async move {
-            let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
-            let round = EncodingRound::new(deadline);
+            let deadline = directory.deadline(config.retry_round_timeout);
+            let round = directory
+                .job()
+                .cloned()
+                .map_or_else(|| EncodingRound::new(deadline), EncodingRound::compaction);
             let writer = self.compaction_writer.for_round(round.clone());
             writer.reset_upload_stats();
             let started = Instant::now();
             let view = input.capture().clone();
             let result = async {
+                directory.step().await?;
                 let readers = readers.ok_or(EngineError::Unsupported {
                     operation: "analytics compaction readers",
                 })?;
@@ -62,6 +66,21 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     return Ok((data, Vec::new(), None, None, None, Some(changes)));
                 }
                 let candidate = policy.require_candidate()?;
+                if candidate.retirement() {
+                    let data = crate::checkpoint::analytics::data::LocalData {
+                        files: Vec::new(),
+                        sorted: sort::Sorter::default().finish(&mut directory, &config)?,
+                    };
+                    let evidence = candidate.verify(&[], &[0], None, &settings)?;
+                    return Ok((
+                        data,
+                        candidate.identity.inputs.clone(),
+                        Some(evidence),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
                 let commit_lease = compaction_accounting(&table)?.reserve_commit(
                     candidate.inputs.iter().map(|f| f.live()).sum(),
                     candidate.inputs.len(),
@@ -102,7 +121,10 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             .await
             .and_then(|built| {
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
-                Ok((built, new_output(&table)?))
+                Ok((
+                    built,
+                    crate::protection::Output::open_for(&table.service.protection, true)?,
+                ))
             });
             match result {
                 Ok((built, output)) => {
@@ -145,12 +167,15 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         evidence,
                         output,
                         config,
-                        writer: self.compaction_publication_writer.for_round(round.clone()),
+                        writer: self
+                            .compaction_publication_writer
+                            .for_round(EncodingRound::publication(deadline, round.job().cloned())),
                         round,
                         scheduler: self.scheduler.clone(),
                         table: self.table.clone(),
                         deletions: self.deletions.clone(),
                         state: Mutex::new(Some(FreezeState {
+                            physical: super::rebase::Physical::new(directory.bytes),
                             commit_lease,
                             exact: None,
                             data,
@@ -167,6 +192,17 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     });
                     *stage = AttemptStage::Upload;
                     if let Err(error) = proposal.upload_build(&writer).await {
+                        if let Some(table) = self.table.upgrade() {
+                            let stats = writer.upload_stats();
+                            if crate::write::table_core::compaction_update(&table, |state| {
+                                state.record_uploads(None, &stats);
+                                Ok(())
+                            })
+                            .is_err()
+                            {
+                                crate::write::table_core::mark_service_failed(&table.service);
+                            }
+                        }
                         drop(proposal);
                         let cleanup_failure = directory
                             .blocking(|directory| directory.cleanup())
@@ -180,6 +216,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         });
                     }
                     Ok(Bundle {
+                        waiter: None,
                         report,
                         directory,
                         proposal,
@@ -332,6 +369,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         },
                     };
                     Ok(Bundle {
+                        waiter: None,
                         report,
                         directory,
                         proposal: Arc::new(Ready {
@@ -352,6 +390,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             table: self.table.clone(),
                             deletions: self.deletions.clone(),
                             state: Mutex::new(Some(FreezeState {
+                                physical: Default::default(),
                                 commit_lease: None,
                                 exact: None,
                                 data,

@@ -232,14 +232,19 @@ pub(crate) fn prefetch(
     entry: std::sync::Arc<super::catalog::Entry>,
     target: u64,
     request: CompactionRequest,
+    job: Option<std::sync::Arc<crate::resources::pressure::Job>>,
     owners: &mut tokio::task::JoinSet<Result<(), EngineError>>,
 ) -> tokio::sync::mpsc::Receiver<Result<Head, EngineError>> {
     let (send, receive) = tokio::sync::mpsc::channel(1);
-    owners.spawn(async move {
+    let stream = job.clone();
+    let producer = async move {
         let schema = request.schema.clone();
         let mut observed = CanonicalFloor::default();
         let result = async {
             let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+            if let Some(job) = &job {
+                job.step().await?;
+            }
             let mut cursor = Cursor::open(source.as_ref(), request).await?;
             while !send.is_closed() {
                 let permit = capacity
@@ -249,6 +254,16 @@ pub(crate) fn prefetch(
                     .map_err(crate::checkpoint::worker_error)?;
                 if send.is_closed() {
                     break;
+                }
+                if let Some(job) = &job {
+                    tokio::select! {
+                        _=send.closed()=>break,
+                        result=job.step()=>result?,
+                    }
+                }
+                #[cfg(test)]
+                if let Some(job) = &job {
+                    job.record_prefetch();
                 }
                 let Some((mut batch, rows)) = cursor.next().await? else {
                     break;
@@ -271,6 +286,12 @@ pub(crate) fn prefetch(
             let _ = send.send(Err(error.clone())).await;
         }
         result
+    };
+    owners.spawn(async move {
+        match stream {
+            Some(job) => job.run(producer).await,
+            None => producer.await,
+        }
     });
     receive
 }
