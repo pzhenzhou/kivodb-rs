@@ -784,8 +784,6 @@ impl Builder {
     }
 }
 pub(crate) struct Built {
-    #[cfg(test)]
-    pub edits: usize,
     pub roots: IndexSnapshot,
     pub through: u64,
     pub revisions: usize,
@@ -855,8 +853,6 @@ impl IndexSnapshot {
         let mut through = pin.interval().0;
         let mut revisions = 0;
         let mut rows = 0;
-        #[cfg(test)]
-        let mut edits = 0;
         let mut bytes: u64 = 0;
         let mut reserved_workspace = 0_u64;
         let mut shrinks = Vec::new();
@@ -1023,10 +1019,6 @@ impl IndexSnapshot {
                             });
                             builder.memberships(&version, true)?;
                             builder.roots.replace_primary(primary, version);
-                            #[cfg(test)]
-                            {
-                                edits += 1;
-                            }
                         }
                     }
                 }
@@ -1048,8 +1040,6 @@ impl IndexSnapshot {
         let roots = builder.finish();
         let cpu = start.elapsed();
         Ok(Built {
-            #[cfg(test)]
-            edits,
             roots,
             through,
             revisions,

@@ -8,8 +8,6 @@ use arrow_array::RecordBatch;
 use tokio::sync::mpsc;
 
 use super::input;
-#[cfg(test)]
-use super::preparation_profile::{CpuScope, Stage};
 use super::runs::RunStore;
 use super::table_core::{
     Accepted, Prepared, PutCommitSample, Table, Work, WriteSample, mark_service_failed,
@@ -53,8 +51,6 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                         .await
                         .expect("prepare test hook");
                 }
-                #[cfg(test)]
-                let _cpu = CpuScope::start(Stage::Put);
                 let mut sample = WriteSample {
                     preparation_queue: owner.accepted.elapsed(),
                     ..WriteSample::default()

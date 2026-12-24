@@ -70,7 +70,6 @@ time-in-test kivodb::profile::Capture::record
 time-in-test kivodb::profile::early_round_stop_interrupts_the_recorder_and_keeps_its_flushed_data
 time-in-test kivodb::profile::ending_a_round_cancels_a_pending_capture_without_starting_perf
 time-in-test kivodb::profile::recording_and_deferred_reports_use_distinct_commands_and_artifacts
-time-in-test kivodb::query::cache::tests::lease_tests::profile_tiered_cache_capacity
 time-in-test kivodb::query::cache::tests::warm_uploaded_respects_expired_deadline
 time-in-test kivodb::query::exec::tail::cache::oversized_virtual_result_stays_outside_resident_tail_budget
 time-in-test kivodb::query::snapshot::QuerySnapshot::resolve_measured
@@ -90,7 +89,6 @@ time-in-test kivodb::storage::analytics::tree::tests::scheduling::scheduler_batc
 time-in-test kivodb::storage::analytics::tree::tests::scheduling::scheduler_cancelled_observer_keeps_io_lease_until_close_joins
 time-in-test kivodb::storage::analytics::tree::tests::scheduling::scheduler_reuses_verified_pages_across_lookup_chunks
 time-in-test kivodb::wal::executor::tests::encoded_fifo_does_not_let_small_groups_pass_waiting_large_group
-time-in-test kivodb::write::analytics_checkpoint_tests::availability::checkpoint_write_cost_profile
 time-in-test kivodb::write::analytics_checkpoint_tests::availability::default_database_checkpoint_restart
 time-in-test kivodb::write::analytics_checkpoint_tests::b10::run
 time-in-test kivodb::write::analytics_checkpoint_tests::compaction_commit::analytics_compaction_bounds_dense_deletions_before_materializing_positions
@@ -127,20 +125,16 @@ time-in-test kivodb::write::checkpoint_build::exact::tests::t1_upload_exact_shar
 time-in-test kivodb::write::checkpoint_build::exact::tests::t5_upload_exact_shards_partial_failure_drains_and_resumes_idempotently
 time-in-test kivodb::write::compaction_layout_tests::live_keys
 time-in-test kivodb::write::compaction_state::tests::dead_rows_are_selected_after_bounded_open_file_rounds
-time-in-test kivodb::write::core_path_tests::profile_put_to_queryable
 time-in-test kivodb::write::delivery_tests::profile_automatic_backlog_delivery
 time-in-test kivodb::write::lanes::<IndexPause as From>::from
 time-in-test kivodb::write::maintenance_state::MaintenanceState::rewind_compaction_timer_for_test
 time-in-test kivodb::write::maintenance_state::pressure_tests::full_backlog_preempts_available_selection
 time-in-test kivodb::write::maintenance_tests::handoff_quota_waits_and_release_recovers_without_manual_request
 time-in-test kivodb::write::maintenance_tests::unresolved_automatic_publication_releases_workers_and_keeps_original_owner
-time-in-test kivodb::write::mutation_tests::group_commit_profile::small_put_large_update
 time-in-test kivodb::write::mutation_tests::group_commit_tests::deferred_checks_and_mixed_commit_counters_are_not_double_counted
-time-in-test kivodb::write::preparation_profile::workload::profile_preparation
 time-in-test kivodb::write::publication_tests::<Memory as MetadataObjects>::put
 time-in-test kivodb::write::publication_tests::deadline_before_first_cas_does_not_create_unknown_publication
 time-in-test kivodb::write::publication_tests::nonblocking::timed_out_handoff_keeps_its_loan_while_foreground_progresses
-time-in-test kivodb::write::query_open_profile_tests::Case::measure
 time-in-test kivodb::write::recovery_tests::recovery_crash_child
 time-in-test kivodb::write::replay_reservation_tests::legacy_wal_partial_drain
 time-in-test kivodb::write::replay_reservation_tests::private_replay_shrinks_before_the_next_reservation

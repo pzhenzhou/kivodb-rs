@@ -766,59 +766,6 @@ async fn accepted_arrow_slices_release_external_owners() {
     db.close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "compare local Put and checkpoint cost on identical workloads"]
-async fn checkpoint_write_cost_profile() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = configured(&dir);
-    let db = Database::initialize(Arc::new(Memory::default()), config, "profile".into())
-        .await
-        .unwrap();
-    let w = create(&db, "events").await;
-    let mut latencies = Vec::new();
-    let mut build = Vec::new();
-    let mut publish = Vec::new();
-    let mut artifact_bytes = 0;
-    let mut artifact_count = 0;
-    let wall = std::time::Instant::now();
-    for round in 0..8 {
-        for request in 0..16 {
-            let start = (round * 16 + request) * 8;
-            let mut put = batch((start..start + 8).collect());
-            put.records = arrow_array::RecordBatch::try_new(
-                put.records.schema(),
-                vec![
-                    put.records.column(0).clone(),
-                    Arc::new(StringArray::from(vec!["x".repeat(8192); 8])),
-                ],
-            )
-            .unwrap();
-            let now = std::time::Instant::now();
-            let receipt = w.put(put).await.unwrap();
-            latencies.push(now.elapsed().as_micros());
-            w.await_indexed(receipt.commit_point()).await.unwrap();
-        }
-        let now = std::time::Instant::now();
-        let ready = w.request_checkpoint().unwrap().wait().await.unwrap();
-        build.push(now.elapsed().as_micros());
-        artifact_bytes = artifact_bytes.max(ready.utilization.artifact_bytes);
-        artifact_count = artifact_count.max(ready.utilization.artifact_count);
-        let now = std::time::Instant::now();
-        w.publish_checkpoint().unwrap().wait().await.unwrap();
-        publish.push(now.elapsed().as_micros());
-        w.discard_local_checkpoint().await.unwrap();
-    }
-    let total = wall.elapsed().as_micros();
-    latencies.sort_unstable();
-    build.sort_unstable();
-    publish.sort_unstable();
-    eprintln!(
-        "PROFILE total_us={total} put_p50_us={} put_p95_us={} build_p50_us={} publish_p50_us={} max_data_bytes={artifact_bytes} max_files={artifact_count}",
-        latencies[64], latencies[121], build[4], publish[4]
-    );
-    db.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn failed_checkpoint_capacity_keeps_reads_writes_and_retry_available() {
     let dir = tempfile::tempdir().unwrap();
