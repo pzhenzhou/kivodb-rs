@@ -44,7 +44,7 @@ impl<S: DataObjects> Ready<S> {
                 number,
                 output_bytes,
                 deadline,
-                lease: Retained::from_arc(self.writer.reserve_artifact_metadata(output_bytes)?),
+                lease: Retained::from_arc(self.decode_lease(output_bytes)?),
             })
             .await
     }
@@ -54,6 +54,7 @@ impl<S: DataObjects + 'static> Ready<S> {
     pub(super) async fn retire_file(
         &self,
         state: &FreezeState,
+        previous: &DirectorySnapshot,
         file: &FileState,
         retired: &mut RetirementCandidates,
     ) -> Result<(), EngineError> {
@@ -63,10 +64,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         {
             retired.push(self.writer.as_ref(), reference)?;
         }
-        let snapshot = self
-            .view
-            .directories()
-            .and_then(|d| d.files.as_ref())
+        let snapshot = previous
+            .files
+            .as_ref()
             .ok_or_else(|| corrupt("retirement directory"))?;
         let pos = snapshot
             .directory
@@ -77,13 +77,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .entry(&snapshot.layout, pos.row, usize::MAX)
             .map_err(format_error)?;
         let metadata = file.data().metadata();
-        let caps = self
-            .view
-            .directories()
-            .expect("captured directories")
-            .format
-            .limits()
-            .file_descriptor;
+        let caps = previous.format.limits().file_descriptor;
         bound(
             "retirement metadata encoded",
             metadata.length(),
@@ -91,7 +85,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         )?;
         let allocation = metadata.length().saturating_mul(32).saturating_add(4096);
         bound("retirement metadata decoded", allocation, caps.decoded)?;
-        let _lease = self.writer.reserve_artifact_metadata(allocation)?;
+        let _lease = self.decode_lease(allocation)?;
         let bytes = self
             .writer
             .read_metadata_before(
@@ -106,13 +100,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             control::decode(bytes.bytes().as_slice(), caps.encoded as usize).map_err(corrupt)?;
         let mut sparse = false;
         let mut blooms = BTreeSet::new();
-        let expected_blooms = self
-            .view
-            .directories()
-            .expect("captured directories")
-            .format
-            .layout()
-            .bloom_keys();
+        let expected_blooms = previous.format.layout().bloom_keys();
         for (key, reference) in attachments {
             let kind = match (key, reference.kind.as_str()) {
                 (None, "Sparse") if !sparse => {
@@ -235,9 +223,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .history_format()
             .ok_or_else(|| corrupt("format"))?
             .limits();
-        let _lease = self
-            .writer
-            .reserve_artifact_metadata(limits.zonemap.decoded)?;
+        let _lease = self.decode_lease(limits.zonemap.decoded)?;
         let mut pages = match file.deleted().mode() {
             SelectionMode::None => BTreeMap::new(),
             SelectionMode::Flat(object) => {

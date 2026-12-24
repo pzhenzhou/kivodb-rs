@@ -2,6 +2,7 @@
 //! A lease releases capacity only when its last actual owner releases it.
 pub(crate) mod arrow_memory;
 pub(crate) mod encoding;
+pub(crate) mod pressure;
 pub(crate) mod upload;
 pub(crate) mod write_credit;
 
@@ -139,6 +140,10 @@ impl Transaction<'_> {
         self.state.encoding.expire(now);
     }
 
+    fn encoding_released(&self) -> tokio::sync::futures::OwnedNotified {
+        self.state.encoding.released()
+    }
+
     fn encoding_empty(&self) -> bool {
         self.state.encoding.is_empty()
     }
@@ -194,6 +199,14 @@ impl Transaction<'_> {
     }
 }
 impl Ledger {
+    /// Only mandatory encoders enter the FIFO. An expired reservation
+    /// must not displace an active optional encoder.
+    pub(crate) fn mandatory_encoder_waiting(&self) -> bool {
+        let mut tx = self.lock();
+        tx.expire_encoding(tokio::time::Instant::now());
+        !tx.encoding_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_encoding_wait_limit(limit: usize) -> Self {
         Self {
@@ -813,6 +826,12 @@ impl WorkLimit {
             remaining: std::sync::atomic::AtomicU64::new(limit),
             resource,
         }
+    }
+
+    /// A later phase can lower the remaining allowance but cannot refill it.
+    pub(crate) fn tighten(&self, remaining: u64) {
+        self.remaining
+            .fetch_min(remaining, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn charge(&self, amount: u64) -> Result<(), EngineError> {

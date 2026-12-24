@@ -1,11 +1,12 @@
 //! Freeze one proposal against the current visible directories.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidates, charge};
 use crate::checkpoint::analytics::{format_error, schedule_error};
 use crate::checkpoint::compaction::catalog::{Catalog, FileChange};
-use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::{bound, corrupt};
 use crate::common::config::AnalyticsFormatLimits;
 use crate::common::identity::MutationStamp;
@@ -25,9 +26,7 @@ use crate::storage::analytics::{
 };
 use crate::visibility::ReadView;
 use crate::wal::{CommitBody, SchemaDefinition};
-use crate::write::table_core::{
-    check_compaction_enabled, compaction_lock, prepare_compaction_catalog,
-};
+use crate::write::table_core::{check_compaction_enabled, prepare_compaction_catalog};
 
 struct Roots {
     schema: Arc<ObjectRef>,
@@ -84,82 +83,11 @@ impl<S: DataObjects + 'static> Ready<S> {
         } else {
             self.view.indexed_csn()
         };
-        let commit = if let Some(mapping) = &self.mapping {
-            // A freeze retry must reacquire the map allowance before rebuilding.
-            let lease = state
-                .commit_lease
-                .as_mut()
-                .expect("commit lease")
-                .prepare()?;
-            let table = self.table.upgrade().ok_or(EngineError::Closed)?;
-            let policy = compaction_lock(&table)?;
-            let (candidate, catalog) = policy.commit_inputs()?;
-            let outputs = state
-                .data
-                .files
-                .iter()
-                .map(|file| {
-                    (
-                        Bounds {
-                            min: file.cluster_min.clone(),
-                            max: file.cluster_max.clone(),
-                        },
-                        file.rows,
-                    )
-                })
-                .collect();
-            Some(
-                crate::checkpoint::compaction::commit::prepare(
-                    mapping.clone(),
-                    &candidate,
-                    self.view
-                        .directories()
-                        .expect("captured directories")
-                        .clone(),
-                    previous.clone(),
-                    &catalog,
-                    outputs,
-                    self.deletions.as_ref(),
-                    &self.table()?.service.config.compaction,
-                    deadline,
-                    lease,
-                    state.page_work.clone().expect("compaction page allowance"),
-                )
-                .await?,
-            )
+        let commit = if self.mapping.is_some() {
+            Some(self.prepare_physical(state, head.clone(), false).await?)
         } else {
             None
         };
-        if let (Some(commit), Some(mapping), Some(evidence)) =
-            (&commit, &self.mapping, &self.evidence)
-        {
-            let survives = evidence.live_overlap.as_ref().is_some_and(|witness| {
-                crate::checkpoint::compaction::commit::live_overlap(
-                    &commit.live_inputs,
-                    &witness.cluster,
-                ) && mapping
-                    .inputs
-                    .iter()
-                    .position(|file| FileKey::from_file(file.data()) == witness.file)
-                    .is_some_and(|input| {
-                        commit.origins.values().any(|origin| {
-                            origin.input == input
-                                && origin.ordinal == witness.ordinal
-                                && !origin.deleted
-                        })
-                    })
-            });
-            if evidence.removed_dead_rows == 0
-                && state.data.files.len() == mapping.inputs.len()
-                && !survives
-            {
-                let policy =
-                    compaction_lock(self.table.upgrade().ok_or(EngineError::Closed)?.as_ref())?;
-                return Err(policy.no_benefit_error()?);
-            }
-        }
-        let mut expectations = BTreeMap::new();
-        let mut expected_skips = BTreeSet::new();
         let mut output_states = Vec::new();
         let format = previous.format.clone();
         let generation = previous
@@ -174,6 +102,15 @@ impl<S: DataObjects + 'static> Ready<S> {
             as usize)
             .min(self.config.max_manifest_bytes);
         let mut retired = RetirementCandidates::new(manifest_limit);
+        let physical_exact = if let Some(commit) = &commit {
+            let changes = self.check_exact_origins(state, &previous, commit)?;
+            Some(
+                self.exact_directory(state, &previous, target, changes, &mut retired)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let caps = format.limits().file_descriptor;
         let schema_bytes = serde_json::to_vec(&SchemaDefinition {
             format_version: 1,
@@ -189,16 +126,31 @@ impl<S: DataObjects + 'static> Ready<S> {
                 format.limits().schema,
             )
             .await?;
+        let retirement = self.mode() == super::ProposalMode::DirectRetirement;
         if !self.removed.is_empty() {
             let table = self.table.upgrade().ok_or(EngineError::Closed)?;
             check_compaction_enabled(&table)?;
+            let plan = crate::write::table_core::compaction_lock(&table)?.require_candidate()?;
+            if retirement {
+                let current = previous
+                    .files
+                    .as_ref()
+                    .ok_or(EngineError::CompactionNoBenefit)?
+                    .file(&self.removed[0])
+                    .map_err(format_error)?
+                    .ok_or(EngineError::CompactionNoBenefit)?;
+                plan.validate_retirement(&current)?;
+            }
+            if retirement != plan.retirement() || self.removed != plan.identity.inputs {
+                return Err(EngineError::CompactionNoBenefit);
+            }
             let evidence = self
                 .evidence
                 .as_ref()
                 .ok_or_else(|| corrupt("compaction output proof missing"))?;
             if evidence.input_files != self.removed.len()
                 || evidence.output_files != state.data.files.len()
-                || evidence.output_files > evidence.input_files
+                || evidence.output_files > plan.max_outputs(&table.service.config.compaction)
             {
                 return Err(corrupt("compaction output proof shape"));
             }
@@ -209,8 +161,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let mut statistics_reservations = Vec::new();
         let statistics_schema =
             crate::checkpoint::analytics::metadata::statistics_schema(self.view.schema());
-        // Upload data, sparse, and bloom artifacts with bounded concurrency and
-        // immediately drop each local temporary file once S3 confirms its identity.
+        // Reuse the physical build receipts. Advancing cuts upload here.
         self.upload_files(
             state,
             &self.writer,
@@ -219,24 +170,50 @@ impl<S: DataObjects + 'static> Ready<S> {
             false,
         )
         .await?;
-        if let Some(changes) = &self.ordinal {
+        for key in &self.removed {
+            charge(
+                &mut mutation_bytes,
+                key.encoded().len() as u64 + 256,
+                self.config.memory_bytes,
+            )?;
+            file_changes.push(FileChange {
+                closing: None,
+                key: key.clone(),
+                value: None,
+                floor: None,
+            });
+        }
+        for key in &self.removed {
+            let file = previous
+                .files
+                .as_ref()
+                .ok_or_else(|| corrupt("missing file metadata"))?
+                .file(key)
+                .map_err(format_error)?
+                .ok_or(EngineError::CompactionNoBenefit)?;
+            self.retire_file(state, &previous, &file, &mut retired)
+                .await?;
+        }
+        if retirement || self.ordinal.is_some() {
             let exact = crate::directory::checkpoint::Completed::carry(&previous)?;
-            self.publish_columns(
-                changes,
-                state,
-                &previous,
-                &mut zonemap_entries,
-                &mut file_changes,
-                &mut retired,
-            )
-            .await?;
+            if let Some(changes) = &self.ordinal {
+                self.publish_columns(
+                    changes,
+                    state,
+                    &previous,
+                    &mut zonemap_entries,
+                    &mut file_changes,
+                    &mut retired,
+                )
+                .await?;
+            }
             let catalog = self.table.upgrade().and_then(|table| {
                 prepare_compaction_catalog(
                     &table,
                     &previous,
                     generation,
                     &file_changes,
-                    |key, field, block| changes.get(key)?.known(field, block),
+                    |key, field, block| self.ordinal.as_ref()?.get(key)?.known(field, block),
                 )
             });
             let files = self
@@ -267,12 +244,17 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .temp_bytes
                 .saturating_sub(self.cut.as_ref().map_or(0, |c| c.spill_bytes)),
         );
-        let sorted = state
-            .data
-            .sorted
-            .open_async(self.config.analytics_sort_chunk_bytes())
-            .await?;
-        let mut sorted = sorted;
+        let mut sorted = if commit.is_none() {
+            Some(
+                state
+                    .data
+                    .sorted
+                    .open_async(self.config.analytics_sort_chunk_bytes())
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mut statistics = Vec::new().into_iter();
         for i in 0..state.data.files.len() {
             if statistics.len() == 0 {
@@ -289,24 +271,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                     sources.push((file.statistics.clone(), file.statistics_block.clone()));
                 }
                 let schema = statistics_schema.clone();
-                statistics = tokio::task::spawn_blocking(move || {
+                statistics = crate::resources::pressure::blocking(move || {
                     sources
                         .into_iter()
                         .map(|(source, block)| {
-                            use std::io::Read;
-                            let mut file = std::fs::File::open(source.path())
-                                .map_err(crate::checkpoint::io)?;
-                            if file.metadata().map_err(crate::checkpoint::io)?.len()
-                                != source.length()
-                            {
-                                return Err(corrupt("staged statistics length"));
-                            }
-                            let mut bytes =
-                                vec![0; usize::try_from(source.length()).map_err(corrupt)?];
-                            file.read_exact(&mut bytes).map_err(crate::checkpoint::io)?;
-                            if crate::object_store::digest(&bytes) != source.digest() {
-                                return Err(corrupt("staged statistics digest"));
-                            }
+                            let bytes = source.verified()?;
                             crate::format::page::decode_batch(
                                 bytes::Bytes::from(bytes).slice(block),
                                 schema.clone(),
@@ -398,6 +367,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             } else {
                 file_state
             };
+            let file_state = state.physical.bind(i, file_state, &state.objects)?;
             let statistics = statistics
                 .next()
                 .ok_or_else(|| corrupt("missing staged statistics"))?;
@@ -420,7 +390,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                             .ok_or_else(|| corrupt("missing Bloom reference"))
                     })
                     .collect::<Result<_, _>>()?,
-                patches: Default::default(),
+                patches: file_state.patches().clone(),
                 pk_covered: {
                     #[cfg(not(test))]
                     {
@@ -433,6 +403,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 },
                 statistics,
             });
+            state
+                .physical
+                .apply(i, zonemap_entries.last_mut().expect("new entry"));
             output_states.push(file_state.clone());
             charge(
                 &mut mutation_bytes,
@@ -445,37 +418,15 @@ impl<S: DataObjects + 'static> Ready<S> {
                 value: Some(file_state),
                 floor: Some(file.floor),
             });
-            for ordinal in 0..file.rows {
-                let row = sorted
-                    .next_async()
-                    .await?
-                    .ok_or_else(|| corrupt("missing final file row"))?;
-                if row.cluster < file.cluster_min || row.cluster > file.cluster_max {
-                    return Err(corrupt("final cluster extent"));
-                }
-                let mut skip_pk = false;
-                if let (Some(commit), Some(mapping)) = (&commit, &self.mapping) {
-                    let origin = commit
-                        .origins
-                        .get(&(i, ordinal))
-                        .ok_or_else(|| corrupt("missing output origin"))?;
-                    expectations.insert(
-                        row.primary.clone(),
-                        ExactLocation {
-                            stamp: MutationStamp {
-                                csn: row.csn,
-                                mutation_ordinal: row.mutation,
-                            },
-                            file: FileKey::from_file(mapping.inputs[origin.input].data()),
-                            ordinal: origin.ordinal,
-                        },
-                    );
-                    if origin.deleted {
-                        expected_skips.insert(row.primary.clone());
-                        skip_pk = true;
+            if let Some(sorted) = &mut sorted {
+                for ordinal in 0..file.rows {
+                    let row = sorted
+                        .next_async()
+                        .await?
+                        .ok_or_else(|| corrupt("missing final file row"))?;
+                    if row.cluster < file.cluster_min || row.cluster > file.cluster_max {
+                        return Err(corrupt("final cluster extent"));
                     }
-                }
-                if !skip_pk {
                     pk_writer.push(
                         row.primary,
                         Some(ExactLocation {
@@ -490,7 +441,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 }
             }
         }
-        if sorted.next_async().await?.is_some() {
+        if let Some(sorted) = &mut sorted
+            && sorted.next_async().await?.is_some()
+        {
             return Err(corrupt("unassigned final row"));
         }
         let codec = KeyCodec::new(self.view.schema().limits());
@@ -511,29 +464,6 @@ impl<S: DataObjects + 'static> Ready<S> {
                     pk_writer.push(physical.as_bytes().to_vec(), None)?;
                 }
             }
-        }
-        for key in &self.removed {
-            charge(
-                &mut mutation_bytes,
-                key.encoded().len() as u64 + 256,
-                self.config.memory_bytes,
-            )?;
-            file_changes.push(FileChange {
-                closing: None,
-                key: key.clone(),
-                value: None,
-                floor: None,
-            });
-        }
-        for key in &self.removed {
-            let file = previous
-                .files
-                .as_ref()
-                .ok_or_else(|| corrupt("missing file metadata"))?
-                .file(key)
-                .map_err(format_error)?
-                .ok_or_else(|| corrupt("retired input absent from head"))?;
-            self.retire_file(state, &file, &mut retired).await?;
         }
         let mut hits = match &self.cut {
             Some(cut) => Some(cut.open(self.config.analytics_sort_chunk_bytes()).await?),
@@ -776,17 +706,15 @@ impl<S: DataObjects + 'static> Ready<S> {
         {
             return Err(corrupt("operation already in base"));
         }
-        self.check_exact_origins(&previous, &expectations, &expected_skips)?;
-        let primary_changes = tokio::task::spawn_blocking(move || pk_writer.finish())
-            .await
-            .map_err(crate::checkpoint::worker_error)??;
-        let exact = self
-            .exact_directory(state, &previous, target, primary_changes, &mut retired)
-            .await?;
-        // The origin and PK maps are dead before the zonemap workspace
-        // opens. Keep the mapping readers and relocated deletions charged.
-        drop(expectations);
-        drop(expected_skips);
+        let exact = if let Some(exact) = physical_exact {
+            exact
+        } else {
+            let primary_changes = crate::resources::pressure::blocking(move || pk_writer.finish())
+                .await
+                .map_err(crate::checkpoint::worker_error)??;
+            self.exact_directory(state, &previous, target, primary_changes, &mut retired)
+                .await?
+        };
         let relocated = commit.map(|verified| Arc::new(verified.positions));
         if let (Some(mapping), Some(lease)) = (&self.mapping, state.commit_lease.as_mut()) {
             lease.keep_mapping(mapping.counts.iter().sum(), mapping.inputs.len());
@@ -936,6 +864,13 @@ impl<S: DataObjects + 'static> Ready<S> {
             if !inputs.iter().any(|old| Arc::ptr_eq(old, &root)) {
                 inputs.push(root);
             }
+        }
+        #[cfg(test)]
+        if self.mapping.is_some() {
+            self.table()?
+                .publication_hooks
+                .physical_seals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let sealed = self.output.seal(bytes, inputs)?;
         Ok(Frozen {

@@ -46,7 +46,12 @@ pub(in crate::write) fn bind_remote<O: MetadataObjects>(
 /// Publish the already frozen LocalReady proposal. No new target is captured.
 /// This is explicit maintenance; it does not enable automatic checkpoints.
 pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationWaiter, EngineError> {
-    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    // Sample debt before taking the checkpoint lock (publication precedes checkpoint).
+    let advance = compaction::preempt_compaction(table)?;
+    let gate = table
+        .gate
+        .lock()
+        .map_err(|_| crate::write::table_core::poisoned(table))?;
     if gate.dropped {
         return Err(EngineError::Dropped);
     }
@@ -58,8 +63,13 @@ pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationWaiter,
     if gate.closed {
         return Err(EngineError::Closed);
     }
-    let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-    compaction::handoff(table, &mut checkpoint_state)?;
+    let mut checkpoint_state = table
+        .checkpoint
+        .lock()
+        .map_err(|_| crate::write::table_core::poisoned(table))?;
+    if !advance {
+        compaction::handoff(table, &mut checkpoint_state)?;
+    }
     let PreparedPublish {
         remote,
         head,
@@ -197,6 +207,18 @@ fn block(table: &Table, e: EngineError) {
 
 async fn finish(table: &Arc<Table>, result: Result<CommitPoint, EngineError>) {
     use crate::checkpoint::compaction::AttemptStage;
+    if let Err(EngineError::ResourceExhausted {
+        resource: reason @ ("physical catch-up required" | "physical exact rollover"),
+    }) = &result
+    {
+        if compaction::catch_up(table, *reason == "physical catch-up required")
+            .await
+            .is_err()
+        {
+            mark_service_failed(&table.service);
+        }
+        return;
+    }
     let stage;
     let FinishPublication {
         compaction_failure,
@@ -327,7 +349,7 @@ async fn cpu(table: &Table) -> Result<OwnedSemaphorePermit, EngineError> {
     table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| crate::write::failed())?
         .record_cpu_wait(queued.elapsed());
     Ok(permit)
 }

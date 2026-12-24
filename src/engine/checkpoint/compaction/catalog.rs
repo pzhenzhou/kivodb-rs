@@ -72,6 +72,12 @@ impl CommitLease {
 }
 
 impl Accounting {
+    pub(crate) fn available(&self) -> u64 {
+        self.ledger
+            .lock()
+            .available(&Claim::global(STATE_BYTES, 0, self.limit))
+    }
+
     pub(crate) fn reserve_commit(
         &self,
         rows: u64,
@@ -99,6 +105,7 @@ impl Accounting {
 
 #[derive(Debug)]
 pub(crate) struct Entry {
+    pub(super) changed: Option<Instant>,
     pub closing: std::sync::OnceLock<ClosingReason>,
     pub key: FileKey,
     pub state: FileState,
@@ -113,11 +120,13 @@ impl Entry {
     pub(super) fn small(&self, config: &CompactionConfig) -> bool {
         self.live() > 0
             && u128::from(self.live()) * config.merge_base as u128 <= config.target_rows as u128
-            && self.live_bytes() * config.merge_base as f64 <= config.target_bytes as f64
+            && u128::from(self.bytes()) * config.merge_base as u128 <= config.target_bytes as u128
     }
 
     pub(super) fn packable(&self, config: &CompactionConfig) -> bool {
-        self.closing.get() == Some(&ClosingReason::EarlyFlush) && self.small(config)
+        self.live() > 0
+            && self.live() < config.target_rows as u64
+            && self.bytes() < config.target_bytes
     }
 
     pub(super) fn purge(&self, config: &CompactionConfig) -> bool {
@@ -219,6 +228,7 @@ pub(crate) fn entry(
 
     let lease = accounting.map(|a| a.reserve(charge)).transpose()?;
     Ok(Arc::new(Entry {
+        changed: None,
         closing: Default::default(),
         key,
         state,
@@ -242,6 +252,7 @@ pub(crate) struct Catalog {
     pub generation: Generation,
     /// Last change to Base geometry or live mass. Patch-only cuts keep it.
     pub layout: Generation,
+    pub descriptors: Generation,
     debt: Option<Debt>,
     pub ordinal_due: bool,
     pub entries: OrdMap<Vec<u8>, Arc<Entry>>,
@@ -258,6 +269,7 @@ impl Catalog {
             identity,
             generation,
             layout: generation,
+            descriptors: generation,
             debt: None,
             ordinal_due: false,
             entries: OrdMap::new(),
@@ -325,8 +337,17 @@ impl Catalog {
         let mut next = self.clone();
         next.generation = generation;
         for change in changes {
+            next.descriptors = generation;
             match &change.value {
-                Some(state) => next.replace(state.clone(), limit, change.floor, change.closing)?,
+                Some(state) => {
+                    next.replace(state.clone(), limit, change.floor, change.closing)?;
+                    let entry = next
+                        .entries
+                        .get_mut(&change.key.encoded())
+                        .expect("just replaced");
+                    Arc::get_mut(entry).expect("fresh descriptor").changed = Some(Instant::now());
+                    next.debt = None;
+                }
                 None => {
                     let old = next.entries.remove(&change.key.encoded()).ok_or_else(|| {
                         checkpoint::corrupt("compaction catalog missing retirement")
@@ -349,7 +370,7 @@ impl Catalog {
         let mut debt = Debt::default();
         let mut ends = Vec::<&[u8]>::with_capacity(config.fan_in);
         for file in self.entries.values() {
-            if file.purge(config) {
+            if file.deleted() > 0 {
                 debt.purge = true;
                 break;
             }
@@ -425,7 +446,7 @@ impl Catalog {
 
     pub(crate) fn due(&self, config: &CompactionConfig, threshold: usize) -> bool {
         let debt = self.debt(config);
-        debt.purge || debt.small >= threshold.max(config.merge_base) || debt.peak >= threshold
+        debt.purge || debt.small >= threshold || debt.peak >= threshold
     }
 
     pub(crate) fn seed_schema(

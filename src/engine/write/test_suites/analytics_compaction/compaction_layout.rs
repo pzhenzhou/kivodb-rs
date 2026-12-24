@@ -356,6 +356,8 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
     let mut config = publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
     config.compaction.target_rows = 8;
+    config.compaction.fan_in = 2;
+    config.compaction.warn_fanout = 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (_service, table, _objects, reader) = setup(&config).await;
     for values in [
@@ -386,12 +388,13 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
         .filter(|file| file.key != middle.key)
         .cloned()
         .collect();
-    let plan = select::evaluate(inputs, &entries, &config.compaction, 4, false)
-        .unwrap()
-        .candidate()
-        .unwrap();
-    assert_eq!(plan.protected.len(), 1);
-    let gap = plan.protected[0].clone();
+    assert!(
+        select::evaluate(inputs, &entries, &config.compaction, 4, false)
+            .unwrap()
+            .candidate()
+            .is_none()
+    );
+    let gap = middle.bounds();
     table
         .bind_analytics_compaction(Readers {
             files: Arc::new(FilesFixture { snapshot, files }),
@@ -399,18 +402,25 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
         })
         .await
         .unwrap();
-    let evidence = fixed_compaction(&table, plan).await.compaction.unwrap();
-    assert_eq!(evidence.output_files, 2);
+    let evidence = table
+        .request_compaction()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(evidence.output_files, 1);
     assert!(
         evidence
             .output_bounds
             .iter()
-            .all(|output| !(output.min < gap.max && output.max > gap.min))
+            .all(|output| !(output.min.as_slice() < gap.1 && output.max.as_slice() > gap.0))
     );
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
     let files = fixture_files(&reader, snapshot).await;
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 4);
     assert!(
         files
             .iter()
@@ -528,6 +538,7 @@ async fn analytics_compaction_unserviceable_fanout_is_health_not_put_admission()
     config.compaction.enabled = true;
     config.compaction.fan_in = 2;
     config.compaction.warn_fanout = 2;
+    config.compaction.target_rows = 100;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (_service, table, _objects, reader) = setup(&config).await;
     compaction_flush_values(&table, (0..1000).collect()).await;
@@ -556,5 +567,56 @@ async fn analytics_compaction_unserviceable_fanout_is_health_not_put_admission()
     assert!(health.fanout_warning && health.unserviceable);
     let accepted = table.put(batch(vec![5000])).await.unwrap();
     table.await_indexed(accepted.commit_point()).await.unwrap();
+    table.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_wide_separator_installs_three_outputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut cfg = publication_tests::configured(&directory);
+    cfg.compaction.enabled = true;
+    cfg.compaction.target_rows = 4;
+    cfg.compaction.fan_in = 2;
+    cfg.compaction.warn_fanout = 2;
+    cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
+    let (_service, table, _objects, reader) = setup(&cfg).await;
+    compaction_flush_values(&table, vec![1, 150, 350, 900]).await;
+    for i in 1..=7 {
+        let n = i * 100;
+        compaction_flush_values(&table, vec![n, n + 1, n + 2, n + 3]).await;
+    }
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    assert_eq!(files.len(), 8);
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    let ready = table.request_compaction().unwrap().wait().await.unwrap();
+    let plan = super::super::compaction::lock(&table.inner)
+        .unwrap()
+        .require_candidate()
+        .unwrap();
+    assert_eq!(plan.witnesses.len(), 6);
+    assert_eq!(plan.cuts, vec![plan.witnesses[3].min.clone()]);
+    let evidence = ready.compaction.unwrap();
+    assert_eq!((evidence.input_files, evidence.output_files), (2, 3));
+    for out in evidence.output_bounds {
+        assert!(
+            plan.witnesses
+                .iter()
+                .filter(|w| w.min <= out.max && out.min <= w.max)
+                .count()
+                <= 3
+        );
+    }
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let view = table.read_view().unwrap();
+    let files = fixture_files(&reader, view.directories().unwrap().clone()).await;
+    assert_eq!(files.len(), 9);
+    assert_eq!(files.iter().map(|f| f.data().row_count()).sum::<u64>(), 32);
     table.close().await.unwrap();
 }

@@ -27,6 +27,13 @@ impl Case {
     }
 
     async fn new(n: i64) -> Self {
+        Self::with_config(n, |_| {}).await
+    }
+
+    async fn with_config(
+        n: i64,
+        configure: impl FnOnce(&mut crate::common::config::KivoConfig),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::write::publication_tests::configured(&dir);
         cfg.compaction.enabled = false;
@@ -40,6 +47,7 @@ impl Case {
         cfg.query.cache.disk_bytes = 0;
         cfg.query.cache.memory_bytes = 128 << 20;
         cfg.query.cache.plan_memory_bytes = Some(0);
+        configure(&mut cfg);
         let store = Arc::new(Memory::default());
         let db = Database::initialize(store.clone(), cfg.clone(), "ordinal".into())
             .await
@@ -544,5 +552,248 @@ async fn m9_explicit_ordinal_and_empty_completion() {
     let next = t.maintenance_sample().compaction.lifecycle;
     assert_eq!((next.ordinal_publications, next.publications), (1, 1));
     c.empty().await;
+    c.close().await;
+}
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_quiet_mixed_history_converges() {
+    let c = Case::with_config(128, |cfg| {
+        cfg.compaction.quiet_after = std::time::Duration::from_nanos(1);
+        cfg.gc.enabled = true;
+        cfg.analytics_write.jobs = 3;
+    })
+    .await;
+    for i in 0..7 {
+        c.edit(&format!("b{i}"), i, 1).await;
+    }
+    assert_eq!(c.file().patches().objects().count(), 7);
+    let t = &c.f.table;
+    for ids in [
+        [200, 202],
+        [201, 203],
+        [300, 301],
+        [400, 401],
+        [500, 501],
+        [500, 501],
+    ] {
+        let mut columns = vec![
+            (
+                "id".into(),
+                Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+            ),
+            (
+                "score".into(),
+                Arc::new(Int64Array::from(vec![0; 2])) as ArrayRef,
+            ),
+            (
+                "label".into(),
+                Arc::new(StringArray::from(vec!["old"; 2])) as ArrayRef,
+            ),
+            (
+                "value".into(),
+                encoded_json(&[Some(json!({"a":1})), Some(json!({"a":1}))]),
+            ),
+        ];
+        for i in 0..8 {
+            columns.push((
+                format!("b{i}"),
+                Arc::new(BooleanArray::from(vec![false; 2])),
+            ));
+        }
+        let result = t.put(Put::new(Case::batch(columns))).await.unwrap();
+        t.await_indexed(result.commit_point()).await.unwrap();
+        checkpoint(t).await;
+    }
+    let files = || {
+        t.read_view()
+            .unwrap()
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap()
+    };
+    let old = t.read_view().unwrap();
+    let before = files();
+    let dead = before
+        .iter()
+        .find(|f| f.deleted().cardinality() == f.data().row_count())
+        .unwrap();
+    let retired = [dead.data().data(), dead.data().metadata()]
+        .map(|object| crate::object_store::ObjectKey::new(object.key()).unwrap());
+    let collect = || {
+        t.collect_garbage(
+            c.store.clone(),
+            Arc::new(crate::write::analytics_checkpoint_tests::gc_tests::CachedGraph),
+        )
+    };
+    let mut prior = before;
+    for expected in ["DeadRows", "OrdinalMaintenance", "Overlap", "SmallFiles"] {
+        let ready = t.request_compaction().unwrap().wait().await.unwrap();
+        assert!(ready.publication.is_some(), "{expected}");
+        let sample = t.maintenance_sample().compaction;
+        assert_eq!(
+            sample.lifecycle.jobs().next_back().unwrap().reason,
+            expected
+        );
+        t.publish_checkpoint().unwrap().wait().await.unwrap();
+        t.discard_local_checkpoint().await.unwrap();
+        let next = files();
+        let endpoints = prior.iter().chain(&next).flat_map(|f| {
+            let (a, b) = f.data().cluster_bounds();
+            [a, b]
+        });
+        for point in endpoints {
+            let excess = |files: &[crate::format::FileState]| {
+                files
+                    .iter()
+                    .filter(|f| {
+                        let (a, b) = f.data().cluster_bounds();
+                        f.deleted().cardinality() < f.data().row_count() && a <= point && point <= b
+                    })
+                    .count()
+                    .saturating_sub(1)
+            };
+            assert!(excess(&next) <= excess(&prior));
+        }
+        if expected == "OrdinalMaintenance" {
+            assert!(next.iter().all(|f| f.patches().objects().count() <= 6));
+        }
+        prior = next;
+    }
+    c.empty().await;
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].data().row_count(), 138);
+    assert!(
+        crate::write::compaction::lock(&t.inner)
+            .unwrap()
+            .exhausted()
+    );
+    assert!(!crate::write::compaction::needs_check(&t.inner));
+    collect().await.unwrap();
+    assert!(
+        retired
+            .iter()
+            .all(|key| c.store.objects.lock().unwrap().contains_key(key))
+    );
+    drop(old);
+    for _ in 0..8 {
+        collect().await.unwrap();
+        if retired
+            .iter()
+            .all(|key| !c.store.objects.lock().unwrap().contains_key(key))
+        {
+            break;
+        }
+    }
+    assert!(
+        retired
+            .iter()
+            .all(|key| !c.store.objects.lock().unwrap().contains_key(key))
+    );
+    c.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_quiet_purges_one_retained_row() {
+    let c = Case::with_config(128, |cfg| {
+        cfg.compaction.quiet_after = std::time::Duration::from_nanos(1);
+        cfg.compaction.deleted_percent = 50;
+    })
+    .await;
+    let t = &c.f.table;
+    let keys =
+        RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![64])) as ArrayRef)])
+            .unwrap();
+    let deleted = t.delete(crate::api::Delete::new(keys)).await.unwrap();
+    t.await_indexed(deleted.commit_point()).await.unwrap();
+    checkpoint(t).await;
+    assert_eq!(c.file().deleted().cardinality(), 1);
+    // The maintenance executor has its own clock. Hold foreground demand
+    // across the first check and release it before the quiet check.
+    let advancing = t.inner.service.pressure.checkpoint();
+    c.empty().await;
+    drop(advancing);
+    let ready = t.request_compaction().unwrap().wait().await.unwrap();
+    assert_eq!(ready.compaction.unwrap().removed_dead_rows, 1);
+    t.publish_checkpoint().unwrap().wait().await.unwrap();
+    t.discard_local_checkpoint().await.unwrap();
+    assert_eq!(c.file().data().row_count(), 127);
+    assert_eq!(c.file().deleted().cardinality(), 0);
+    c.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_last_file_attachment_retirement() {
+    let c = Case::with_config(128, |cfg| {
+        cfg.gc.enabled = true;
+        cfg.analytics_write.jobs = 3;
+    })
+    .await;
+    c.edit("b0", 0, 1).await;
+    let t = &c.f.table;
+    let pin = t.read_view().unwrap();
+    let snapshot = pin.directories().unwrap().files.as_ref().unwrap();
+    let file = c.file();
+    let pos = snapshot.directory.position(file.data().file_id()).unwrap();
+    let entry = snapshot.directory.shards[pos.shard]
+        .shard
+        .entry(&snapshot.layout, pos.row, usize::MAX)
+        .unwrap();
+    assert_eq!(file.patches().objects().count(), 1);
+    let keys: Vec<_> = [file.data().data(), file.data().metadata(), &entry.sparse]
+        .into_iter()
+        .chain(entry.blooms.values())
+        .chain(file.patches().objects())
+        .map(|object| crate::object_store::ObjectKey::new(object.key()).unwrap())
+        .collect();
+    let deleted = t
+        .delete(crate::api::Delete::new(
+            RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..128)) as ArrayRef,
+            )])
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    t.await_indexed(deleted.commit_point()).await.unwrap();
+    checkpoint(t).await;
+    assert_eq!(c.file().deleted().cardinality(), 128);
+    let ready = t.request_compaction().unwrap().wait().await.unwrap();
+    assert_eq!(ready.compaction.unwrap().output_files, 0);
+    t.publish_checkpoint().unwrap().wait().await.unwrap();
+    t.discard_local_checkpoint().await.unwrap();
+    let current = t.read_view().unwrap();
+    assert!(
+        current
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .is_none_or(|files| files.files().unwrap().is_empty())
+    );
+    drop(current);
+    let retained = || {
+        let objects = c.store.objects.lock().unwrap();
+        keys.iter().filter(|key| objects.contains_key(*key)).count()
+    };
+    let collect = || {
+        t.collect_garbage(
+            c.store.clone(),
+            Arc::new(crate::write::analytics_checkpoint_tests::gc_tests::CachedGraph),
+        )
+    };
+    collect().await.unwrap();
+    assert_eq!(retained(), keys.len());
+    drop(pin);
+    for _ in 0..8 {
+        collect().await.unwrap();
+        if retained() == 0 {
+            break;
+        }
+    }
+    assert_eq!(retained(), 0);
     c.close().await;
 }

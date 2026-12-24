@@ -67,10 +67,14 @@ pub(crate) fn entry(
     entry
 }
 pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
+    let (table, history) = files.first().map_or(("t", "h"), |file| {
+        let (table, history, _, _) = file.state.deleted().domain();
+        (table, history)
+    });
     let mut catalog = Catalog::empty(
         TableHistory {
-            table_id: "t".into(),
-            history_id: "h".into(),
+            table_id: table.into(),
+            history_id: history.into(),
         },
         Generation(1),
         None,
@@ -265,7 +269,7 @@ fn protected_gap_prevents_a_synthetic_packing_gain() {
 }
 
 #[test]
-fn nine_outputs_are_rejected_and_purge_cannot_expand_file_count() {
+fn common_intersection_excludes_internal_witnesses_and_purge_cannot_expand() {
     let inputs: Vec<_> = (0..4)
         .map(|i| entry(&format!("s{i}"), 1 + i, 37 + i, 10, 0, 100))
         .collect();
@@ -277,17 +281,12 @@ fn nine_outputs_are_rejected_and_purge_cannot_expand_file_count() {
         files.push(entry(&format!("n{i}"), min, max, 2, 0, 20));
     }
     let settings = config(100);
-    assert!(
-        select::evaluate(inputs.clone(), &files, &settings, 4, true)
-            .unwrap()
-            .candidate()
-            .is_none()
-    );
     let candidate = select::evaluate(inputs, &files, &settings, 4, false)
         .unwrap()
         .candidate()
         .unwrap();
-    assert_eq!(candidate.reason, Reason::SmallFiles);
+    assert_eq!(candidate.reason, Reason::Overlap);
+    assert!(candidate.witnesses.is_empty());
     let file = entry("purge", 1, 100, 100, 50, 1000);
     let files = [file];
     assert!(choose(&files, &config(10)).candidate.is_none());
@@ -583,16 +582,18 @@ fn m9_full_file_cascade_requires_overlap() {
 }
 
 #[test]
-fn m9_reference_ranges_price_only_the_reduction_in_read_bytes() {
-    // Four outputs still require one fourth of live bytes per query.
-    // These tiny data objects cannot pay for moving 4000 keys in 32 opens.
+fn m9_reference_ranges_cannot_change_overlap_selection() {
     let cfg = config(1000);
     let files: Vec<_> = (0..4)
         .map(|i| entry(&format!("f{i}"), 1, 1000, 1000, 0, 1000))
         .collect();
-    assert!(choose(&files, &cfg).candidate.is_none());
+    let original = choose(&files, &cfg).candidate.unwrap();
     let mut more_opens = cfg.clone();
     more_opens.reference_ranges *= 4;
+    assert_eq!(
+        choose(&files, &more_opens).candidate.unwrap().identity,
+        original.identity
+    );
     assert_eq!(
         choose(&files, &more_opens).candidate.unwrap().reason,
         Reason::Overlap
@@ -600,11 +601,14 @@ fn m9_reference_ranges_price_only_the_reduction_in_read_bytes() {
 }
 
 #[test]
-fn m9_negative_relocation_benefit_is_rejected() {
+fn m9_short_reference_horizon_does_not_block_packing() {
     let mut cfg = config(100);
     let files = disjoint(&[40; 4]);
     cfg.reference_ranges = 3;
-    assert!(choose(&files, &cfg).candidate.is_none());
+    assert_eq!(
+        choose(&files, &cfg).candidate.unwrap().reason,
+        Reason::SmallFiles
+    );
 }
 
 #[test]
@@ -633,7 +637,10 @@ fn m9_weighted_overlap_sliver_and_four_way() {
         entry("left", 1, 99, 60, 0, 100),
         entry("right", 99, 200, 60, 0, 100),
     ];
-    assert!(choose(&sliver, &cfg).candidate.is_none());
+    assert_eq!(
+        choose(&sliver, &cfg).candidate.unwrap().reason,
+        Reason::Overlap
+    );
     cfg.fan_in = 4;
     let full: Vec<_> = (0..4)
         .map(|i| entry(&format!("f{i}"), 1, 100, 100, 0, 1000))
@@ -652,7 +659,7 @@ fn m9_weighted_overlap_sliver_and_four_way() {
 
 #[test]
 fn m9_catalog_urgent_peak_subset() {
-    let mut cfg = config(100);
+    let cfg = config(100);
     let pair = vec![
         entry("left", 1, 99, 100, 0, 100),
         entry("right", 99, 200, 100, 0, 100),
@@ -661,17 +668,8 @@ fn m9_catalog_urgent_peak_subset() {
     for i in 2..cfg.warn_fanout {
         files.push(entry(&format!("other{i}"), 90, 110, 100, 0, 100));
     }
-    // A warning does not authorize negative ROI. Isolate the fanout
-    // threshold with a longer reference horizon for this one-key overlap.
-    assert!(
-        select::evaluate(pair.clone(), &files, &cfg, cfg.quiet_fan_in, false)
-            .unwrap()
-            .candidate()
-            .is_none()
-    );
-    cfg.reference_ranges = 65536;
     let eligible = |files: &[Arc<Entry>]| {
-        select::evaluate(pair.clone(), files, &cfg, cfg.quiet_fan_in, false)
+        select::evaluate(pair.clone(), files, &cfg, cfg.fan_in, false)
             .unwrap()
             .candidate()
             .is_some()
@@ -688,7 +686,7 @@ fn overlapping_sizes(rows: &[u64]) -> Vec<Arc<Entry>> {
 }
 
 #[test]
-fn m9_extensive_roi_prefers_larger_overlap_batch() {
+fn m9_structural_selection_prefers_larger_overlap_batch() {
     let cfg = config(100);
     let full = overlapping_sizes(&[100; 8]);
     let best = choose(&full, &cfg).candidate.unwrap();
@@ -701,7 +699,7 @@ fn m9_extensive_roi_prefers_larger_overlap_batch() {
 }
 
 #[test]
-fn m9_extensive_roi_tie_uses_larger_benefit() {
+fn m9_packing_prefers_larger_reduction() {
     let cfg = config(100);
     let files = disjoint_with_bytes(&[50; 8], 500);
     let best = choose(&files, &cfg).candidate.unwrap();
@@ -710,7 +708,7 @@ fn m9_extensive_roi_tie_uses_larger_benefit() {
 }
 
 #[test]
-fn m9_binding_limits_and_ambiguous_recovery_exclude_only_disjoint_packing() {
+fn m9_closing_reason_never_changes_eligibility() {
     use crate::storage::analytics::file_write::ClosingReason::*;
     let cfg = config(100);
     for closing in [
@@ -726,8 +724,11 @@ fn m9_binding_limits_and_ambiguous_recovery_exclude_only_disjoint_packing() {
         for entry in separate.iter_mut().chain(overlap.iter_mut()) {
             Arc::get_mut(entry).unwrap().closing = closing.into();
         }
-        assert!(!catalog(&separate).due(&cfg, cfg.fan_in));
-        assert!(choose(&separate, &cfg).candidate.is_none());
+        assert!(catalog(&separate).due(&cfg, cfg.fan_in));
+        assert_eq!(
+            choose(&separate, &cfg).candidate.unwrap().reason,
+            Reason::SmallFiles
+        );
         assert_eq!(
             choose(&overlap, &cfg).candidate.unwrap().reason,
             Reason::Overlap
@@ -792,5 +793,143 @@ async fn m9_interleaved_homogeneous_windows() {
         .unwrap();
         assert_eq!(plan.inputs.len(), 4);
         assert!(plan.inputs.iter().all(|f| f.small(&cfg) == small));
+    }
+}
+
+#[test]
+fn m9_stage2_recovery_packs_unknown_without_skipping_neighbors() {
+    let mut cfg = config(100);
+    cfg.fan_in = 2;
+    let mut files = disjoint(&[35, 30]);
+    for file in &mut files {
+        Arc::get_mut(file).unwrap().closing =
+            crate::storage::analytics::file_write::ClosingReason::Unknown.into();
+    }
+    let plan = choose(&files, &cfg).candidate.unwrap();
+    assert_eq!((plan.reason, plan.estimated.len()), (Reason::SmallFiles, 1));
+    assert!(choose(&disjoint(&[35, 100, 30]), &cfg).candidate.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_quiet_pair_and_purge() {
+    let mut cfg = config(100);
+    cfg.merge_base = 4;
+    let quiet = |files: &[Arc<Entry>]| {
+        select::choose_for_rewrite(
+            &catalog(files),
+            select::test_limits(&cfg, true),
+            2,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(10),
+            |_| false,
+        )
+        .unwrap()
+        .candidate
+        .unwrap()
+    };
+    let pair = [
+        entry("a", 1, 10, 10, 0, 500),
+        entry("b", 10, 20, 60, 0, 1000),
+    ];
+    assert_eq!(quiet(&pair).reason, Reason::Overlap);
+    assert_eq!(
+        quiet(&[entry("c", 1, 100, 100, 1, 500)]).reason,
+        Reason::DeadRows
+    );
+}
+
+#[test]
+fn m9_stage2_separator_and_class_limits() {
+    let mut cfg = config(100);
+    cfg.fan_in = 2;
+    let mut files = vec![
+        entry("wide", 1, 1000, 100, 0, 1000),
+        entry("left", 2, 50, 100, 0, 1000),
+    ];
+    for i in 1..=6 {
+        files.push(entry(&format!("f{i}"), i * 100, i * 100 + 50, 100, 0, 1000));
+    }
+    let plan = select::evaluate(files[..2].to_vec(), &files, &cfg, 2, false)
+        .unwrap()
+        .candidate()
+        .unwrap();
+    assert_eq!(plan.cuts, vec![400u64.to_be_bytes().to_vec()]);
+    assert_eq!(plan.estimated.len(), 3);
+}
+
+#[test]
+fn m9_stage2_direct_retirement_rechecks_authoritative_descriptor() {
+    let dead = entry("f", 1, 20, 10, 10, 500);
+    let config = config(20);
+    let plan = choose(std::slice::from_ref(&dead), &config)
+        .candidate
+        .unwrap();
+    plan.validate_retirement(&dead.state).unwrap();
+    for other in [
+        entry("f", 1, 20, 10, 10, 501),
+        entry("f", 1, 20, 10, 9, 500),
+    ] {
+        assert!(matches!(
+            plan.validate_retirement(&other.state),
+            Err(crate::domain::error::EngineError::CompactionNoBenefit)
+        ));
+    }
+    assert_eq!(plan.max_outputs(&config), 0);
+}
+
+#[test]
+fn m9_stage2_output_allowance_is_exclusive_to_overlap() {
+    let mut cfg = config(100);
+    cfg.fan_in = 2;
+    let packed = choose(&disjoint(&[40, 40]), &cfg).candidate.unwrap();
+    let purged = choose(&[entry("purge", 0, 100, 100, 40, 500)], &cfg)
+        .candidate
+        .unwrap();
+    let overlap = choose(&overlapping_sizes(&[70, 70]), &cfg)
+        .candidate
+        .unwrap();
+    assert_eq!(overlap.max_outputs(&cfg), 3);
+    for plan in [packed, purged] {
+        assert_eq!(plan.max_outputs(&cfg), 1);
+        let expanded: Vec<_> = (0..=plan.inputs.len())
+            .map(|i| Bounds {
+                min: vec![i as u8],
+                max: vec![i as u8],
+            })
+            .collect();
+        let moved: Vec<_> = plan.inputs.iter().map(|file| file.live()).collect();
+        assert!(plan.verify(&expanded, &moved, None, &cfg).is_err());
+    }
+}
+
+#[test]
+fn m9_stage2_wide_span_witness_scaling() {
+    let cfg = config(100);
+    let inputs = [
+        entry("wide", 0, 1000, 100, 0, 1000),
+        entry("left", 1, 5, 100, 0, 1000),
+    ];
+    for d in [4, 5, 62] {
+        let mut files = inputs.to_vec();
+        for i in 1..=d {
+            files.push(entry(&format!("e{i}"), i * 10, i * 10 + 3, 100, 0, 1000));
+        }
+        let plan = select::evaluate(inputs.to_vec(), &files, &cfg, 2, false)
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(plan.witnesses.len(), d as usize);
+        let median = (d / 2 + 1) * 10;
+        assert_eq!(plan.cuts, vec![median.to_be_bytes().to_vec()]);
+        let bounds = |a: u64, b: u64| Bounds {
+            min: a.to_be_bytes().to_vec(),
+            max: b.to_be_bytes().to_vec(),
+        };
+        assert!(fanout::separated(
+            &[bounds(0, median - 1), bounds(median, 1000)],
+            &plan.witnesses
+        ));
+        assert!(!fanout::separated(&[bounds(0, 1000)], &plan.witnesses));
     }
 }

@@ -15,6 +15,7 @@ use crate::checkpoint::compaction::plan::{
 use crate::checkpoint::compaction::{select, tests};
 use crate::common::config::CompactionConfig;
 use crate::domain::error::EngineError;
+use crate::format::FileState;
 
 /// Mirrors `write::compaction::DEAD_WAIT_ROUNDS`.
 const DEAD_WAIT_ROUNDS: usize = 8;
@@ -40,15 +41,6 @@ impl fmt::Display for FileId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "sim{}", self.0)
     }
-}
-
-/// Encoded size and file id of one file on the real path. The catalog orders
-/// files with equal `cluster_min` by file id, so the model needs the real id
-/// to enumerate the same input windows.
-#[derive(Clone)]
-pub(super) struct Measured {
-    pub(super) bytes: u64,
-    pub(super) name: String,
 }
 
 /// One immutable data file: sorted physical keys and their deletion marks.
@@ -141,12 +133,12 @@ impl fmt::Display for Arm {
     }
 }
 
-/// The potential function (dead rows, files, live fanout, override files, override bytes), compared lexicographically.
+/// The potential function (dead rows, excess fanout, files, override files, override bytes), compared lexicographically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Potential {
     pub(super) dead_rows: u64,
+    pub(super) excess: u64,
     pub(super) files: usize,
-    pub(super) live_fanout: u64,
     pub(super) override_files: usize,
     pub(super) override_bytes: u64,
 }
@@ -190,23 +182,32 @@ pub(super) fn policy_step(
         Phase::Draining => config.quiet_fan_in,
     };
     let rejected = &state.rejected;
-    let selection = select::choose_for_rewrite(
-        catalog,
-        select::test_limits(config, matches!(phase, Phase::Draining)),
-        threshold,
-        state.dead_rounds >= DEAD_WAIT_ROUNDS,
-        u64::MAX,
-        Instant::now() + Duration::from_secs(3600),
-        |candidate| {
-            let identity = &candidate.identity;
-            rejected.iter().any(|old| {
-                old.inputs == identity.inputs
-                    && old.cuts == identity.cuts
-                    && old.layout == identity.layout
-            })
-        },
-    )
-    .expect("simulated selection");
+    let mut limits = select::test_limits(config, matches!(phase, Phase::Draining));
+    let mut examined = 0;
+    let selection = loop {
+        let pass = select::choose_for_rewrite(
+            catalog,
+            limits,
+            threshold,
+            state.dead_rounds >= DEAD_WAIT_ROUNDS,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(3600),
+            |candidate| {
+                let identity = &candidate.identity;
+                rejected.iter().any(|old| {
+                    old.inputs == identity.inputs
+                        && old.cuts == identity.cuts
+                        && old.layout == identity.layout
+                })
+            },
+        )
+        .expect("simulated selection");
+        examined += pass.examined;
+        if pass.resume.is_none() {
+            break pass;
+        }
+        limits.resume = pass.resume;
+    };
     state.dead_rounds = if selection.dead_waiting {
         state.dead_rounds + 1
     } else {
@@ -227,7 +228,7 @@ pub(super) fn policy_step(
             capacity_conflict: selection.capacity_conflict,
         },
         candidate: selection.candidate,
-        examined: selection.examined,
+        examined,
     }
 }
 
@@ -281,7 +282,7 @@ pub(super) struct Model {
     pub(super) next_file: u64,
     /// Facts that the real path measured for a file. A file without an entry
     /// has `ROW_BYTES` per row and its simulator name.
-    pub(super) measured: HashMap<FileId, Measured>,
+    pub(super) measured: HashMap<FileId, FileState>,
     counters: Counters,
 }
 impl Model {
@@ -338,7 +339,7 @@ impl Model {
     pub(super) fn file_of(&self, name: &str) -> FileId {
         self.measured
             .iter()
-            .find(|(_, file)| file.name == name)
+            .find(|(_, file)| file.data().file_id() == name)
             .map_or_else(|| FileId::parse(name), |(id, _)| *id)
     }
 
@@ -348,14 +349,17 @@ impl Model {
             .iter()
             .map(|(id, file)| {
                 let rows = file.keys.len() as u64;
-                let measured = self.measured.get(id);
+                if let Some(state) = self.measured.get(id) {
+                    return crate::checkpoint::compaction::catalog::entry(state.clone(), None)
+                        .unwrap();
+                }
                 let entry = tests::entry(
-                    &measured.map_or_else(|| id.to_string(), |file| file.name.clone()),
+                    &id.to_string(),
                     file.min(),
                     file.max(),
                     rows,
                     rows - file.live as u64,
-                    measured.map_or(rows * ROW_BYTES, |file| file.bytes),
+                    rows * ROW_BYTES,
                 );
                 if file.override_bytes == 0 {
                     entry
@@ -395,7 +399,7 @@ impl Model {
             .collect();
         match candidate.verify(&bounds, &built.moved, built.witness, &self.config) {
             Ok(_) => {
-                self.publish(&inputs, built.outputs);
+                self.publish(&inputs, built.outputs, candidate.max_outputs(&self.config));
                 self.counters.published_jobs += 1;
             }
             Err(EngineError::CompactionNoBenefit) => {
@@ -485,10 +489,15 @@ impl Model {
         }
     }
 
-    pub(super) fn publish(&mut self, inputs: &[FileId], outputs: Vec<Vec<u64>>) {
+    pub(super) fn publish(
+        &mut self,
+        inputs: &[FileId],
+        outputs: Vec<Vec<u64>>,
+        max_outputs: usize,
+    ) {
         let before = self.potential();
         assert!(
-            outputs.len() <= inputs.len(),
+            outputs.len() <= max_outputs,
             "{} outputs from {} inputs",
             outputs.len(),
             inputs.len()
@@ -546,12 +555,13 @@ impl Model {
 
     pub(super) fn potential(&self) -> Potential {
         let (minimums, maximums) = self.live_intervals();
-        let live_fanout = self
+        let excess: u64 = self
             .owners
             .keys()
             .map(|key| {
                 (minimums.partition_point(|min| min <= key)
-                    - maximums.partition_point(|max| max < key)) as u64
+                    - maximums.partition_point(|max| max < key))
+                .saturating_sub(1) as u64
             })
             .sum();
         Potential {
@@ -561,7 +571,7 @@ impl Model {
                 .map(|file| (file.keys.len() - file.live) as u64)
                 .sum(),
             files: self.files.len(),
-            live_fanout,
+            excess,
             override_files: self.files.values().filter(|f| f.override_bytes > 0).count(),
             override_bytes: self.files.values().map(|f| f.override_bytes).sum(),
         }
@@ -589,7 +599,8 @@ impl Model {
                 .filter(|file| file.live < self.config.target_rows / 2)
                 .count() as f64,
             dead_rows: potential.dead_rows as f64,
-            average_fanout: potential.live_fanout as f64 / self.owners.len().max(1) as f64,
+            average_fanout: (potential.excess + self.owners.len() as u64) as f64
+                / self.owners.len().max(1) as f64,
             max_fanout: max_fanout as f64,
         }
     }

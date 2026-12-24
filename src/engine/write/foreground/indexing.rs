@@ -69,6 +69,8 @@ pub(super) async fn turn(table: &Arc<Table>, mode: Mode) {
         }
     };
     let owner = table.clone();
+    // The WAL completion owner can drop before this Q build starts.
+    let _index = table.service.pressure.indexing();
     let old = previous.clone();
     let submitted = Instant::now();
     let deadline = submitted + table.service.config.checkpoint.retry_round_timeout;

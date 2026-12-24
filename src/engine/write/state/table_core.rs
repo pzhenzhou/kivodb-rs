@@ -263,6 +263,7 @@ pub(in crate::write) type Gate = GenericGate<Work>;
 
 /// Shared service runtime context with no upward orchestration dependencies.
 pub(crate) struct ServiceCore {
+    pub(in crate::write) pressure: crate::resources::pressure::Pressure,
     pub(in crate::write) executors: crate::runtime::Executors,
     /// Query registration, memory and the read-runtime entry of all tables.
     pub(in crate::write) queries: Arc<QueryService>,
@@ -588,6 +589,7 @@ impl MaintenanceHost for Table {
 
 #[must_use]
 pub(in crate::write) struct Accepted {
+    pub(in crate::write) _demand: crate::resources::pressure::Demand,
     pub(in crate::write) table: Arc<Table>,
     pub(in crate::write) operation: OnceLock<OperationId>,
     pub(in crate::write) completion: watch::Sender<Option<Result<CommitResult, EngineError>>>,
@@ -795,15 +797,21 @@ pub(in crate::write) fn request_maintenance(
     table: &Arc<Table>,
 ) -> Result<CommitPoint, EngineError> {
     available(table)?;
-    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let p = table.publication.lock().map_err(|_| poisoned(table))?;
     let point = CommitPoint {
         history: table.definition.identity().clone(),
         csn: p.runs.committed_csn(),
     };
-    let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = table.maintenance.lock().map_err(|_| poisoned(table))?;
     m.request_drain(p.index.view.checkpoint_csn(), point.csn, Instant::now());
     drop(m);
     drop(p);
+    if compaction_lock(table)?.enabled(&table.service.config.compaction) {
+        compaction_update(table, |state| {
+            state.wake_search();
+            Ok(())
+        })?;
+    }
     table.service.maintenance_lane.request(table);
     Ok(point)
 }

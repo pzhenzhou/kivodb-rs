@@ -10,7 +10,6 @@ use arrow_array::{BinaryArray, RecordBatch, UInt64Array};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use tokio::task;
 
 use super::super::{bound, corrupt, io};
 use crate::checkpoint;
@@ -134,7 +133,7 @@ impl Run {
             return self.open(chunk_bytes);
         }
         let run = self.clone();
-        task::spawn_blocking(move || run.open(chunk_bytes))
+        crate::resources::pressure::blocking(move || run.open(chunk_bytes))
             .await
             .map_err(checkpoint::worker_error)?
     }
@@ -209,7 +208,7 @@ impl Reader {
                 .reader
                 .take()
                 .ok_or_else(|| corrupt("sort reader has no file"))?;
-            let ReadBatch { reader, batch } = task::spawn_blocking(move || {
+            let ReadBatch { reader, batch } = crate::resources::pressure::blocking(move || {
                 let batch = reader.next().transpose().map_err(ipc_error);
                 ReadBatch { reader, batch }
             })
@@ -407,7 +406,7 @@ impl Assignments {
             return take(batch);
         }
         let path = self.path(chunk);
-        task::spawn_blocking(move || {
+        crate::resources::pressure::blocking(move || {
             let mut reader =
                 StreamReader::try_new(File::open(path).map_err(io)?, None).map_err(ipc_error)?;
             let batch = reader
@@ -435,6 +434,7 @@ pub(crate) fn emit(
         .create_new(true)
         .open(&path)
         .map_err(io)?;
+    let control = directory.job().cloned();
     let output = Output {
         file,
         charged: &mut directory.bytes,
@@ -445,6 +445,11 @@ pub(crate) fn emit(
     let mut bytes = 0;
     let mut count = 0;
     while let Some(row) = next()? {
+        if count % 1024 == 0
+            && let Some(job) = &control
+        {
+            job.blocking_step()?;
+        }
         bound("sort row", row.bytes(), chunk)?;
         if !rows.is_empty() && bytes + row.bytes() > chunk {
             writer.write(&batch(&rows)?).map_err(ipc_error)?;

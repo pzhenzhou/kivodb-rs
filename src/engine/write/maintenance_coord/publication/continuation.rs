@@ -107,7 +107,7 @@ pub(super) async fn drive(
                 .take()
                 .ok_or_else(failed)?,
         ),
-        InstallMode::Paused(_) | InstallMode::Physical(_) | InstallMode::OrdinalMaintenance => None,
+        InstallMode::Paused(_) | InstallMode::Physical(_) | InstallMode::Carry => None,
     };
     table
         .checkpoint
@@ -342,7 +342,7 @@ async fn attempt(
         pending.prepared.clone()
     };
     let candidate = Candidate {
-        anchors: if matches!(pending.mode, InstallMode::OrdinalMaintenance) {
+        anchors: if matches!(pending.mode, InstallMode::Carry) {
             None
         } else {
             Some(anchors::capture(table, &prepared)?)

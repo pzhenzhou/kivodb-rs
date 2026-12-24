@@ -157,9 +157,21 @@ impl PkChangeWriter {
     }
 }
 
+pub(crate) struct Slot {
+    pub file: FileKey,
+    pub deleted: Vec<u64>,
+}
+
 enum Storage {
+    Relocated {
+        source: Arc<PkChangeRun>,
+        slots: Vec<Slot>,
+    },
     Memory(Vec<Row>),
-    File { run: TempRun, chunk_bytes: u64 },
+    File {
+        run: TempRun,
+        chunk_bytes: u64,
+    },
 }
 
 /// Strictly ascending, duplicate-free stream of `ExactMutation`s.
@@ -168,9 +180,29 @@ pub(crate) struct PkChangeRun {
 }
 
 impl PkChangeRun {
+    pub(crate) fn spill_bytes(&self) -> u64 {
+        match &self.storage {
+            Storage::Memory(_) => 0,
+            Storage::File { run, .. } => run.bytes,
+            Storage::Relocated { source, .. } => source.spill_bytes(),
+        }
+    }
+
+    pub(crate) fn relocate(self: &Arc<Self>, slots: Vec<Slot>) -> Self {
+        Self {
+            storage: Storage::Relocated {
+                source: self.clone(),
+                slots,
+            },
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> u64 {
         match &self.storage {
+            Storage::Relocated { .. } => {
+                self.iter().expect("verified relocation run").count() as u64
+            }
             Storage::Memory(rows) => rows.len() as u64,
             Storage::File { run, .. } => run.rows,
         }
@@ -178,6 +210,9 @@ impl PkChangeRun {
 
     pub(crate) fn iter(&self) -> Result<PkChangeIter<'_>, EngineError> {
         let inner = match &self.storage {
+            Storage::Relocated { source, slots } => {
+                PkChangeIterInner::Relocated(Box::new(source.iter()?), slots)
+            }
             Storage::Memory(rows) => PkChangeIterInner::Memory(rows.iter()),
             Storage::File { run, chunk_bytes } => {
                 PkChangeIterInner::File(Box::new(FileReader::open(run, *chunk_bytes)?))
@@ -192,6 +227,7 @@ pub(crate) struct PkChangeIter<'a> {
 }
 
 enum PkChangeIterInner<'a> {
+    Relocated(Box<PkChangeIter<'a>>, &'a [Slot]),
     Memory(std::slice::Iter<'a, Row>),
     File(Box<FileReader>),
 }
@@ -201,6 +237,28 @@ impl Iterator for PkChangeIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
+            PkChangeIterInner::Relocated(iter, slots) => loop {
+                let mut change = match iter.next()? {
+                    Ok(change) => change,
+                    Err(e) => return Some(Err(e)),
+                };
+                let Some(loc) = change.value.as_mut() else {
+                    return Some(Err(corrupt("missing physical relocation")));
+                };
+                let Some(slot) = loc
+                    .file
+                    .file_id()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| slots.get(i))
+                else {
+                    return Some(Err(corrupt("physical output slot")));
+                };
+                if slot.deleted.binary_search(&loc.ordinal).is_err() {
+                    loc.file = slot.file.clone();
+                    return Some(Ok(change));
+                }
+            },
             PkChangeIterInner::Memory(iter) => iter.next().map(Row::to_mutation),
             PkChangeIterInner::File(reader) => match reader.next_row() {
                 Ok(Some(row)) => Some(row.into_mutation()),

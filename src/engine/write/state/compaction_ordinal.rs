@@ -1,6 +1,7 @@
 //! Bounded admission for jobs that keep the physical layout intact.
 use super::*;
 use crate::checkpoint::compaction::catalog::Entry;
+use crate::checkpoint::compaction::ordinal::Debt;
 
 pub(in crate::write) struct Batch {
     pub inputs: Vec<Arc<Entry>>,
@@ -10,6 +11,10 @@ pub(in crate::write) struct Batch {
 }
 
 impl Batch {
+    pub(in crate::write) fn urgent(&self) -> bool {
+        Debt::urgent(&self.inputs[0].state)
+    }
+
     fn input_bytes(entry: &Entry) -> u64 {
         let mut bytes = entry
             .state
@@ -30,7 +35,16 @@ impl Batch {
         let mut inputs = Vec::new();
         let mut input_bytes = 0u64;
         let mut more = false;
-        for entry in catalog.entries.values() {
+        let urgent = |entry: &Arc<Entry>| Debt::urgent(&entry.state);
+        for entry in catalog
+            .entries
+            .values()
+            .filter(|e| urgent(e))
+            .chain(catalog.entries.values().filter(|e| !urgent(e)))
+        {
+            if entry.live() == 0 {
+                continue;
+            }
             let Some(_) = entry.ordinal.get().filter(|d| d.due()) else {
                 continue;
             };
@@ -120,7 +134,7 @@ impl State {
         {
             return Err(EngineError::CompactionNoBenefit);
         }
-        self.dirty = false;
+        self.dirty = self.resume.is_some();
         let Some(mut batch) = batch else {
             self.ordinal_retry = None;
             return Ok(None);
@@ -168,6 +182,7 @@ impl State {
         batch.input_bytes = input;
         self.in_flight_io += charge;
         let score = batch.inputs.len() as f64 / charge.max(1) as f64;
+        self.exhausted = None;
         self.ordinal = Some(Arc::new(batch));
         Ok(Some(score))
     }

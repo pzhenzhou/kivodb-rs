@@ -177,6 +177,25 @@ pub(crate) enum ClosingReason {
 }
 
 impl EncodedFile {
+    pub(crate) fn verified(&self) -> Result<Vec<u8>, EngineError> {
+        use std::io::Read;
+        let mut input = std::fs::File::open(self.path()).map_err(failure::io)?;
+        if input.metadata().map_err(failure::io)?.len() != self.length() {
+            return Err(failure::corrupt("staged file length"));
+        }
+        let mut bytes = vec![0; self.length() as usize];
+        input.read_exact(&mut bytes).map_err(failure::io)?;
+        Self::verify_digest(&bytes, self.digest())?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn verify_digest(bytes: &[u8], expected: [u8; 32]) -> Result<(), EngineError> {
+        if crate::object_store::digest(bytes) != expected {
+            return Err(failure::corrupt("staged file digest"));
+        }
+        Ok(())
+    }
+
     /// Local path of the file. The file stays until the last owner drops this value.
     pub fn path(&self) -> &Path {
         &self.path
@@ -299,6 +318,7 @@ pub(crate) struct UploadStats {
     pub bytes: u64,
     pub read_bytes: u64,
     pub attempt_bytes: u64,
+    pub requests: u64,
     // Base, patch, PK delta, PK shard, other metadata.
     pub attempts_by_class: [u64; 5],
     pub admission_wait_us: u64,
@@ -335,6 +355,16 @@ pub struct FileWriter<S: DataObjects> {
     upload_work: Arc<Mutex<Option<Arc<WorkLimit>>>>,
     cache_warmer: Option<Arc<dyn ObjectCacheWarm>>,
 }
+impl UploadStats {
+    /// Count remote attempts and the additional refill of Base and patch payloads.
+    pub(crate) fn charged_bytes(&self) -> u64 {
+        self.attempt_bytes
+            .saturating_add(self.read_bytes)
+            .saturating_add(self.attempts_by_class[0])
+            .saturating_add(self.attempts_by_class[1])
+    }
+}
+
 impl<S: DataObjects> FileWriter<S> {
     pub(crate) fn new(
         objects: Arc<S>,
@@ -387,6 +417,22 @@ impl<S: DataObjects> FileWriter<S> {
         )
     }
 
+    async fn compute(
+        &self,
+        encoder: bool,
+    ) -> Result<Option<crate::resources::pressure::Compute>, EngineError> {
+        match &self.round {
+            Some(round) => {
+                round
+                    .compute(encoder, || {
+                        self.config.jobs == 1 && self.ledger.mandatory_encoder_waiting()
+                    })
+                    .await
+            }
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn for_round(
         &self,
         round: Arc<crate::resources::encoding::EncodingRound>,
@@ -415,8 +461,20 @@ impl<S: DataObjects> FileWriter<S> {
         })
     }
 
+    pub(crate) fn charge_rebase_read(&self, bytes: u64) -> Result<(), EngineError> {
+        let mut stats = self
+            .stats
+            .lock()
+            .map_err(|_| failure::corrupt("file read statistics poisoned"))?;
+        stats.read_bytes = stats.read_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
     pub(crate) fn upload_stats(&self) -> UploadStats {
-        self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.stats
+            .lock()
+            .expect("file upload statistics poisoned")
+            .clone()
     }
 
     pub(crate) fn limit_upload_work(&self, limit: Arc<WorkLimit>) -> Result<(), EngineError> {
@@ -447,10 +505,25 @@ impl<S: DataObjects> FileWriter<S> {
 
     pub(crate) fn reset_upload_stats(&self) {
         *self.upload_work.lock().expect("file upload budget lock") = None;
-        *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = UploadStats::default();
+        *self.stats.lock().expect("file upload statistics poisoned") = UploadStats::default();
     }
 
-    fn reserve(&self, claims: Vec<Claim>, phase: &'static str) -> Result<Lease, EngineError> {
+    fn discretionary_limit(&self, limit: u64) -> u64 {
+        if self.round.as_ref().is_some_and(|round| round.optional()) {
+            limit - limit / (self.config.jobs as u64).max(2)
+        } else {
+            limit
+        }
+    }
+
+    fn reserve(&self, mut claims: Vec<Claim>, phase: &'static str) -> Result<Lease, EngineError> {
+        for claim in &mut claims {
+            if claim.key.history.is_none()
+                && matches!(claim.key.dimension, "file temporary" | "file metadata")
+            {
+                claim.limit = self.discretionary_limit(claim.limit);
+            }
+        }
         self.ledger.reserve(&mut self.ledger.lock(), claims, phase)
     }
 

@@ -425,6 +425,9 @@ async fn slow_streaming_query_preserves_snapshot_across_checkpoints_compaction_a
         let mut slow_req = QueryRequest::new(stream_sql);
         slow_req.visibility = Visibility::Indexed;
         slow_req.threads = Some(NonZeroUsize::new(1).unwrap());
+        // Checkpoint uploads warm the cache. Start cold so the cursor must
+        // fetch the pinned objects even when retirement skips dead files.
+        crate::write::publication_tests::clear_read_cache(&table).await;
         let mut cursor = table.query(slow_req.clone()).await?;
 
         let first_batch = cursor

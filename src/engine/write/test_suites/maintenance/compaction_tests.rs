@@ -281,15 +281,11 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
         .await
         .unwrap();
     let eligible_since = Instant::now().into_std();
-    let job = |index: usize, score| {
-        let view = tables[index].read_view().unwrap();
-        Queued {
-            table: tables[index].inner.clone(),
-            input: checkpoint::build::Input::IndexedView(view),
-            score,
-            eligible_since,
-            automatic: false,
-        }
+    let job = |index: usize, score| Queued {
+        table: tables[index].inner.clone(),
+        score,
+        eligible_since,
+        automatic: false,
     };
     let config = CompactionConfig::default();
     let score = |files: Vec<Arc<checkpoint::compaction::catalog::Entry>>| {
@@ -409,7 +405,7 @@ async fn commit_feedback_excludes_unknown_resolution_wait() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn exhausted_catalog_stays_silent_until_threshold_or_generation_changes() {
+async fn blocked_catalog_is_not_exhausted() {
     let cfg = CompactionConfig {
         quiet_after: Duration::from_secs(10),
         ..Default::default()
@@ -442,10 +438,12 @@ async fn exhausted_catalog_stays_silent_until_threshold_or_generation_changes() 
         state
             .commit_selection(&selected, threshold, files.generation, &cfg, 1, &account)
             .unwrap();
-        assert!(!state.periodic_due(&cfg));
+        assert!(state.periodic_due(&cfg));
+        assert!(state.exhausted.is_none() && state.unserviceable);
         tokio::time::advance(Duration::from_secs(60)).await;
     }
-    assert!(!state.periodic_due(&cfg));
+    assert!(state.periodic_due(&cfg));
+    assert!(state.exhausted.is_none() && state.unserviceable);
     state.install_catalog(Arc::new(catalog(&plan, 2))).unwrap();
     assert!(state.periodic_due(&cfg));
 }
@@ -466,7 +464,7 @@ fn compaction_warning_requires_a_local_contribution() {
         ..cfg
     };
     assert!(
-        select::evaluate(unrelated, &all, &cfg, 2, false)
+        select::evaluate(unrelated, &all, &cfg, cfg.fan_in, false)
             .unwrap()
             .candidate()
             .is_none()
@@ -565,4 +563,267 @@ async fn m9_quiet_reopens_disjoint_and_equal_threshold() {
             }
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_deferred_capacity_does_not_exhaust_layout() {
+    let cfg = CompactionConfig::default();
+    let files = Arc::new(catalog(&candidate(&cfg), 1));
+    let account = crate::checkpoint::compaction::catalog::Accounting {
+        ledger: Default::default(),
+        limit: u64::MAX,
+    };
+    let mut state = State::default();
+    state.install_catalog(files.clone()).unwrap();
+    let mut pass = select::choose_for_rewrite(
+        &files,
+        select::test_limits(&cfg, false),
+        cfg.fan_in,
+        false,
+        u64::MAX,
+        Instant::now() + Duration::from_secs(1),
+        |_| false,
+    )
+    .unwrap();
+    pass.candidate = None;
+    pass.capacity_conflict = true;
+    state
+        .commit_selection(&pass, cfg.fan_in, files.generation, &cfg, 1, &account)
+        .unwrap();
+    assert!(state.exhausted.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_input_shrinks_with_remaining_window() {
+    let cfg = CompactionConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state
+        .charge_io(cfg.io_budget_bytes_per_window - 4096, &cfg, Instant::now())
+        .unwrap();
+    let pass = state.begin_selection(&cfg, Instant::now()).unwrap();
+    assert!(pass.settings.input_bytes <= 4096);
+    state.empty_search(&cfg);
+    assert!(!state.search_ready(&cfg));
+    tokio::time::advance(cfg.io_budget_window).await;
+    assert!(state.search_ready(&cfg));
+    let pass = state.begin_selection(&cfg, Instant::now()).unwrap();
+    assert_eq!(pass.settings.input_bytes, cfg.input_bytes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_empty_search_floor_cap_and_early_wakes() {
+    let cfg = CompactionConfig {
+        enabled: true,
+        interval: Duration::from_secs(1),
+        quiet_after: Duration::from_secs(1000),
+        ..Default::default()
+    };
+    let mut state = State::default();
+    for seconds in [1, 2, 4, 8, 16, 32, 64, 64] {
+        state.empty_search(&cfg);
+        state.dirty = true;
+        tokio::time::advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
+        assert!(!state.search_ready(&cfg));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(state.search_ready(&cfg));
+    }
+    let mut pass = state.begin_selection(&cfg, Instant::now()).unwrap();
+    state.limit_workspace(&mut pass, cfg.memory_bytes / 2, &cfg);
+    assert!(pass.settings.input_bytes <= cfg.input_bytes / 2);
+    assert!(state.capacity_released(cfg.memory_bytes));
+    state.last_flush = Instant::now() - cfg.quiet_after + Duration::from_secs(1);
+    state.empty_search(&cfg);
+    assert!(!state.search_ready(&cfg));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(state.search_ready(&cfg));
+    state.empty_search(&cfg);
+    state.wake_search();
+    assert!(state.search_ready(&cfg));
+}
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_resume_cooldown_and_budget_identity() {
+    use crate::checkpoint::compaction::catalog::{Accounting, FileChange};
+    let cfg = CompactionConfig {
+        enabled: true,
+        fan_in: 2,
+        target_rows: 100,
+        ..Default::default()
+    };
+    let account = Accounting {
+        ledger: Default::default(),
+        limit: u64::MAX,
+    };
+    let initial = crate::checkpoint::compaction::tests::catalog(&[
+        entry("a", 1, 10, 100, 0, 100),
+        entry("b", 20, 30, 100, 0, 100),
+        entry("c", 40, 50, 100, 0, 100),
+    ]);
+    let new = entry("d", 50, 60, 100, 0, 100);
+    let changed = initial
+        .apply(
+            Generation(2),
+            &[FileChange {
+                key: new.key.clone(),
+                value: Some(new.state.clone()),
+                closing: None,
+                floor: None,
+            }],
+            u64::MAX,
+        )
+        .unwrap();
+    let mut state = State::default();
+    state.install_catalog(Arc::new(initial.clone())).unwrap();
+    let scan = |state: &mut State, cat: &Catalog, automatic, quiet, cap| {
+        let mut limits = select::test_limits(&cfg, quiet);
+        limits.resume = state.resume;
+        limits.automatic = automatic;
+        limits.windows = cap;
+        select::choose_for_rewrite(
+            cat,
+            limits,
+            2,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(1),
+            |_| false,
+        )
+        .unwrap()
+    };
+    for _ in 0..3 {
+        let next = scan(&mut state, &initial, true, false, 1);
+        assert_eq!(next.examined, 1);
+        assert!(next.resume.is_some());
+        state
+            .commit_selection(&next, 2, initial.generation, &cfg, 1, &account)
+            .unwrap();
+        assert!(matches!(
+            state.finish_search(&cfg),
+            super::Outcome::Incomplete
+        ));
+        assert!(state.exhausted.is_none() && state.search_ready(&cfg));
+    }
+    state
+        .record_installed(&Some(Ok(Arc::new(changed.clone()))), true, None, &cfg)
+        .unwrap();
+    assert!(state.resume.is_none());
+    let cooldown = scan(&mut state, &changed, true, false, 100);
+    assert!(cooldown.deferred && cooldown.candidate.is_none());
+    state
+        .commit_selection(&cooldown, 2, changed.generation, &cfg, 1, &account)
+        .unwrap();
+    assert!(matches!(
+        state.finish_search(&cfg),
+        super::Outcome::Deferred
+    ));
+    assert!(
+        scan(&mut state, &changed, false, false, 100)
+            .candidate
+            .is_some()
+    );
+    assert!(
+        scan(&mut state, &changed, true, true, 100)
+            .candidate
+            .is_some()
+    );
+    tokio::time::advance(cfg.interval).await;
+    for step in 1..=16 {
+        let result = scan(&mut state, &changed, true, false, 1);
+        state
+            .commit_selection(&result, 2, changed.generation, &cfg, 1, &account)
+            .unwrap();
+        assert!(state.exhausted.is_none());
+        if let Some(plan) = result.candidate {
+            assert!(step > 1);
+            assert_eq!(plan.inputs[1].key, new.key);
+            let bytes = cfg.target_bytes * 3;
+            assert_eq!(
+                state.in_flight_io,
+                plan.input_bytes
+                    + bytes
+                    + 2 * (bytes + plan.metadata_bytes + plan.relocation_bytes)
+            );
+            return;
+        }
+        assert!(state.resume.is_some() && state.search_ready(&cfg));
+    }
+    panic!("cursor did not reach the final pair");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_stage2_window_allows_smaller_overlap_and_complete_empty_scan() {
+    let cfg = CompactionConfig {
+        enabled: true,
+        fan_in: 2,
+        target_rows: 100,
+        target_bytes: 10000,
+        io_budget_bytes_per_window: 70000,
+        ..Default::default()
+    };
+    let files = crate::checkpoint::compaction::tests::catalog(&[
+        entry("a", 1, 10, 10, 0, 100),
+        entry("b", 1, 10, 10, 0, 100),
+        entry("c", 1, 10, 10, 0, 100),
+    ]);
+    let choose = |remaining| {
+        let mut limits = select::test_limits(&cfg, false);
+        limits.io = Some((remaining, 0));
+        select::choose_for_rewrite(
+            &files,
+            limits,
+            2,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(1),
+            |_| false,
+        )
+        .unwrap()
+    };
+    let pair = choose(cfg.io_budget_bytes_per_window).candidate.unwrap();
+    assert_eq!(pair.inputs.len(), 2);
+    let short = choose(50000);
+    assert!(short.candidate.is_none() && short.deferred);
+    let empty = crate::checkpoint::compaction::tests::catalog(&[
+        entry("x", 1, 2, 100, 0, 100),
+        entry("y", 3, 4, 100, 0, 100),
+    ]);
+    let mut state = State::default();
+    state.install_catalog(Arc::new(empty.clone())).unwrap();
+    let account = crate::checkpoint::compaction::catalog::Accounting {
+        ledger: Default::default(),
+        limit: u64::MAX,
+    };
+    for step in 0..20 {
+        let mut limits = select::test_limits(&cfg, false);
+        limits.windows = 1;
+        limits.resume = state.resume;
+        let pass = select::choose_for_rewrite(
+            &empty,
+            limits,
+            2,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(u64::from(step != 0)),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(pass.examined, usize::from(step != 0));
+        state
+            .commit_selection(&pass, 2, empty.generation, &cfg, 0, &account)
+            .unwrap();
+        if pass.resume.is_none() {
+            assert!(step > 3 && state.exhausted.is_some());
+            assert!(matches!(state.finish_search(&cfg), super::Outcome::Empty));
+            assert!(!state.search_ready(&cfg));
+            return;
+        }
+        assert!(matches!(
+            state.finish_search(&cfg),
+            super::Outcome::Incomplete
+        ));
+        assert!(state.search_ready(&cfg) && state.exhausted.is_none());
+    }
+    panic!("empty scan did not complete");
 }

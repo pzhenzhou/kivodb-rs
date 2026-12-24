@@ -1,9 +1,11 @@
 //! Pure per-history compaction policy, build-stage state, and generic candidate queue.
 use std::collections::VecDeque;
-use std::mem;
+#[path = "compaction/admission.rs"]
+mod admission;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub(in crate::write) use admission::Outcome;
 use tokio::time::Instant;
 
 use super::checkpoint_state::{CheckpointState, PendingCheckpointBuild};
@@ -11,7 +13,7 @@ use super::proposal::Bundle;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejections};
-use crate::checkpoint::compaction::{AttemptStage, Readers, select};
+use crate::checkpoint::compaction::{AttemptStage, Readers};
 #[path = "compaction_lifecycle.rs"]
 mod lifecycle;
 #[path = "compaction_ordinal.rs"]
@@ -96,9 +98,11 @@ pub struct Sample {
 
 /// Policy inputs of one selection, captured under the state lock.
 pub(in crate::write) struct Admission {
+    pub(in crate::write) remaining: u64,
     pub(in crate::write) threshold: usize,
     pub(in crate::write) quiet: bool,
     pub(in crate::write) serve_dead: bool,
+    pub(in crate::write) resume: Option<checkpoint::compaction::select::Cursor>,
     pub(in crate::write) settings: CompactionConfig,
     /// Moved-row bound of the commit under the current adaptive budget.
     pub(in crate::write) moved_rows: u64,
@@ -165,6 +169,8 @@ pub(crate) struct State {
     commit_started: Option<Instant>,
     unknown_started: Option<Instant>,
     unknown_wait: Duration,
+    search: admission::Backoff,
+    resume: Option<checkpoint::compaction::select::Cursor>,
     io: VecDeque<IoCharge>,
     io_bytes: u64,
     in_flight_io: u64,
@@ -203,6 +209,8 @@ impl Default for State {
             commit_started: None,
             unknown_started: None,
             unknown_wait: Duration::ZERO,
+            search: admission::Backoff::default(),
+            resume: None,
             io: VecDeque::new(),
             io_bytes: 0,
             in_flight_io: 0,
@@ -294,6 +302,42 @@ impl State {
         Ok(())
     }
 
+    pub(in crate::write) fn absorbed(&mut self, rows: u64, bytes: u64) {
+        self.lifecycle.absorbed(rows, bytes)
+    }
+
+    pub(in crate::write) fn rebased(&mut self, rows: u64, bytes: u64) {
+        self.lifecycle.rebased(rows, bytes)
+    }
+
+    pub(in crate::write) fn sorted_pk(&mut self) {
+        self.lifecycle.sorted_pk();
+    }
+
+    pub(in crate::write) fn catchup_elapsed(&mut self, elapsed: Duration) {
+        self.lifecycle.catchup_elapsed(elapsed);
+    }
+
+    pub(in crate::write) fn lane_exit(&mut self, tail: bool) {
+        if let Some(start) = self.commit_started.take() {
+            self.lifecycle.lane_elapsed(start.elapsed());
+        }
+        self.lifecycle.lane_exit(tail)
+    }
+
+    pub(in crate::write) fn rejected_head(
+        &mut self,
+        reason: checkpoint::compaction::commit::Rejection,
+    ) -> Result<EngineError, EngineError> {
+        let error = self.no_benefit_error()?;
+        self.lifecycle.rejected_head(reason);
+        Ok(error)
+    }
+
+    pub(in crate::write) fn record_steps(&mut self, counts: (u64, u64)) {
+        self.lifecycle.record_steps(counts);
+    }
+
     pub(in crate::write) fn abandon_ready(&mut self) {
         if self.ordinal.is_some() {
             return;
@@ -322,6 +366,7 @@ impl State {
             return;
         };
         let evidence = report.compaction.as_ref();
+
         self.lifecycle.push(lifecycle::Job {
             publication: report.publication.clone().unwrap_or_default(),
             reason,
@@ -343,16 +388,19 @@ impl State {
         });
     }
 
-    pub(in crate::write) fn record_freeze(&mut self, id: &str, classes: [u64; 5]) {
-        if let Some(job) = self.lifecycle.current(id) {
-            job.upload_attempt_bytes[..5].copy_from_slice(&classes);
+    pub(in crate::write) fn record_uploads(
+        &mut self,
+        id: Option<&str>,
+        stats: &crate::storage::analytics::file_write::UploadStats,
+    ) {
+        self.lifecycle.uploads(stats, id.is_none());
+        if let Some(job) = id.and_then(|id| self.lifecycle.current(id)) {
+            job.upload_attempt_bytes[..5].copy_from_slice(&stats.attempts_by_class);
         }
     }
 
-    pub(in crate::write) fn record_manifest(&mut self, id: &str, attempts: u64) {
-        if let Some(job) = self.lifecycle.current(id) {
-            job.upload_attempt_bytes[5] += attempts;
-        }
+    pub(in crate::write) fn record_manifest(&mut self, id: &str, requests: u64, bytes: u64) {
+        self.lifecycle.manifest(id, requests, bytes);
     }
 
     pub(in crate::write) fn reconcile(
@@ -368,16 +416,9 @@ impl State {
             .map(|c| c.input_bytes)
             .or_else(|| self.ordinal.as_ref().map(|o| o.input_bytes))
             .ok_or_else(crate::write::failed)?;
-        let charged = [
-            input,
-            stats.read_bytes,
-            stats.attempt_bytes,
-            stats.attempts_by_class[0],
-            stats.attempts_by_class[1],
-            manifest,
-        ]
-        .into_iter()
-        .fold(0u64, u64::saturating_add);
+        let charged = input
+            .saturating_add(stats.charged_bytes())
+            .saturating_add(manifest);
         if charged > self.in_flight_io {
             return Err(EngineError::ResourceExhausted {
                 resource: "compaction settlement before CAS",
@@ -457,128 +498,6 @@ impl State {
         self.capacity_conflict = true;
     }
 
-    pub(in crate::write) fn begin_selection(
-        &mut self,
-        config: &CompactionConfig,
-        now: Instant,
-    ) -> Result<Admission, EngineError> {
-        if !self.enabled(config) {
-            return Err(EngineError::Closed);
-        }
-        if self.pause.is_some() {
-            return Err(EngineError::ResourceExhausted {
-                resource: "compaction paused",
-            });
-        }
-        self.expire_io(config, now);
-        if self.budget == 0 {
-            self.budget = config.input_bytes;
-        }
-        let mut settings = config.clone();
-        settings.input_bytes = self.budget;
-        let threshold = self.threshold(config, now);
-        let excluded: Vec<_> = self
-            .records
-            .iter()
-            .filter(|r| r.no_benefit || r.attempts >= config.max_attempts || r.retry_at > now)
-            .map(|r| r.identity.clone())
-            .collect();
-        Ok(Admission {
-            threshold,
-            quiet: self.quiet(config, now),
-            serve_dead: self.dead_rounds >= DEAD_WAIT_ROUNDS,
-            moved_rows: self.budget_limits(config).rows,
-            settings,
-            excluded,
-        })
-    }
-
-    pub(in crate::write) fn commit_selection(
-        &mut self,
-        selected: &select::Selection,
-        threshold: usize,
-        catalog_generation: Generation,
-        config: &CompactionConfig,
-        retry_attempts: usize,
-        account: &Accounting,
-    ) -> Result<(), EngineError> {
-        if self
-            .catalog
-            .as_ref()
-            .is_some_and(|c| c.generation != catalog_generation)
-        {
-            return Err(EngineError::Conflict {
-                reason: "catalog advanced during selection".into(),
-            });
-        }
-        self.dirty = false;
-        self.exhausted = (selected.candidate.is_none()
-            && !self.records.iter().any(|r| {
-                !r.no_benefit && r.attempts < config.max_attempts && r.retry_at > Instant::now()
-            }))
-        .then_some((
-            self.catalog
-                .as_ref()
-                .map_or(catalog_generation, |c| c.layout),
-            threshold,
-            selected.quiet,
-        ));
-        self.failure = LastFailure::None;
-        self.checks += 1;
-        self.lifecycle.check(selected);
-        self.max_fanout = selected.max_fanout;
-        self.rejections = selected.rejections;
-        self.capacity_conflict = selected.capacity_conflict;
-        self.unserviceable = selected.max_fanout >= threshold && selected.candidate.is_none();
-        self.dead_rounds = if selected.dead_waiting {
-            self.dead_rounds.saturating_add(1)
-        } else {
-            0
-        };
-        if let Some(candidate) = &selected.candidate {
-            if !self.enabled(config) {
-                return Err(EngineError::Closed);
-            }
-            if self
-                .catalog
-                .as_ref()
-                .is_none_or(|c| c.generation != catalog_generation)
-            {
-                return Err(EngineError::Conflict {
-                    reason: "catalog advanced during selection".into(),
-                });
-            }
-            if candidate.reason == Reason::DeadRows {
-                self.dead_rounds = 0;
-            }
-            // Reserve a conservative per-job window charge before admitting work.
-            let output = config
-                .target_bytes
-                .saturating_mul(candidate.inputs.len() as u64);
-            let uploads = output
-                .saturating_add(candidate.relocation_bytes)
-                .saturating_add(candidate.metadata_bytes);
-            let charge = candidate
-                .input_bytes
-                .saturating_add(output)
-                .saturating_add(uploads.saturating_mul(retry_attempts as u64 + 1));
-            if self
-                .io_bytes
-                .saturating_add(self.in_flight_io)
-                .saturating_add(charge)
-                > config.io_budget_bytes_per_window
-            {
-                return Err(EngineError::ResourceExhausted {
-                    resource: "compaction rolling IO budget",
-                });
-            }
-            self.admit(candidate, config, Some(account))?;
-            self.in_flight_io = self.in_flight_io.saturating_add(charge);
-            self.candidate = Some(Arc::new(candidate.clone()));
-        }
-        Ok(())
-    }
-
     pub(in crate::write) fn record_installed(
         &mut self,
         catalog: &Option<Result<Arc<Catalog>, EngineError>>,
@@ -591,21 +510,23 @@ impl State {
             let input = self
                 .candidate
                 .as_ref()
-                .map_or(0, |candidate| candidate.input_bytes);
+                .map(|candidate| candidate.input_bytes)
+                .or_else(|| self.ordinal.as_ref().map(|batch| batch.input_bytes))
+                .unwrap_or(0);
             self.settle_io(config, Some(bytes.saturating_add(input)))?;
             self.candidate = None;
         }
         match catalog {
             Some(Ok(catalog)) => {
                 let retired = !self.invalidate(catalog, config).is_empty();
-                if self
-                    .catalog
-                    .as_ref()
-                    .is_none_or(|old| old.layout != catalog.layout)
-                {
+                if self.catalog.as_ref().is_none_or(|old| {
+                    old.layout != catalog.layout || old.descriptors != catalog.descriptors
+                }) {
                     if flushed {
                         self.last_flush = Instant::now();
                     }
+                    self.search = Default::default();
+                    self.resume = None;
                     self.dirty = catalog.due(config, self.threshold(config, Instant::now()));
                     self.exhausted = None;
                 } else if retired {
@@ -651,7 +572,7 @@ impl State {
         let now = Instant::now();
         let threshold = self.threshold(config, now);
         self.catalog.as_ref().is_none_or(|catalog| {
-            catalog.due(config, threshold)
+            (catalog.due(config, threshold) || self.quiet(config, now) && catalog.due(config, 2))
                 && self.exhausted.is_none_or(|(layout, checked, quiet)| {
                     layout != catalog.layout
                         || threshold != checked
@@ -669,6 +590,7 @@ impl State {
             self.last_flush = Instant::now();
             self.dirty = true;
         }
+        self.search = Default::default();
         self.enabled = Some(enabled);
     }
 
@@ -771,6 +693,7 @@ impl State {
                 resource: "compaction no-benefit capacity",
             });
         }
+        self.search = Default::default();
         self.pause = None;
         self.ordinal_retry = None;
         self.paused_at = None;
@@ -788,6 +711,7 @@ impl State {
     pub(in crate::write) fn reset_no_benefit(&mut self) {
         self.records.retain(|record| !record.no_benefit);
         self.bytes = self.records.iter().map(|record| record.bytes).sum();
+        self.search = Default::default();
         self.resets += 1;
         self.dirty = true;
         if self.pause == Some(PauseReason::NoBenefitCapacity) {
@@ -813,6 +737,19 @@ impl State {
         if let Some(error) = error {
             self.candidate = None;
             self.settle_io(config, None)?;
+            // A competing checkpoint can reclaim its sole encoder. Do not
+            // blacklist a feasible plan or halve its budget for yielding.
+            if matches!(
+                error,
+                EngineError::ResourceExhausted {
+                    resource: "checkpoint encoder reserve"
+                }
+            ) || matches!(error, EngineError::ReservationRejected(r) if r.required<=r.limit && r.available<r.required)
+            {
+                self.dirty = true;
+                self.exhausted = None;
+                return Ok(());
+            }
             if matches!(error, EngineError::Unsupported { .. } | EngineError::Closed) {
                 return Ok(());
             }
@@ -893,6 +830,7 @@ impl State {
     ) {
         if let Some(start) = self.commit_started.take() {
             self.commit_window = now.duration_since(start);
+            self.lifecycle.lane_elapsed(self.commit_window);
             if self.commit_window > config.commit_window_target {
                 self.budget = (self.budget / 2).max(config.min_budget_bytes);
             }
@@ -925,70 +863,6 @@ impl State {
     fn space(&self, bytes: u64, config: &CompactionConfig) -> bool {
         self.records.len() < config.no_benefit_entries
             && self.bytes.saturating_add(bytes) <= config.no_benefit_bytes
-    }
-
-    fn expire_io(&mut self, config: &CompactionConfig, now: Instant) {
-        while self
-            .io
-            .front()
-            .is_some_and(|charge| now.duration_since(charge.at) >= config.io_budget_window)
-        {
-            self.io_bytes -= self.io.pop_front().expect("checked front").bytes;
-        }
-    }
-
-    #[cfg(test)]
-    fn charge_io(
-        &mut self,
-        bytes: u64,
-        config: &CompactionConfig,
-        now: Instant,
-    ) -> Result<(), EngineError> {
-        self.expire_io(config, now);
-        if self
-            .io_bytes
-            .saturating_add(self.in_flight_io)
-            .saturating_add(bytes)
-            > config.io_budget_bytes_per_window
-        {
-            return Err(EngineError::ResourceExhausted {
-                resource: "compaction rolling IO budget",
-            });
-        }
-        self.record_io(bytes, now);
-        Ok(())
-    }
-
-    fn record_io(&mut self, bytes: u64, now: Instant) {
-        self.io_bytes += bytes;
-        // Coalesce at the newer timestamp when the bounded accounting ring fills.
-        if self.io.len() == 1024 {
-            let last = self.io.back_mut().expect("full IO ring");
-            last.at = now;
-            last.bytes += bytes;
-        } else {
-            self.io.push_back(IoCharge { at: now, bytes });
-        }
-    }
-
-    /// Moves the in-flight reservation into the window. `consumed` is what a
-    /// published job actually read and uploaded. Failed jobs retain the reservation.
-    fn settle_io(
-        &mut self,
-        config: &CompactionConfig,
-        consumed: Option<u64>,
-    ) -> Result<(), EngineError> {
-        let reserved = mem::take(&mut self.in_flight_io);
-        if reserved > 0 {
-            let bytes = consumed.unwrap_or(reserved);
-            let now = Instant::now();
-            self.expire_io(config, now);
-            self.record_io(bytes, now);
-            if bytes > reserved {
-                return Err(checkpoint::corrupt("compaction IO reservation overrun"));
-            }
-        }
-        Ok(())
     }
 
     fn invalidate(&mut self, catalog: &Catalog, config: &CompactionConfig) -> Vec<Record> {

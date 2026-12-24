@@ -196,6 +196,7 @@ impl ExactResources {
         history: &TableHistory,
         bytes: u64,
         kind: LayerKind,
+        checkpoint_reserve: u64,
     ) -> Result<Reservation, EngineError> {
         let history = Arc::new(history.clone());
         let mut state = self.state.lock().map_err(|_| failed())?;
@@ -217,7 +218,8 @@ impl ExactResources {
             },
         );
         let usage = state.usage();
-        if usage > u128::from(self.config.memory_bytes) {
+        let limit = self.config.memory_bytes.saturating_sub(checkpoint_reserve);
+        if usage > u128::from(limit) {
             let charges = state.histories.get_mut(&history).expect("inserted history");
             charges.remove(&id);
             let removed = if charges.is_empty() {
@@ -232,8 +234,8 @@ impl ExactResources {
                     dimension: "exact memory layers",
                     history: Some((*target).clone()),
                     required: u64::try_from(usage.saturating_sub(before)).unwrap_or(u64::MAX),
-                    available: self.config.memory_bytes.saturating_sub(before as u64),
-                    limit: self.config.memory_bytes,
+                    available: limit.saturating_sub(before as u64),
+                    limit,
                     phase: "exact largest-tier rewrite",
                 },
             )));
@@ -299,4 +301,30 @@ fn failed() -> EngineError {
         component: "exact memory budget",
         reason: "poisoned accounting".into(),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_exact_reserve_leaves_one_delta() {
+    let cfg = ExactConfig::default();
+    let bytes = cfg.memory_bytes;
+    let pool = ExactResources::new(cfg).unwrap();
+    let history = TableHistory {
+        table_id: "a".into(),
+        history_id: "h".into(),
+    };
+    let reserve = crate::common::config::EXACT_MIN_MEMORY_BYTES
+        / crate::common::config::EXACT_L0_LAYERS as u64;
+    let parked = pool
+        .reserve(&history, bytes - reserve, LayerKind::Delta, reserve)
+        .unwrap();
+    assert!(
+        pool.reserve(&history, 1, LayerKind::Delta, reserve)
+            .is_err()
+    );
+    let cut = pool
+        .reserve(&history, reserve, LayerKind::Delta, 0)
+        .unwrap();
+    assert_eq!(pool.memory_bytes().unwrap(), bytes);
+    drop((parked, cut));
+    assert_eq!(pool.memory_bytes().unwrap(), 0);
 }

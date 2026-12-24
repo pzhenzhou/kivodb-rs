@@ -179,6 +179,7 @@ impl Registry {
 
     pub(super) fn reserve_proof(
         &self,
+        compaction: bool,
         bytes: u64,
         phase: &'static str,
     ) -> Result<Lease, EngineError> {
@@ -187,7 +188,11 @@ impl Registry {
             vec![Claim::global(
                 "GC construction proof",
                 bytes,
-                self.limits.scan_bytes,
+                if compaction {
+                    self.limits.scan_bytes / 2
+                } else {
+                    self.limits.scan_bytes
+                },
             )],
             phase,
         )
@@ -508,4 +513,17 @@ impl Registry {
     ) -> Result<Arc<Root>, EngineError> {
         self.constructed(object, children)
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_s1a_gc_proofs_leave_checkpoint_capacity() {
+    let limits = crate::common::config::GcConfig::default();
+    let half = limits.scan_bytes / 2;
+    let ledger = Arc::new(crate::resources::Ledger::default());
+    let registry = Registry::with_ledger(ledger.clone(), limits);
+    let parked = registry.reserve_proof(true, half, "test").unwrap();
+    assert!(registry.reserve_proof(true, 1, "test").is_err());
+    let cut = registry.reserve_proof(false, half, "test").unwrap();
+    drop((parked, cut));
+    assert_eq!(ledger.used("GC construction proof"), 0);
 }

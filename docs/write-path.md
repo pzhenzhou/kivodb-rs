@@ -185,15 +185,127 @@ binding. Dropping a final span retires its binding. Rebuilding an intact
 binding cannot improve its headroom. Prefer fragmented sources and small
 compatible sources. Preserve the domain, representation and order of
 unpromoted blocks. Fuse consolidation and promotion in a bounded batch.
-An eligible physical rewrite takes precedence. An explicit request without
-eligible work completes without a publication.
+An admitted physical rewrite owns the persisted patches of its inputs.
+An explicit compaction check can complete without a publication.
+`request_maintenance` drives checkpoint coverage through the captured `I`.
+It makes no promise to remove all compaction debt.
+
+### Structural file selection
+
+A single owner selects work from the persisted descriptors of one history.
+It uses row counts, deletion cardinalities, stored sizes, patch bindings
+and closed cluster intervals. It reads no Base payload for ranking.
+The deprecated `reference_ranges` setting has no effect. Selection does
+not need a writer closing reason after recovery.
+
+1. Retire a fully deleted file directly. Check the same Base identity,
+   `SelectionMode::All` and complete deletion cardinality at the publication
+   head. Remove its descriptor and deletion root, rebuild the file metadata
+   and advance the layout epoch. Retire its data, metadata and attachments
+   against that head. Carry the exact directory. This path opens no Base
+   payload, writes no Base or PK delta and leaves indexing active.
+2. Consolidate due column debt first when seven or eight slots are occupied.
+   Other due column work can run when physical work is absent or deferred.
+3. Merge compatible live files that share a closed interval. Online, require
+   at least the larger of `fan_in` and `merge_base`, unless the job relieves
+   a warning cell. Automatic online merges wait one `interval` after a
+   descriptor change. Explicit checks bypass this wait. Quiet checks use
+   `quiet_fan_in` and accept unequal sizes.
+4. Pack adjacent files below the targets in full directory order when
+   they have no common intersection. Individual neighbors can overlap.
+   Keep protected gap cuts and verify pointwise excess at publication.
+   Online packing must meet the fan-in threshold and reduce file count by
+   the merge factor. Quiet packing must reduce file count. Purge a single
+   file into one output at the configured deletion percentage. In quiet
+   time an isolated file with survivors can purge any retained dead rows.
+
+For overlap reduction, order external live intervals contained in the hull
+and disjoint from the common intersection by earliest end. Retain each one
+that starts strictly after the last retained end. With two or more witnesses,
+split at the start of the median witness. Check that each actual output
+intersects at most half the witnesses, rounded up. Only overlap reduction
+may emit one more file than it consumes. It must strictly reduce excess
+fanout somewhere and never increase it. Preserve protected gaps and all
+configured output and resource limits.
+
+Quiet selection requires the write inactivity interval, idle foreground
+workers and no outstanding checkpoint advancement. Bound each search by
+windows, endpoints, memory and deadline. Resume an incomplete pass only
+with matching descriptors, layout, mode and limits. Keep capacity deferral
+and blocked plans separate. Only a completed empty search permits exponential
+backoff. A single explicit check can end before the catalog is exhausted.
+
+### Scheduling and pressure
+
+The Stage 1 contract (AGREE v5.3) gives a due, driving or backlogged advancing checkpoint priority at selection, dispatch and handoff.
+Keep capacity for one advancing checkpoint. Release compute capacity across remote waits.
+Count queued queries and writes waiting for admission or suffix retirement as immediate contention.
+Estimate active demand from runtime groups. A running query can occupy the read pool.
+Cap active writes, Q builds and advancing checkpoints separately at the write, index and checkpoint worker counts.
+A Q build can continue after its write tickets complete. Count it independently.
+With no waiters, run without delay if the estimate plus one optional compute stream fits the host logical cores.
+This estimate excludes blocking threads and other applications.
+Otherwise keep eligible work running. Serialize compute within each optional worker. Allow remote waits to overlap.
+On contention entry and at credit exhaustion, multiply active service time (at least 4 ms) by 1024/110 and clamp the wait to 1–350 ms.
+Stop new prefetches during the delay. Grant another 4 ms even under continuous demand. Charge codec overrun at the next boundary.
+Wake on relief, cancellation or the original deadline. Never pace admitted publication.
+Pace optional construction before it reserves encoder capacity. A busy sole slot can be observed outside the checkpoint FIFO until release, cancellation or the original deadline.
+GC snapshot and pack encoding and compaction publication also wait outside this FIFO for the sole slot until their absolute deadline. They take no new byte lease while waiting.
+Recheck the FIFO and all claims atomically on wake. Fail on insufficient bytes. Preserve half the temporary and metadata limits for mandatory work with one slot.
+Inside the lease, serialize encode and digest work without a foreground sleep. Charge service at the next step after release.
+At each bounded encoder or digest boundary, yield the sole slot by unwinding only for a live mandatory encoder waiter. Checkpoint activity alone does not revoke the lease.
+Bound retention from first capture through pauses and ready
+waits. Before possible CAS dispatch, expiry stops new work and the owner
+joins accepted tasks through cleanup.
 
 ### Same-`C` publication
 
-Physical compaction can change Base file identities and row positions.
-Verify the input patch identities before publication. Publish relocated
-PK entries and deletions in the same generation. Remap later Base patches
-and deletion positions through the input-to-output ordinal mapping.
+Physical compaction can change Base identities and row positions. Capture
+`C0` at dispatch with an empty Tail. Build the sorted Base outputs, ordinal
+mapping and sorted primary-key (PK) relocations once. Upload Base files
+outside the publication lane. Retain verified local files and receipts under
+the job budget. A publication uses the latest persisted parent's `C`.
+
+Catch up outside the lane in at most three rounds. Pin the history, manifest,
+generation and checkpoint together. Reject incompatible or replaced input
+files. Map added deletions to output masks. Exclude deleted origins from PK
+relocation and verify surviving origins and stamps against the parent.
+Compare current persisted values with the current staged Base, including
+after absorption. Clear obsolete overrides on reversion. Remap changed
+bindings by field and destination block. Preserve Dynamic missing paths,
+nulls and containers. Update patch visibility and conservative statistics.
+Remove affected Bloom references. Retire attachments against this parent.
+
+If patches exceed the format, workspace or Dynamic one-eighth limit, absorb
+them outside the lane. Rewrite only the affected unpublished output with
+current values, the same row order, fresh identities and no patches.
+Rebind its PK slot. Read staged Base bytes locally for dense Fixed blocks
+and absorption. Charge both files while they coexist and count the discarded
+upload. Abandon before CAS if the replacement cannot fit.
+
+An idle lane yields entry to an advancing checkpoint. Recheck the parent
+and exact-directory snapshot requirements, including memory pressure.
+A physical exact-layer refusal requests a rewrite on the parent history and any distinct history named by the refusal.
+Defer before seal. Skip preparation of the old generation and preserve the catch-up budget.
+Bound the final changes by absolute rows, objects, bytes, requests and lane
+time. If the tail or a snapshot rewrite exceeds the limits, reverse the
+handoff (`HandedOff -> CatchUp`) **before** sealing construction evidence.
+Discard parent-specific state. Keep reusable outputs, receipts, mapping
+and cumulative charges. After admission finish without discretionary
+pauses. Upload the parent-bound PK delta and final patches concurrently
+under the I/O limits.
+
+For each endpoint and open interval in the union of old and proposed file
+boundaries, count live files whose closed ranges cover that position.
+For count `F`, require `max(F - 1, 0)` to stay level or decrease everywhere.
+Also require fewer retained dead rows, less excess fanout somewhere or
+fewer files. A new deletion left in the output earns no purge credit.
+
+Publish files, masks, patches, statistics, PK locations and retirement
+references in one generation. Reserve completion before CAS. Never rebase
+after possible CAS dispatch. Resolve authority and install the confirmed
+proposal without pausing indexing. Remap indexed overlays and assignment
+tiles in `(C,Q]` without persisting them. Preserve `(Q,I]` and pinned views.
 
 Ordinal maintenance replaces column descriptors while keeping the same
 Base files, row positions, deletion masks and logical values. It preserves
@@ -208,7 +320,7 @@ The same unknown-outcome and crash rules apply to both modes.
 
 ### Exact directory generation coverage
 
-An ordinal publication carries the parent exact state into the next
+An ordinal publication or direct retirement carries the parent exact state into the next
 generation. The manifest records inclusive pairs in
 `pk.carried_generations`. An absent field means no carries. Writers omit
 empty lists. Ranges must be sorted, disjoint, coalesced, strictly above

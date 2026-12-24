@@ -58,6 +58,12 @@ impl RelocationCost {
     }
 }
 
+#[cfg(test)]
+pub(crate) enum Rollover {
+    Recovery,
+    Layers(Option<crate::common::identity::TableHistory>),
+}
+
 pub(crate) struct Build {
     base: BbtreeDirectory,
     generation: Generation,
@@ -108,6 +114,8 @@ impl Build {
         requested: bool,
         checkpoint: u64,
         caps: ArtifactCaps,
+        checkpoint_reserve: u64,
+        #[cfg(test)] fault: Option<Rollover>,
     ) -> Result<(Arc<PendingVersion>, Vec<u8>), EngineError> {
         let Self {
             base,
@@ -127,16 +135,50 @@ impl Build {
         let directory = if let Some(cached) = cached {
             cached
         } else {
+            let recovery = base.recovery_bytes();
+            #[cfg(test)]
+            let recovery = if matches!(fault, Some(Rollover::Recovery)) {
+                persist::RECOVERY_BYTES
+            } else {
+                recovery
+            };
             let over_download =
-                base.recovery_bytes().saturating_add(delta.len() as u64) > persist::RECOVERY_BYTES;
+                recovery.saturating_add(delta.len() as u64) > persist::RECOVERY_BYTES;
+            // Physical moves cannot monopolize the lane with snapshot work.
+            // The advancing exact owner performs rollover under its own budget.
+            let rollover = || EngineError::ResourceExhausted {
+                resource: "physical exact rollover",
+            };
             let candidate = if over_download || requested {
+                if checkpoint_reserve != 0 {
+                    return Err(rollover());
+                }
                 base.rewrite_updated_stream(generation, &mutations)?
                     .directory
             } else {
-                match base.updated_stream(generation, &mutations) {
+                let update = || {
+                    #[cfg(test)]
+                    if let Some(Rollover::Layers(history)) = fault {
+                        return Err(EngineError::ReservationRejected(Arc::new(
+                            crate::domain::error::ResourceRejection {
+                                dimension: "exact memory layers",
+                                history,
+                                required: 1,
+                                available: 0,
+                                limit: 1,
+                                phase: "exact largest-tier rewrite",
+                            },
+                        )));
+                    }
+                    base.updated_stream(generation, checkpoint_reserve, &mutations)
+                };
+                match update() {
                     Ok(directory) => directory,
+                    // Return physical refusals intact. The publication owner
+                    // needs both the local identity and any remote victim.
                     Err(EngineError::ReservationRejected(rejection))
-                        if rejection.dimension == "exact memory layers"
+                        if checkpoint_reserve == 0
+                            && rejection.dimension == "exact memory layers"
                             && rejection.history.as_ref() == Some(&identity) =>
                     {
                         base.rewrite_updated_stream(generation, &mutations)?

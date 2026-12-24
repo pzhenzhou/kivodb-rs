@@ -102,6 +102,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         coverage: Vec::new(),
         inputs: files.clone(),
     };
+    let job = directory.job().cloned();
     // The cursor owns at most two heads, including the prefetched one.
     // Divide the retained lease across the active fan-in, even for wide rows.
     let workspace_bytes = settings.memory_bytes / (files.len() as u64 * 2);
@@ -119,6 +120,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                 deadline,
                 lease: lease.clone(),
             },
+            job.clone(),
             owners,
         ));
     }
@@ -126,7 +128,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         heads.push(cursor.recv().await.transpose()?);
     }
     let path = directory.path.clone();
-    tokio::task::spawn_blocking(move || std::fs::create_dir_all(path))
+    crate::resources::pressure::blocking(move || std::fs::create_dir_all(path))
         .await
         .map_err(crate::checkpoint::worker_error)?
         .map_err(crate::checkpoint::io)?;
@@ -148,11 +150,14 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             })
             .collect(),
         target: canonical_target,
-        limit: candidate.inputs.len(),
+        limit: candidate.max_outputs(&settings),
         ..Default::default()
     };
     loop {
         tokio::task::yield_now().await;
+        if let Some(job) = &job {
+            job.step().await?;
+        }
         (check_enabled)()?;
         if output.rows.len() == config.rows_per_file {
             output
@@ -178,6 +183,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                     .is_multiple_of(crate::format::SELECTION_PAGE_ROWS)
             {
                 tokio::task::yield_now().await;
+                if let Some(job) = &job {
+                    job.step().await?;
+                }
                 (check_enabled)()?;
             }
             let next = heads
@@ -369,6 +377,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     );
     let work_config = config.clone();
     let runs = output.runs;
+    if let Some(job) = &job {
+        job.step().await?;
+    }
     let sorted = directory
         .blocking(move |directory| {
             crate::checkpoint::analytics::sort::concatenate(directory, &work_config, runs)
@@ -382,18 +393,19 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             max: file.cluster_max.clone(),
         })
         .collect();
+    if let Some(job) = &job {
+        job.step().await?;
+    }
     *stage = AttemptStage::Verify;
     let mut evidence = candidate.verify(&outputs, &moved, overlap, &settings)?;
     if prove_overlap {
-        let mut mass = super::fanout::Mass::default();
         let mut start = 0;
+        let mut opens = 0.0;
         for &(end, count) in &coverage {
-            mass.add((end - start) as f64, count);
+            opens += (end - start) as f64 * count as f64;
             start = end;
         }
-        evidence.read_gain = mass
-            .gain(candidate.threshold, candidate.urgent, &settings)
-            .ok_or(EngineError::CompactionNoBenefit)?;
+        evidence.read_gain = 1.0 - merged as f64 / opens;
         output.mapping.as_mut().expect("build mapping").coverage = coverage;
     }
     // One complete ordinal witness is sufficient while the capture parent is
@@ -510,6 +522,7 @@ impl Output {
             return Ok(());
         }
         *stage = AttemptStage::Allowance;
+        directory.step().await?;
         let available = self.allowance(config.rows_per_file)?;
         *stage = AttemptStage::Merge;
         self.block_floor = CanonicalFloor::default();
@@ -529,6 +542,7 @@ impl Output {
         };
         let saved = rows.clone();
         let work_config = config.clone();
+        directory.step().await?;
         let run = directory
             .blocking(move |directory| {
                 let mut rows = saved.into_iter();
@@ -542,6 +556,7 @@ impl Output {
             .await?;
         self.runs.push(run);
         let first_output = self.files.len();
+        directory.step().await?;
         *stage = AttemptStage::Encode;
         crate::checkpoint::analytics::data::encode_block(
             view,

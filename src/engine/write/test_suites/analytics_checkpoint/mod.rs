@@ -92,7 +92,7 @@ mod startup_format_tests {
 #[path = "../analytics_compaction/capacity_tests.rs"]
 mod capacity_tests;
 #[path = "../analytics_compaction/gc_tests.rs"]
-mod gc_tests;
+pub(in crate::write) mod gc_tests;
 #[path = "../analytics_compaction/graph_tests.rs"]
 mod graph_tests;
 #[path = "../analytics_measure/measure_tests.rs"]

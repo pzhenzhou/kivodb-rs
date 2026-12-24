@@ -138,8 +138,7 @@ pub(crate) struct Candidate {
     pub gain: f64,
     pub threshold: usize,
     pub quiet: bool,
-    pub(super) benefit_bytes: f64,
-    pub(super) roi: f64,
+    pub witnesses: Vec<Bounds>,
     pub urgent: bool,
     pub reason: Reason,
     pub identity: Arc<PlanIdentity>,
@@ -204,22 +203,23 @@ pub(crate) fn neighborhood(inputs: &[Arc<Entry>], files: &[Arc<Entry>]) -> Vec<A
 
 pub(crate) fn balanced(inputs: &[Arc<Entry>], base: usize) -> bool {
     let rows: u128 = inputs.iter().map(|f| u128::from(f.live())).sum();
-    let bytes: f64 = inputs.iter().map(|f| f.live_bytes()).sum();
+    let bytes: u128 = inputs.iter().map(|f| u128::from(f.bytes())).sum();
     rows > 0
-        && bytes > 0.0
+        && bytes > 0
         && inputs.iter().all(|f| {
-            u128::from(f.live()) * base as u128 <= rows && f.live_bytes() * base as f64 <= bytes
+            u128::from(f.live()) * base as u128 <= rows
+                && u128::from(f.bytes()) * base as u128 <= bytes
         })
 }
 
 /// Across all split groups the aggregate is a necessary bound. Projected
 /// group weights are estimates and cannot apportion a proof to individual cuts.
-pub(super) fn exceeds_outputs(inputs: &[Arc<Entry>], target: u64) -> bool {
+pub(super) fn exceeds_outputs(inputs: &[Arc<Entry>], target: u64, limit: usize) -> bool {
     let required: u128 = inputs
         .iter()
         .map(|f| u128::from(f.canonical_bytes(target)))
         .sum();
-    required > inputs.len() as u128 * u128::from(target)
+    required > limit as u128 * u128::from(target)
 }
 
 pub(crate) fn estimate(
@@ -284,20 +284,62 @@ pub(super) fn homogeneous(inputs: &[Arc<Entry>], config: &CompactionConfig) -> b
     inputs.iter().all(|file| file.small(config) == small)
 }
 
-pub(super) fn packing_gain(
-    inputs: &[Arc<Entry>],
-    outputs: usize,
-    threshold: usize,
-    config: &CompactionConfig,
-) -> Option<f64> {
-    (inputs.len() >= threshold
-        && outputs > 0
-        && outputs <= inputs.len() / config.merge_base
-        && inputs.iter().all(|file| file.packable(config)))
-    .then(|| 1.0 - outputs as f64 / inputs.len() as f64)
+impl Reason {
+    pub(super) fn limit(
+        self,
+        inputs: &[Arc<Entry>],
+        quiet: bool,
+        config: &CompactionConfig,
+    ) -> usize {
+        match self {
+            Self::DeadRows => usize::from(inputs[0].live() != 0),
+            Self::SmallFiles if quiet => inputs.len() - 1,
+            Self::SmallFiles => inputs.len() / config.merge_base,
+            Self::Overlap => inputs.len() + 1,
+        }
+        .min(config.max_output_files)
+    }
 }
 
 impl Candidate {
+    pub fn retirement(&self) -> bool {
+        self.reason == Reason::DeadRows && self.inputs[0].live() == 0
+    }
+
+    pub fn validate_retirement(
+        &self,
+        current: &crate::format::FileState,
+    ) -> Result<(), EngineError> {
+        if !self.retirement()
+            || self.inputs[0].state.data() != current.data()
+            || !matches!(
+                current.deleted().mode(),
+                crate::storage::analytics::SelectionMode::All
+            )
+            || current.deleted().cardinality() != current.data().row_count()
+        {
+            return Err(EngineError::CompactionNoBenefit);
+        }
+        Ok(())
+    }
+
+    /// Reserve each possible output plus its uploads through the last retry.
+    pub fn reservation(&self, config: &CompactionConfig, retries: usize) -> u64 {
+        let output = config
+            .target_bytes
+            .saturating_mul(self.max_outputs(config) as u64);
+        let uploads = output
+            .saturating_add(self.relocation_bytes)
+            .saturating_add(self.metadata_bytes);
+        self.input_bytes
+            .saturating_add(output)
+            .saturating_add(uploads.saturating_mul((retries as u64).saturating_add(1)))
+    }
+
+    pub fn max_outputs(&self, config: &CompactionConfig) -> usize {
+        self.reason.limit(&self.inputs, self.quiet, config)
+    }
+
     pub fn verify(
         &self,
         outputs: &[Bounds],
@@ -306,7 +348,10 @@ impl Candidate {
         config: &CompactionConfig,
     ) -> Result<Evidence, EngineError> {
         let reject = || EngineError::CompactionNoBenefit;
-        if outputs.len() > self.inputs.len() || moved.len() != self.inputs.len() {
+        if outputs.len() > self.max_outputs(config)
+            || outputs.is_empty() != self.retirement()
+            || moved.len() != self.inputs.len()
+        {
             return Err(reject());
         }
         for (index, output) in outputs.iter().enumerate() {
@@ -328,24 +373,13 @@ impl Candidate {
         {
             return Err(reject());
         }
-        let sum: u128 = moved.iter().map(|n| u128::from(*n)).sum();
-        if self.inputs.len() > 1
-            && (sum == 0
-                || moved
-                    .iter()
-                    .any(|n| u128::from(*n) * config.merge_base as u128 > sum))
-        {
-            return Err(reject());
-        }
         let dead = self.inputs.iter().map(|f| f.deleted()).sum();
         let read_gain = match self.reason {
             Reason::DeadRows if dead > 0 => self.gain,
-            Reason::SmallFiles => packing_gain(&self.inputs, outputs.len(), self.threshold, config)
-                .ok_or_else(reject)?,
-            Reason::Overlap
-                if overlap.is_some()
-                    && (self.quiet || self.urgent || homogeneous(&self.inputs, config)) =>
-            {
+            Reason::SmallFiles if self.quiet || self.inputs.len() >= self.threshold => {
+                1.0 - outputs.len() as f64 / self.inputs.len() as f64
+            }
+            Reason::Overlap if overlap.is_some() && fanout::separated(outputs, &self.witnesses) => {
                 self.gain
             }
             _ => return Err(reject()),

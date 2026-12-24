@@ -59,10 +59,7 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
     Ok(checkpoint::build::Input::IndexedView(view.clone()))
 }
 
-pub(super) fn request_build(
-    table: &Arc<Table>,
-    ordinary: bool,
-) -> Result<PendingCheckpointBuild, EngineError> {
+pub(super) fn request_build(table: &Arc<Table>) -> Result<PendingCheckpointBuild, EngineError> {
     let gate = table.gate.lock().map_err(|_| failed())?;
     check_available(table, &gate)?;
     let input = capture_build_input(table)?;
@@ -77,11 +74,6 @@ pub(super) fn request_build(
         EnqueueBuild::Existing(waiter) | EnqueueBuild::ImmediateNoop(waiter) => return Ok(waiter),
         EnqueueBuild::Queued(waiter) => waiter,
     };
-    table
-        .maintenance
-        .lock()
-        .map_err(|_| failed())?
-        .record_checkpoint_queued(ordinary);
     drop(state);
     drop(gate);
     table.service.checkpoint_lane.request(table);

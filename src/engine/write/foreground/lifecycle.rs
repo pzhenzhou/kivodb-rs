@@ -49,7 +49,6 @@ impl ServiceLifecycle for WriteTable {
     async fn close(&self) -> Result<CloseReport, EngineError> {
         self.seal();
         self.inner.service.checkpoint_lane.stop(&self.inner);
-        compaction::stop_queued(&self.inner);
         if !self.inner.closing.swap(true, Ordering::AcqRel) {
             let table = self.inner.clone();
             table.service.executors.write.clone().spawn(async move {

@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use super::{
     Bundle, CheckpointState, CommitPoint, EngineError, PendingCheckpointBuild, Readers, checkpoint,
 };
+use crate::resources::pressure::Job;
 
 /// One compaction build. The handoff moves a ready bundle to the checkpoint
 /// round; the stage then waits until that round settles.
@@ -26,6 +27,7 @@ enum Stage {
     },
     /// The checkpoint round owns the bundle.
     HandedOff,
+    CatchUp,
     /// The directory of a failed build or a failed Close cleanup. It keeps its
     /// reservation.
     Debt {
@@ -38,6 +40,7 @@ enum Stage {
 pub(crate) struct Work {
     readers: Option<Readers>,
     stage: Stage,
+    control: Option<Arc<Job>>,
     target: Option<CommitPoint>,
     completion: watch::Sender<Option<Result<checkpoint::LocalReady, EngineError>>>,
     idle: watch::Sender<bool>,
@@ -50,6 +53,7 @@ impl Default for Work {
         Self {
             readers: None,
             stage: Stage::Idle,
+            control: None,
             target: None,
             completion: watch::channel(None).0,
             idle: watch::channel(true).0,
@@ -124,7 +128,11 @@ impl Work {
                     resource: "compaction cleanup debt",
                 });
             }
-            Stage::Checking | Stage::Building | Stage::Ready { .. } | Stage::HandedOff => {
+            Stage::Checking
+            | Stage::Building
+            | Stage::Ready { .. }
+            | Stage::HandedOff
+            | Stage::CatchUp => {
                 return Ok(BeginCheck::Existing(PendingCheckpointBuild {
                     completion: self.completion.subscribe(),
                 }));
@@ -141,16 +149,46 @@ impl Work {
 
     /// Replace the stage and publish the derived idle signal: no task runs.
     fn enter(&mut self, stage: Stage) {
+        if !matches!(
+            stage,
+            Stage::Ready { .. } | Stage::Building | Stage::HandedOff | Stage::CatchUp
+        ) && let Some(job) = self.control.take()
+        {
+            job.cancel();
+        }
         self.stage = stage;
-        self.idle
-            .send_replace(!matches!(self.stage, Stage::Checking | Stage::Building));
+        self.idle.send_replace(!matches!(
+            self.stage,
+            Stage::Checking | Stage::Building | Stage::CatchUp
+        ));
     }
 
     /// Checking -> Building: the check queued a build.
-    pub(in crate::write) fn queued(&mut self) {
+    pub(in crate::write) fn queued(&mut self, control: Arc<Job>) {
+        self.control = Some(control);
         if matches!(self.stage, Stage::Checking) {
             self.enter(Stage::Building);
         }
+    }
+
+    pub(in crate::write) fn cancel(&self) {
+        if let Some(job) = &self.control {
+            job.cancel();
+        }
+    }
+
+    pub(in crate::write) fn expire(&mut self, control: &Arc<Job>) -> Option<Bundle> {
+        if !self.ready()
+            || !self
+                .control
+                .as_ref()
+                .is_some_and(|job| Arc::ptr_eq(job, control))
+        {
+            return None;
+        }
+        let (bundle, _) = self.take_for_close();
+        self.enter(Stage::Building);
+        bundle
     }
 
     /// Complete a check or aborted build without a bundle and notify waiters.
@@ -197,6 +235,17 @@ impl Work {
         self.enter(stage);
     }
 
+    pub(in crate::write) fn begin_catch_up(&mut self) -> Arc<Job> {
+        debug_assert!(matches!(self.stage, Stage::HandedOff));
+        self.enter(Stage::CatchUp);
+        self.control.clone().expect("handed off job")
+    }
+
+    pub(in crate::write) fn requeue(&mut self, bundle: Bundle) {
+        debug_assert!(matches!(self.stage, Stage::CatchUp));
+        self.enter(Stage::Ready { bundle });
+    }
+
     /// Hand off a ready bundle into an idle checkpoint round.
     pub(in crate::write) fn handoff_to(
         &mut self,
@@ -204,9 +253,19 @@ impl Work {
         retry_round_timeout: Duration,
         checkpoint_idle: &watch::Sender<bool>,
     ) {
+        if self
+            .control
+            .as_ref()
+            .is_some_and(|job| job.check().is_err())
+        {
+            return;
+        }
         match mem::replace(&mut self.stage, Stage::HandedOff) {
             Stage::Ready { bundle } => {
                 checkpoint.accept_proposal(retry_round_timeout, checkpoint_idle, bundle);
+                if let Some(control) = &self.control {
+                    control.handoff();
+                }
                 self.enter(Stage::HandedOff);
             }
             stage => self.stage = stage,
@@ -230,6 +289,16 @@ impl Work {
     /// Record close cleanup result.
     pub(in crate::write) fn finish_close(&mut self, debt: Option<checkpoint::build::Directory>) {
         self.enter(debt.map_or(Stage::Idle, |directory| Stage::Debt { directory }));
+    }
+
+    #[cfg(test)]
+    pub(in crate::write) fn prefetches(&self) -> u64 {
+        self.control.as_ref().unwrap().prefetches()
+    }
+
+    #[cfg(test)]
+    pub(in crate::write) fn pauses(&self) -> u64 {
+        self.control.as_ref().map_or(0, |job| job.counts().1)
     }
 
     #[cfg(test)]
@@ -290,8 +359,7 @@ impl<T> Queue<T> {
 
 pub(in crate::write) struct Queued<T> {
     pub(in crate::write) table: Arc<T>,
-    pub(in crate::write) input: checkpoint::build::Input,
-    pub(in crate::write) score: f64,
     pub(in crate::write) automatic: bool,
+    pub(in crate::write) score: f64,
     pub(in crate::write) eligible_since: std::time::Instant,
 }

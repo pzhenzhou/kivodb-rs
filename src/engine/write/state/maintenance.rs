@@ -51,19 +51,11 @@ pub struct MaintenanceSample {
     pub reclaim_retry: RetrySample,
 }
 
-#[derive(Default, PartialEq)]
-enum SelectionTurn {
-    #[default]
-    Checkpoint,
-    AwaitingInstall,
-    Available,
-}
-
 pub(in crate::write) type RetiredMap =
     imbl::HashMap<u64, (Weak<crate::storage::Retention>, u64, Instant)>;
 
 pub(in crate::write) struct MaintenanceState {
-    selection_turn: SelectionTurn,
+    backlog: Option<crate::resources::pressure::Demand>,
     #[cfg(test)]
     fail_reclaims: usize,
     requested: u64,
@@ -89,7 +81,7 @@ impl Default for MaintenanceState {
         Self {
             #[cfg(test)]
             fail_reclaims: 0,
-            selection_turn: SelectionTurn::Checkpoint,
+            backlog: None,
             requested: 0,
             eligible_since: None,
             drain: None,
@@ -129,9 +121,7 @@ impl MaintenanceState {
         if c <= old.checkpoint_csn() {
             return;
         }
-        if self.selection_turn == SelectionTurn::AwaitingInstall {
-            self.selection_turn = SelectionTurn::Available;
-        }
+        self.backlog = None;
         self.last_checkpoint = Instant::now();
         self.checkpoint_retry.success();
         if self.requested <= c {
@@ -144,12 +134,16 @@ impl MaintenanceState {
         self.sample.reclaimed_through = reclaimed;
     }
 
-    pub(in crate::write) fn record_checkpoint_queued(&mut self, ordinary: bool) {
-        self.selection_turn = if ordinary {
-            SelectionTurn::AwaitingInstall
+    pub(in crate::write) fn pressure(
+        &mut self,
+        active: bool,
+        service: &crate::resources::pressure::Pressure,
+    ) {
+        if active {
+            self.backlog.get_or_insert_with(|| service.checkpoint());
         } else {
-            SelectionTurn::Checkpoint
-        };
+            self.backlog = None;
+        }
     }
 
     pub(in crate::write) fn request_drain(&mut self, c: u64, i: u64, now: Instant) {
@@ -161,7 +155,6 @@ impl MaintenanceState {
 
     pub(in crate::write) fn record_compaction_queued(&mut self) -> Instant {
         self.last_compaction = Instant::now();
-        self.selection_turn = SelectionTurn::Checkpoint;
         *self.eligible_since.get_or_insert(self.last_compaction)
     }
 
@@ -364,6 +357,14 @@ impl MaintenanceState {
         }
     }
 
+    fn due(&self, pressure: bool, bytes: u64, rows: u64, cfg: &CheckpointConfig) -> bool {
+        pressure
+            || (!cfg.interval.is_zero() && self.last_checkpoint.elapsed() >= cfg.interval)
+            || (cfg.trigger_bytes > 0
+                && (bytes >= cfg.trigger_bytes
+                    || cfg.trigger_bytes <= cfg.batch_bytes && rows >= cfg.batch_rows))
+    }
+
     pub(in crate::write) fn checkpoint_priority(
         &self,
         c: u64,
@@ -372,7 +373,20 @@ impl MaintenanceState {
         rows: u64,
         cfg: &CheckpointConfig,
     ) -> bool {
-        self.requested > c || pressure || bytes > cfg.batch_bytes || rows > cfg.batch_rows
+        self.driving
+            || !self.ordinary(c, pressure, bytes, rows, cfg)
+            || self.due(pressure, bytes, rows, cfg)
+    }
+
+    fn ordinary(
+        &self,
+        c: u64,
+        pressure: bool,
+        bytes: u64,
+        rows: u64,
+        cfg: &CheckpointConfig,
+    ) -> bool {
+        self.requested <= c && !pressure && bytes <= cfg.batch_bytes && rows <= cfg.batch_rows
     }
 
     pub(in crate::write) fn evaluate_driving(
@@ -384,31 +398,19 @@ impl MaintenanceState {
         rows: u64,
         cfg: &CheckpointConfig,
     ) -> (bool, bool, bool) {
-        let due =
-            c < q && !cfg.interval.is_zero() && self.last_checkpoint.elapsed() >= cfg.interval;
-        let ordinary =
-            !self.checkpoint_priority(c, backlog_driving, uncheckpointed_bytes, rows, cfg);
-        if c < q
-            // Crossing a batch boundary chooses a priority and a cut.
-            // The configured trigger still owns automatic publication.
-            && (backlog_driving
-                || (cfg.trigger_bytes > 0
-                    && (uncheckpointed_bytes >= cfg.trigger_bytes
-                        || cfg.trigger_bytes <= cfg.batch_bytes && rows >= cfg.batch_rows))
-                || due)
-        {
+        let ordinary = self.ordinary(c, backlog_driving, uncheckpointed_bytes, rows, cfg);
+        // A batch boundary alone does not authorize automatic publication.
+        if c < q && self.due(backlog_driving, uncheckpointed_bytes, rows, cfg) {
             self.driving = true;
         }
-        // One advancing cut earns at most one selection turn. A full batch,
-        // explicit drive or pressure always takes priority over that credit.
         let drained = self.drain.is_some_and(|target| c >= target && c == q);
         if self.drain.is_some_and(|target| c >= target) {
             self.drain = None;
         }
         let select = !drained
             && ordinary
-            && (self.selection_turn == SelectionTurn::Available
-                || (!due && (c == q || !self.driving)));
+            && (c >= q
+                || !self.checkpoint_priority(c, backlog_driving, uncheckpointed_bytes, rows, cfg));
         (self.driving, ordinary, select)
     }
 
@@ -483,7 +485,7 @@ mod pressure_tests {
     }
 
     #[test]
-    fn m9_due_checkpoint_preserves_one_earned_selection() {
+    fn m9_s1a_due_checkpoint_preempts_selection() {
         let cfg = CheckpointConfig {
             interval: Duration::from_millis(50),
             ..Default::default()
@@ -491,20 +493,20 @@ mod pressure_tests {
         let mut state = MaintenanceState::default();
         state.last_checkpoint -= cfg.interval;
         assert!(!state.evaluate_driving(1, 2, false, 1, 1, &cfg).2);
-        state.selection_turn = SelectionTurn::Available;
+        assert!(state.checkpoint_priority(1, false, 1, 1, &cfg));
         assert!(!state.evaluate_driving(1, 2, true, 1, 1, &cfg).2);
-        assert!(state.evaluate_driving(1, 2, false, 1, 1, &cfg).2);
+        assert!(!state.evaluate_driving(1, 2, false, 1, 1, &cfg).2);
         state.record_compaction_queued();
         assert!(!state.evaluate_driving(1, 2, false, 1, 1, &cfg).2);
     }
 
     #[test]
-    fn full_backlog_preempts_available_selection() {
-        let cfg = CheckpointConfig::default();
-        let mut state = MaintenanceState {
-            selection_turn: SelectionTurn::Available,
+    fn full_backlog_preempts_selection() {
+        let cfg = CheckpointConfig {
+            trigger_bytes: 0,
             ..Default::default()
         };
+        let mut state = MaintenanceState::default();
         assert!(
             !state
                 .evaluate_driving(1, 10, false, cfg.batch_bytes + 1, 1, &cfg)
@@ -521,7 +523,7 @@ mod pressure_tests {
                 .2
         );
         assert!(!state.evaluate_driving(1, 10, true, 1, 1, &cfg).2);
-        state.request_drive(10, Instant::now());
+        state.request_drive(10, state.last_checkpoint);
         assert!(!state.evaluate_driving(1, 10, false, 1, 1, &cfg).2);
     }
 }

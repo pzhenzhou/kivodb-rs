@@ -18,7 +18,7 @@ use crate::common::config::ANALYTICS_DATA_MAX_BYTES;
 use crate::domain::error::EngineError;
 use crate::object_store::{ObjectBytes, ObjectError, ObjectKey, VerifiedBytes};
 use crate::protection::Output;
-use crate::resources::{Claim, upload as upload_admission};
+use crate::resources::upload as upload_admission;
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects> FileWriter<S> {
@@ -130,7 +130,10 @@ impl<S: DataObjects> FileWriter<S> {
         let length = payload.as_ref().len() as u64;
         self.charge_upload(length)?;
         {
-            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stats = self
+                .stats
+                .lock()
+                .map_err(|_| invalid("upload stats lock"))?;
             stats.objects += 1;
             stats.bytes = stats.bytes.saturating_add(length);
             stats.read_bytes = stats.read_bytes.saturating_add(length);
@@ -140,18 +143,12 @@ impl<S: DataObjects> FileWriter<S> {
             return Err(invalid("analytics object prefix"));
         }
         let active = self.registry.enter()?;
-        let admission = upload_admission::admit(
+        let admission = upload_admission::file(
             &self.ledger,
             deadline,
-            vec![
-                Claim::global(upload_admission::BYTES, length, self.config.upload_bytes),
-                Claim::global(
-                    upload_admission::METADATA,
-                    1 << 20,
-                    self.ledger.upload_metadata_bytes(),
-                ),
-            ],
-            "data upload",
+            length,
+            self.config.upload_bytes,
+            self.round.as_ref().is_some_and(|round| round.optional()),
         )?;
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
@@ -162,7 +159,8 @@ impl<S: DataObjects> FileWriter<S> {
                     let wait_us =
                         u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     if wait_us > 0 {
-                        let mut stats = owner.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut stats =
+                            owner.stats.lock().expect("file upload statistics poisoned");
                         stats.admission_wait_us = stats.admission_wait_us.saturating_add(wait_us);
                     }
                     lease
@@ -175,7 +173,15 @@ impl<S: DataObjects> FileWriter<S> {
             };
             let recording = protection.clone();
             let held = active.clone();
+            let compute = match owner.compute(false).await {
+                Ok(permit) => permit,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
             let hashed = task::spawn_blocking(move || {
+                let _compute = compute;
                 let body = Bytes::from_owner(MappedUploadOwner {
                     _protection: protection,
                     payload,
@@ -261,7 +267,10 @@ impl<S: DataObjects> FileWriter<S> {
             protection.check_key(&key)?;
         }
         {
-            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stats = self
+                .stats
+                .lock()
+                .map_err(|_| invalid("upload stats lock"))?;
             stats.objects += 1;
             stats.bytes = stats.bytes.saturating_add(file.length());
             stats.read_bytes = stats.read_bytes.saturating_add(file.length());
@@ -272,22 +281,12 @@ impl<S: DataObjects> FileWriter<S> {
         }
         self.charge_upload(file.length())?;
         let active = self.registry.enter()?;
-        let admission = upload_admission::admit(
+        let admission = upload_admission::file(
             &self.ledger,
             deadline,
-            vec![
-                Claim::global(
-                    upload_admission::BYTES,
-                    file.length(),
-                    self.config.upload_bytes,
-                ),
-                Claim::global(
-                    upload_admission::METADATA,
-                    1 << 20,
-                    self.ledger.upload_metadata_bytes(),
-                ),
-            ],
-            "data upload",
+            file.length(),
+            self.config.upload_bytes,
+            self.round.as_ref().is_some_and(|round| round.optional()),
         )?;
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
@@ -298,7 +297,8 @@ impl<S: DataObjects> FileWriter<S> {
                     let wait_us =
                         u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     if wait_us > 0 {
-                        let mut stats = owner.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut stats =
+                            owner.stats.lock().expect("file upload statistics poisoned");
                         stats.admission_wait_us = stats.admission_wait_us.saturating_add(wait_us);
                     }
                     lease
@@ -328,7 +328,15 @@ impl<S: DataObjects> FileWriter<S> {
                     .next()
                     .is_some_and(|name| name.starts_with("zonemap-") || name == "deletions");
             let expected = source.digest();
+            let compute = match owner.compute(false).await {
+                Ok(permit) => permit,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
             let read = task::spawn_blocking(move || {
+                let _compute = compute;
                 let mut input = File::open(&source.path).map_err(local)?;
                 let mut bytes = vec![0; source.length() as usize];
                 input.read_exact(&mut bytes).map_err(local)?;
@@ -472,6 +480,7 @@ impl<S: DataObjects> FileWriter<S> {
                     _ => 4,
                 };
                 let attempted = bytes.bytes().len() as u64;
+                stats.requests += 1;
                 stats.attempt_bytes += attempted;
                 stats.attempts_by_class[class] += attempted;
             }

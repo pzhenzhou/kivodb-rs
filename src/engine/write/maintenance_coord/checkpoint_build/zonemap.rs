@@ -68,7 +68,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 );
             for reference in references {
                 let identity = super::object_identity(reference)?;
-                let _lease = self.writer.reserve_artifact_metadata(caps.decoded)?;
+                let _lease = self.decode_lease(caps.decoded)?;
                 let bytes = self
                     .writer
                     .read_metadata_before(

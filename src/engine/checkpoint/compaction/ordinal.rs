@@ -94,6 +94,10 @@ impl Debt {
         self.blocked.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn urgent(file: &FileState) -> bool {
+        file.patches().objects().count() + 2 > MAX_PATCH_OBJECTS
+    }
+
     pub fn classify(
         file: &FileState,
         schema: &TableDef,
@@ -101,8 +105,7 @@ impl Debt {
     ) -> Self {
         let patches = file.patches();
         let mut debt = Self {
-            repack: patches.objects().count() + 2 > MAX_PATCH_OBJECTS
-                || patches.groups().any(at_risk),
+            repack: Self::urgent(file) || patches.groups().any(at_risk),
             ..Self::default()
         };
         for pack in patches.packs().filter(|p| !p.dense()) {

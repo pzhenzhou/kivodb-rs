@@ -237,7 +237,14 @@ fn automatic_selection(table: &Table) -> bool {
     if table.index_stopped.load(Ordering::Acquire) || !state.enabled(config) {
         return false;
     }
-    let dirty = state.is_dirty();
+    let ready = state.search_ready(config);
+    let released = !ready
+        && compaction::account_headroom(table)
+            .is_ok_and(|available| state.capacity_released(available.min(config.memory_bytes)));
+    if !released && !ready {
+        return false;
+    }
+    let dirty = released || state.is_dirty();
     let periodic = state.periodic_due(config);
     drop(state);
     dirty
@@ -245,8 +252,11 @@ fn automatic_selection(table: &Table) -> bool {
             && table
                 .maintenance
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .compaction_interval_due(config.interval)
+                .map(|m| m.compaction_interval_due(config.interval))
+                .unwrap_or_else(|_| {
+                    mark_service_failed(&table.service);
+                    false
+                })
 }
 
 pub(super) async fn turn(table: &Arc<Table>) {
@@ -258,12 +268,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
         return;
     };
     // Pending authority resolution has priority over admission and reclaim debt.
-    let pending = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_id_and_active();
+    let pending = match table.checkpoint.lock() {
+        Ok(owner) => owner.pending_id_and_active(),
+        Err(_) => {
+            mark_service_failed(&table.service);
+            return;
+        }
+    };
     if let Some((id, active)) = pending {
+        drop(slot);
         if publication::retry_cleanup(table).await.is_err() {
             super::table_core::mark_service_failed(&table.service);
             return;
@@ -374,11 +387,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
         mark_service_failed(&table.service);
         return;
     };
-    let (driving, ordinary, allow_selection) = table
-        .maintenance
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .evaluate_driving(c, q, backlog_driving, bytes, rows, cfg);
+    let (driving, ordinary, allow_selection) = {
+        let Ok(mut owner) = table.maintenance.lock() else {
+            mark_service_failed(&table.service);
+            return;
+        };
+        let decision = owner.evaluate_driving(c, q, backlog_driving, bytes, rows, cfg);
+        owner.pressure(c < q && decision.0, &table.service.pressure);
+        decision
+    };
     if !table
         .maintenance
         .lock()
@@ -412,7 +429,11 @@ pub(super) async fn turn(table: &Arc<Table>) {
     };
     // A ready bundle belongs to Work until handoff. Advancing can use the
     // independent checkpoint slot while construction yields at batch boundaries.
-    let advance = driving && c < q && !allow_selection;
+    let advance = driving && c < q;
+    // Excess backlog defers an optional transfer even with automatic cuts off.
+    if ready && c < q && !ordinary && !advance && round.phase == CheckpointPhase::Idle {
+        return;
+    }
     // When Drain targets I > Q, wait for indexing before handing off a
     // ready rewrite. An already dispatched publication always finishes.
     if driving && !ordinary && c == q && round.phase == CheckpointPhase::Idle {
@@ -528,17 +549,18 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    let result = if round.publishable || (round.phase == CheckpointPhase::Idle && ready && !advance)
+    let result = if round.publishable
+        || (round.phase == CheckpointPhase::Idle && ready && !advance && !exact_rewrite)
     {
         publication::publish(table).map(|_| ())
     } else if round.phase == CheckpointPhase::Idle {
-        if busy && !advance {
+        if busy && !advance && !exact_rewrite {
             return;
         }
-        if compacting {
+        if compacting && !exact_rewrite {
             compaction::request(table, compaction::Request::Automatic).map(|_| ())
         } else {
-            checkpointing::request_build(table, ordinary && driving).map(|_| ())
+            checkpointing::request_build(table).map(|_| ())
         }
     } else {
         Ok(())
@@ -588,14 +610,14 @@ fn aggregate_pressure(e: &EngineError) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn compaction_structural_gate_is_independent_of_running_queries() {
+async fn m9_s1c_automatic_selection_tracks_waiters_without_blocking() {
     use crate::api::ServiceLifecycle;
     use crate::query::tests::{QueryMemory, Registering};
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = super::tests::config(&dir);
     cfg.compaction.enabled = true;
     cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
-    let (_wal, _service, tables) = super::tests::fixture(&cfg, &["foreground"]).await;
+    let (_wal, _service, tables) = super::tests::fixture(&cfg, &["foreground", "other"]).await;
     let table = &tables[0].inner;
     let queries = &table.service.queries;
     let registry = queries.registry();
@@ -605,13 +627,15 @@ async fn compaction_structural_gate_is_independent_of_running_queries() {
             .register(
                 registry.next_id(),
                 Registering {
-                    table: table.definition.identity().clone(),
+                    table: tables[1].inner.definition.identity().clone(),
                     visibility: crate::query::Visibility::Indexed,
                     memory: memory.view("barrier".into(), 1 << 20),
                     metrics: Arc::default(),
                 },
             )
             .unwrap();
+        assert!(automatic_selection(table));
+        assert!(table.service.pressure.contended());
         r.start_running().unwrap();
         r
     };
@@ -630,5 +654,40 @@ async fn compaction_structural_gate_is_independent_of_running_queries() {
     assert_eq!(queries.active_queries(), 1);
     drop(hold);
     drop(idle);
+    use crate::api::Writer;
+    use crate::write::tests::{batch, until};
+    let ledger = &table.service.resources;
+    let capacity = cfg.write.queue_capacity as u64;
+    let full = ledger
+        .reserve(
+            &mut ledger.lock(),
+            vec![crate::resources::Claim::global(
+                "accepted requests",
+                capacity,
+                capacity,
+            )],
+            "queued write",
+        )
+        .unwrap();
+    let writer = &tables[1];
+    let mut waiting = Box::pin(writer.submit_put(batch(vec![1])));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert!(automatic_selection(table));
+    assert!(table.service.pressure.contended());
+    drop(waiting);
+    drop(full);
+    assert!(automatic_selection(table));
+    writer
+        .inner
+        .hooks
+        .pause_ingest
+        .store(true, Ordering::Release);
+    let accepted = writer.try_submit_put(batch(vec![2])).unwrap();
+    until(|| writer.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
+    drop(accepted);
+    assert!(automatic_selection(table));
+    writer.inner.hooks.release();
+    until(|| !table.service.pressure.contended()).await;
+    tables[1].close().await.unwrap();
     tables[0].close().await.unwrap();
 }

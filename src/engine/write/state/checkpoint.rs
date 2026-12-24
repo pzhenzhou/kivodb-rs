@@ -52,6 +52,7 @@ struct Outcome {
 pub(in crate::write) struct CheckpointState {
     #[cfg(test)]
     install_window: Option<super::install_window::InstallWindow>,
+    pressure: super::checkpoint_round::Activity,
     deferred: Option<Deferred>,
     round: Round,
     stats: Stats,
@@ -76,6 +77,7 @@ impl Default for CheckpointState {
         Self {
             #[cfg(test)]
             install_window: None,
+            pressure: Default::default(),
             deferred: None,
             round: Round::Idle,
             stats: Stats::default(),
@@ -100,6 +102,13 @@ impl Default for CheckpointState {
 use super::failed;
 
 impl CheckpointState {
+    pub(in crate::write) fn new(pressure: crate::resources::pressure::Pressure) -> Self {
+        Self {
+            pressure: super::checkpoint_round::Activity::new(pressure),
+            ..Self::default()
+        }
+    }
+
     pub(in crate::write) fn cas_may_have_started(&self) -> bool {
         self.dispatch.cas_may_have_started
     }
@@ -388,6 +397,7 @@ impl CheckpointState {
     /// calls this once with its final round, so Close never sees a transient
     /// idle value.
     fn enter(&mut self, idle: &watch::Sender<bool>, round: Round) {
+        self.pressure.observe(&round);
         self.round = round;
         idle.send_replace(!self.round.working());
     }
@@ -408,7 +418,7 @@ impl CheckpointState {
         });
         self.utilization = bundle.report.utilization.clone();
         self.outcome.failure = None;
-        self.round_deadline = Some(tokio::time::Instant::now() + retry_round_timeout);
+        self.round_deadline = Some(bundle.directory.deadline(retry_round_timeout));
         self.enter(
             idle,
             Round::Ready {
@@ -616,32 +626,6 @@ impl CheckpointState {
         false
     }
 
-    #[cfg(test)]
-    pub(in crate::write) fn install_test_window(
-        &mut self,
-        window: super::install_window::InstallWindow,
-    ) {
-        assert!(self.install_window.is_none());
-        self.install_window = Some(window);
-    }
-
-    #[cfg(test)]
-    pub(in crate::write) fn take_test_window(
-        &mut self,
-    ) -> Option<super::install_window::InstallWindow> {
-        self.install_window.take()
-    }
-
-    #[cfg(test)]
-    pub(in crate::write) fn test_head(&self) -> Option<Head> {
-        self.dispatch.head.clone()
-    }
-
-    #[cfg(test)]
-    pub(in crate::write) fn test_has_pending(&self) -> bool {
-        self.dispatch.pending.is_some()
-    }
-
     /// Move the local directory to a cleanup task.
     fn take_cleanup(&mut self, idle: &watch::Sender<bool>) -> Cleanup {
         let cleanup = self.round.take_cleanup();
@@ -650,7 +634,25 @@ impl CheckpointState {
     }
 }
 impl CheckpointState {
-    /// Validate and transition an unattempted LocalReady round into Upload.
+    /// Release only the unsealed physical owner. Preserve its waiter across cuts.
+    pub(in crate::write) fn return_physical(
+        &mut self,
+        idle: &watch::Sender<bool>,
+    ) -> Option<Bundle> {
+        if self.dispatch.pending.is_some() || self.cas_may_have_started() {
+            return None;
+        }
+        let mut bundle = self.round.return_physical()?;
+        bundle.waiter = Some(std::mem::replace(
+            &mut self.published,
+            watch::channel(None).0,
+        ));
+        self.round_deadline = None;
+        self.started = None;
+        self.enter(idle, Round::Idle);
+        Some(bundle)
+    }
+
     pub(in crate::write) fn prepare_publish(
         &mut self,
         publish_enabled: bool,
@@ -690,7 +692,13 @@ impl CheckpointState {
         idle.send_replace(false);
         self.dispatch.start();
         self.outcome.failure = None;
-        let waiter = self.publication_waiter(&id);
+        let waiter =
+            if let Some(sender) = self.round.bundle().and_then(|bundle| bundle.waiter.clone()) {
+                self.published = sender;
+                self.join(&id)
+            } else {
+                self.publication_waiter(&id)
+            };
         Ok(PreparedPublish {
             remote,
             head,
@@ -772,17 +780,7 @@ impl CheckpointState {
     }
 
     pub(in crate::write) fn compaction_uploaded_bytes(&self) -> Option<u64> {
-        self.round
-            .bundle()
-            .filter(|bundle| bundle.proposal.compacting())
-            .map(|bundle| {
-                let stats = bundle.proposal.stats();
-                stats
-                    .attempt_bytes
-                    .saturating_add(stats.read_bytes)
-                    .saturating_add(stats.attempts_by_class[0])
-                    .saturating_add(stats.attempts_by_class[1])
-            })
+        self.round.compaction_uploaded_bytes()
     }
 
     pub(in crate::write) fn set_pending_and_publish(&mut self, pending: Arc<PendingPublication>) {
@@ -990,5 +988,30 @@ impl CheckpointState {
             self.enter(idle, round);
             None
         }
+    }
+}
+
+#[cfg(test)]
+impl CheckpointState {
+    pub(in crate::write) fn install_test_window(
+        &mut self,
+        window: super::install_window::InstallWindow,
+    ) {
+        assert!(self.install_window.is_none());
+        self.install_window = Some(window);
+    }
+
+    pub(in crate::write) fn take_test_window(
+        &mut self,
+    ) -> Option<super::install_window::InstallWindow> {
+        self.install_window.take()
+    }
+
+    pub(in crate::write) fn test_head(&self) -> Option<Head> {
+        self.dispatch.head.clone()
+    }
+
+    pub(in crate::write) fn test_has_pending(&self) -> bool {
+        self.dispatch.pending.is_some()
     }
 }
