@@ -67,6 +67,10 @@ pub(crate) fn entry(
     entry
 }
 pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
+    catalog_with_rows(files, usize::MAX)
+}
+
+pub(super) fn catalog_with_rows(files: &[Arc<Entry>], rows_per_file: usize) -> Catalog {
     let (table, history) = files.first().map_or(("t", "h"), |file| {
         let (table, history, _, _) = file.state.deleted().domain();
         (table, history)
@@ -77,6 +81,7 @@ pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
             history_id: history.into(),
         },
         Generation(1),
+        rows_per_file,
         None,
     );
     for file in files {
@@ -213,16 +218,21 @@ fn moved_row_bound_rejects_larger_input_sets() {
 
 #[test]
 fn estimator_respects_rows_bytes_and_crossable_gaps() {
+    let count = |files: &[Arc<Entry>], cfg: &CompactionConfig| {
+        plan::estimate(files, &[], cfg, cfg.target_rows)
+            .unwrap()
+            .len()
+    };
     let files = [
         entry("a", 1, 100, 100, 0, 100),
         entry("b", 201, 300, 100, 0, 100),
     ];
-    assert_eq!(plan::estimate(&files, &[], &config(200)).unwrap().len(), 1);
-    assert_eq!(plan::estimate(&files, &[], &config(199)).unwrap().len(), 2);
+    assert_eq!(count(&files, &config(200)), 1);
+    assert_eq!(count(&files, &config(199)), 2);
     let files: Vec<_> = (0..4)
         .map(|i| entry(&format!("b{i}"), i * 10, i * 10 + 9, 2, 0, 8500))
         .collect();
-    assert_eq!(plan::estimate(&files, &[], &config(100)).unwrap().len(), 4);
+    assert_eq!(count(&files, &config(100)), 4);
     let files = [
         entry("a", 0, 8191, 8192, 0, 8192),
         entry("b", 8192, 8291, 100, 0, 100),
@@ -230,11 +240,11 @@ fn estimator_respects_rows_bytes_and_crossable_gaps() {
     ];
     let mut settings = config(8192);
     settings.target_bytes = 100000;
-    assert_eq!(plan::estimate(&files, &[], &settings).unwrap().len(), 3);
+    assert_eq!(count(&files, &settings), 3);
     settings.target_rows = 8242;
-    assert_eq!(plan::estimate(&files, &[], &settings).unwrap().len(), 2);
+    assert_eq!(count(&files, &settings), 2);
     settings.target_bytes = 8000;
-    assert_eq!(plan::estimate(&files, &[], &settings).unwrap().len(), 3);
+    assert_eq!(count(&files, &settings), 3);
 }
 
 pub(crate) fn example() -> Vec<Arc<Entry>> {
@@ -572,6 +582,35 @@ fn m9_open_files_job39_rejected() {
             "outside={outside}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m9_packing_uses_checkpoint_rows_only_for_small_files() {
+    let cfg = config(128);
+    let select = |files: &[Arc<Entry>], due| {
+        let mut catalog = catalog_with_rows(files, 64);
+        catalog.prepare_debt(&cfg);
+        assert_eq!(catalog.due(&cfg, cfg.fan_in), due);
+        select::choose(
+            &catalog,
+            &cfg,
+            cfg.fan_in,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(10),
+            |_| false,
+        )
+        .unwrap()
+        .candidate
+    };
+    assert!(select(&disjoint(&[64; 4]), false).is_none());
+    assert!(select(&disjoint(&[33; 4]), true).is_none());
+    let partial = select(&disjoint(&[32; 4]), true).unwrap();
+    assert_eq!(partial.reason, Reason::SmallFiles);
+    assert_eq!(partial.estimated.len(), 2);
+    let overlap = select(&overlapping_sizes(&[64; 4]), true).unwrap();
+    assert_eq!(overlap.reason, Reason::Overlap);
+    assert_eq!(overlap.estimated.len(), 2);
 }
 
 #[test]

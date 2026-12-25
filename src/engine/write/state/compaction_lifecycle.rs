@@ -22,6 +22,7 @@ const STAGES: [(AttemptStage, &str); 8] = [
 enum Reason {
     NoBenefit,
     Capacity,
+    EncoderReserve,
     Conflict,
     Deadline,
     Cancelled,
@@ -29,9 +30,10 @@ enum Reason {
     Failure,
 }
 
-const REASONS: [(Reason, &str); 7] = [
+const REASONS: [(Reason, &str); 8] = [
     (Reason::NoBenefit, "no_benefit"),
     (Reason::Capacity, "capacity"),
+    (Reason::EncoderReserve, "encoder_reserve"),
     (Reason::Conflict, "conflict"),
     (Reason::Deadline, "deadline"),
     (Reason::Cancelled, "cancelled"),
@@ -95,7 +97,11 @@ pub struct Lifecycle {
     pub lane_time: Duration,
     superseded_bytes: u64,
     pub retention_watchdog: u64,
+    /// Block retries triggered by a checkpoint, including attempts that later abort.
+    pub encoder_yields: u64,
     pub io_budget: u64,
+    /// Subset of IO budget rejections that occurred during admission.
+    pub admission_io_budget: u64,
     pub workspace_budget: u64,
     pub steps: u64,
     pub pauses: u64,
@@ -193,7 +199,8 @@ impl Lifecycle {
         }
     }
 
-    pub(super) fn record_steps(&mut self, (steps, pauses): (u64, u64)) {
+    pub(super) fn record_steps(&mut self, (steps, pauses): (u64, u64), encoder_yields: u64) {
+        self.encoder_yields += encoder_yields;
         self.steps += steps;
         self.pauses += pauses;
     }
@@ -273,6 +280,9 @@ impl Lifecycle {
     pub(super) fn reject(&mut self, stage: AttemptStage, error: &EngineError) {
         let reason = match error {
             EngineError::CompactionNoBenefit => Reason::NoBenefit,
+            EngineError::ResourceExhausted {
+                resource: "checkpoint encoder reserve",
+            } => Reason::EncoderReserve,
             EngineError::CheckpointCapacity { .. }
             | EngineError::ResourceExhausted { .. }
             | EngineError::ReservationRejected(_)
@@ -311,7 +321,10 @@ impl Lifecycle {
                     "compaction rolling IO budget"
                     | "compaction directory upload bytes"
                     | "compaction settlement before CAS",
-            } => self.io_budget += 1,
+            } => {
+                self.io_budget += 1;
+                self.admission_io_budget += u64::from(matches!(stage, AttemptStage::Admission));
+            }
             EngineError::ResourceExhausted {
                 resource: "physical catchup budget",
             } => self.catchup_budget += 1,
@@ -367,6 +380,34 @@ impl Lifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_lifecycle_distinguishes_encoder_and_budget_rejections() {
+        use AttemptStage::{Admission, Encode, Upload};
+        let mut totals = Lifecycle::default();
+        for (stage, resource) in [
+            (Admission, "compaction rolling IO budget"),
+            (Admission, "compaction workspace"),
+            (Encode, "checkpoint encoder reserve"),
+            (Encode, "file scratch"),
+            (Upload, "compaction directory upload bytes"),
+        ] {
+            totals.reject(stage, &EngineError::ResourceExhausted { resource });
+        }
+        assert_eq!(totals.encoder_yields, 0);
+        assert_eq!(totals.io_budget, 2);
+        assert_eq!(totals.admission_io_budget, 1);
+        assert_eq!(totals.workspace_budget, 2);
+        assert_eq!(
+            totals.terminal_rejections().collect::<Vec<_>>(),
+            [
+                ("admission", "capacity", 2),
+                ("encode", "capacity", 1),
+                ("encode", "encoder_reserve", 1),
+                ("upload", "capacity", 1),
+            ]
+        );
+    }
 
     #[test]
     fn compaction_lifecycle_preserves_disjoint_causes_and_high_water() {

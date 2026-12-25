@@ -41,6 +41,12 @@ impl Directory {
         )
     }
 
+    pub(crate) fn record_encoder_yields(&self, count: u64) {
+        if let Some(job) = &self.job {
+            job.record_encoder_yields(count);
+        }
+    }
+
     pub(crate) async fn step(&self) -> Result<(), EngineError> {
         if let Some(job) = &self.job {
             job.step().await?;

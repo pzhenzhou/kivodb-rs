@@ -103,6 +103,7 @@ impl Default for Ledger {
 struct State {
     charges: HashMap<Key, u64>,
     encoding: encoding::Queue,
+    mandatory_encode_spans: usize,
     upload: upload::Queue,
     write_credit: write_credit::WriteCreditState,
 }
@@ -198,7 +199,25 @@ impl Transaction<'_> {
         self.state.upload.len()
     }
 }
+/// Keep paced work out of gaps between artifacts of a mandatory checkpoint.
+pub(crate) struct MandatoryEncode<'a>(&'a Ledger);
+
+impl Drop for MandatoryEncode<'_> {
+    fn drop(&mut self) {
+        let mut tx = self.0.lock();
+        tx.state.mandatory_encode_spans -= 1;
+        if tx.state.mandatory_encode_spans == 0 && tx.encoding_empty() {
+            tx.state.encoding.wake_front();
+        }
+    }
+}
+
 impl Ledger {
+    pub(crate) fn enter_mandatory_encode(&self) -> MandatoryEncode<'_> {
+        self.lock().state.mandatory_encode_spans += 1;
+        MandatoryEncode(self)
+    }
+
     /// Only mandatory encoders enter the FIFO. An expired reservation
     /// must not displace an active optional encoder.
     pub(crate) fn mandatory_encoder_waiting(&self) -> bool {
@@ -241,6 +260,7 @@ impl Ledger {
             state: Mutex::new(State {
                 charges: HashMap::new(),
                 encoding: encoding::Queue::default(),
+                mandatory_encode_spans: 0,
                 upload: upload::Queue::default(),
                 write_credit: write_credit::WriteCreditState::new(credit),
             }),

@@ -43,6 +43,7 @@ pub(super) async fn ensure_catalog(
                 readers.files.as_ref(),
                 snapshot.clone(),
                 config,
+                table.service.config.checkpoint.rows_per_file,
                 deadline,
                 Retained::from_arc(scratch),
                 Some(account.clone()),

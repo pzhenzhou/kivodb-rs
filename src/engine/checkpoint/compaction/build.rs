@@ -14,7 +14,9 @@ use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::resources::Retained;
-use crate::storage::analytics::file_write::ClosingReason;
+use crate::storage::analytics::file_write::{ClosingReason, RewritePolicy};
+
+type CheckEnabled<'a> = &'a (dyn Fn() -> Result<(), EngineError> + Send + Sync);
 
 /// Fixed compaction selection and retained workspace. The live check preserves
 /// runtime disable semantics at each merge iteration.
@@ -27,7 +29,7 @@ pub(crate) struct Input<'a> {
     pub lease: Retained,
     pub commit_lease: CommitLease,
     pub candidate: Arc<Candidate>,
-    pub check_enabled: &'a (dyn Fn() -> Result<(), EngineError> + Send + Sync),
+    pub check_enabled: CheckEnabled<'a>,
 }
 
 pub(crate) struct Built {
@@ -166,7 +168,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                     directory,
                     config,
                     &writer,
-                    stage,
+                    (stage, check_enabled),
                     ClosingReason::RowLimit,
                 )
                 .await?;
@@ -219,7 +221,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                         directory,
                         config,
                         &writer,
-                        stage,
+                        (stage, check_enabled),
                         ClosingReason::SplitConstraint,
                     )
                     .await?;
@@ -310,7 +312,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                     directory,
                     config,
                     &writer,
-                    stage,
+                    (stage, check_enabled),
                     ClosingReason::MaterializeLimit,
                 )
                 .await?;
@@ -361,7 +363,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             directory,
             config,
             &writer,
-            stage,
+            (stage, check_enabled),
             ClosingReason::EarlyFlush,
         )
         .await?;
@@ -515,7 +517,7 @@ impl Output {
         directory: &mut crate::checkpoint::build::Directory,
         config: &crate::common::config::CheckpointConfig,
         writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
-        stage: &mut AttemptStage,
+        (stage, check_enabled): (&mut AttemptStage, CheckEnabled<'_>),
         closing: ClosingReason,
     ) -> Result<(), EngineError> {
         if self.rows.is_empty() {
@@ -558,22 +560,30 @@ impl Output {
         let first_output = self.files.len();
         directory.step().await?;
         *stage = AttemptStage::Encode;
-        crate::checkpoint::analytics::data::encode_block(
-            view,
-            writer,
-            &mut self.files,
-            rows,
-            batch,
-            physical,
-            (
-                closing,
-                Some(crate::storage::analytics::file_write::RewritePolicy::new(
-                    available,
-                    self.target,
-                )),
-            ),
-        )
-        .await?;
+        let rewrite = RewritePolicy::new(available, self.target);
+        loop {
+            match crate::checkpoint::analytics::data::encode_block(
+                view,
+                writer,
+                &mut self.files,
+                &rows,
+                batch.clone(),
+                physical.clone(),
+                (closing, Some(rewrite)),
+            )
+            .await
+            {
+                Err(EngineError::ResourceExhausted {
+                    resource: "checkpoint encoder reserve",
+                }) => {
+                    // Metadata encoding can yield after a split file was appended.
+                    self.files.truncate(first_output);
+                    directory.record_encoder_yields(1);
+                    check_enabled()?;
+                }
+                result => break result?,
+            }
+        }
         *stage = AttemptStage::Merge;
         let mut mapping = self.mapping.take().expect("build mapping");
         let mut records = vec![Vec::new(); mapping.inputs.len()];

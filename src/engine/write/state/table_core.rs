@@ -999,6 +999,7 @@ pub(in crate::write) fn prepare_compaction_catalog(
             Arc::new(Catalog::empty(
                 parent.identity.clone(),
                 Generation(parent.generation),
+                table.service.config.checkpoint.rows_per_file,
                 Some(account),
             ))
         }

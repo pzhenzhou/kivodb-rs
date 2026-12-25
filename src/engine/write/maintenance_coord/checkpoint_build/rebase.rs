@@ -546,7 +546,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             &self.view,
             &writer,
             &mut files,
-            rows,
+            &rows,
             batch,
             physical,
             (file.closing, None),

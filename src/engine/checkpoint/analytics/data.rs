@@ -388,7 +388,7 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
             &view,
             &writer,
             &mut files,
-            rows,
+            &rows,
             batch,
             physical,
             (closing, None),
@@ -405,7 +405,7 @@ pub(crate) async fn encode_block<
     view: &Arc<crate::visibility::ReadView>,
     writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     files: &mut Vec<LocalFile>,
-    rows: Vec<super::sort::Row>,
+    rows: &[super::sort::Row],
     batch: RecordBatch,
     physical: RecordBatch,
     (closing, rewrite): (

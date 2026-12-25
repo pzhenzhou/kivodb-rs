@@ -301,6 +301,13 @@ async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_tick
             .target,
         added.commit_point()
     );
+    // Reserve the slot before publication can start an automatic build.
+    let slot = service
+        .compaction_space
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     assert_eq!(
@@ -308,15 +315,9 @@ async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_tick
         added.commit_point().csn
     );
     compaction_flush_values(&table, vec![200, 201, 202, 203]).await;
-    // Occupied global capacity must not prevent closing this queued history.
-    let slot = service
-        .compaction_space
-        .clone()
-        .acquire_owned()
-        .await
-        .unwrap();
     let queued = table.request_compaction().unwrap();
     tests::until(|| service.compaction_queue.lock().unwrap().ready_count() == 1).await;
+    assert!(queued.completion.borrow().is_none());
     table.close().await.unwrap();
     assert!(matches!(queued.wait().await, Err(EngineError::Closed)));
     assert_eq!(service.compaction_space.available_permits(), 0);

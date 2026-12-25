@@ -417,6 +417,11 @@ impl<S: DataObjects> FileWriter<S> {
         )
     }
 
+    pub(crate) fn enter_mandatory_encode(&self) -> Option<crate::resources::MandatoryEncode<'_>> {
+        (self.config.jobs == 1 && self.round.as_ref().is_some_and(|round| !round.optional()))
+            .then(|| self.ledger.enter_mandatory_encode())
+    }
+
     async fn compute(
         &self,
         encoder: bool,

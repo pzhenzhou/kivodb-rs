@@ -344,7 +344,10 @@ impl Admission {
                     job.check()?;
                     tx.expire_encoding(Instant::now());
                     let slot = &claims[0];
-                    if tx.encoding_empty() && tx.available(slot) >= slot.amount {
+                    if (!sole || tx.state.mandatory_encode_spans == 0)
+                        && tx.encoding_empty()
+                        && tx.available(slot) >= slot.amount
+                    {
                         // A byte shortage fails immediately. Waiting on bytes
                         // retained by our own earlier files cannot make progress.
                         return ledger.reserve(&mut tx, claims, phase);

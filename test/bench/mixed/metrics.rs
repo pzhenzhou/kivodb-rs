@@ -17,12 +17,22 @@ fn compaction_report_separates_pause_high_water_from_deltas() {
     let mut before = CompactionSample::default();
     before.lifecycle.index_pause_max_us = 50;
     before.lifecycle.index_pause_total_us = 70;
+    before.lifecycle.encoder_yields = 2;
+    before.lifecycle.io_budget = 5;
     let mut after = before.clone();
     after.lifecycle.index_pause_total_us += 10;
     after.lifecycle.publications += 1;
+    after.lifecycle.encoder_yields += 1;
+    after.lifecycle.io_budget += 3;
+    after.lifecycle.admission_io_budget += 2;
+    after.lifecycle.workspace_budget += 4;
     let report = compaction(&before, &after);
     assert_eq!(report["through_drain"]["publications"], 1);
     assert_eq!(report["through_drain"]["index_pause_total_us"], 10);
+    assert_eq!(report["through_drain"]["encoder_yields"], 1);
+    assert_eq!(report["through_drain"]["io_budget"], 3);
+    assert_eq!(report["through_drain"]["admission_io_budget"], 2);
+    assert_eq!(report["through_drain"]["workspace_budget"], 4);
     assert_eq!(report["index_pause_lifetime_max_us"], 50);
     assert!(report["through_drain"].get("index_pause_max_us").is_none());
 }
@@ -161,6 +171,10 @@ pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value 
             ("no_candidate".to_owned(), c.no_candidate),
             ("builds".to_owned(), c.builds),
             ("builds_completed".to_owned(), c.builds_completed),
+            ("encoder_yields".to_owned(), c.encoder_yields),
+            ("io_budget".to_owned(), c.io_budget),
+            ("admission_io_budget".to_owned(), c.admission_io_budget),
+            ("workspace_budget".to_owned(), c.workspace_budget),
             ("publications".to_owned(), c.publications),
             ("input_files".to_owned(), c.input_files),
             ("output_files".to_owned(), c.output_files),
