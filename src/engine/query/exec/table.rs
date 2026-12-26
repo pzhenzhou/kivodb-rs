@@ -246,7 +246,7 @@ impl KivoTable {
     fn describe(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<ScanDescription> {
@@ -273,7 +273,7 @@ impl KivoTable {
         #[cfg(test)]
         let real_columns = if reference { 0 } else { real_columns };
         let columns = projection
-            .cloned()
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..effective.fields().len()).collect());
         Ok(ScanDescription::new(
             effective,
@@ -289,7 +289,7 @@ impl KivoTable {
     async fn plan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -332,7 +332,7 @@ impl KivoTable {
         #[cfg(test)]
         let paths = paths.filter(|_| !path_probe::reference(table.identity()));
         let scan_indices: Vec<usize> = projection
-            .cloned()
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..effective.fields().len()).collect());
         let file_projection =
             FileProjection::from_indices(Some(&scan_indices), dynamic_plan.map(Arc::as_ref))
@@ -447,7 +447,7 @@ impl TableProvider for KivoTable {
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         state: &'life1 dyn Session,
-        projection: Option<&'life2 Vec<usize>>,
+        projection: Option<&'life2 [usize]>,
         filters: &'life3 [Expr],
         limit: Option<usize>,
     ) -> Boxed<'async_trait, Arc<dyn ExecutionPlan>>

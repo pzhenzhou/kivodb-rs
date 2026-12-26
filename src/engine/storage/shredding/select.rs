@@ -201,6 +201,14 @@ pub(super) fn select(
     candidates.sort_unstable();
     let mut nodes = BTreeSet::new();
     let mut leaves = BTreeSet::new();
+    // Arrow counts each FieldRef, its Field (including the inline DataType)
+    // and the name allocation. Count common object ancestors only once.
+    let field = |name: &str| {
+        size_of::<arrow_schema::FieldRef>() + size_of::<arrow_schema::Field>() + name.len()
+    };
+    let scalar = field("value") + field("typed_value");
+    let object = scalar + field("object_present");
+    let mut layout = size_of::<DataType>() + field("metadata") + object;
     let mut schema = ShreddedSchemaBuilder::new();
     for (_, path, kind) in candidates {
         if nodes.contains(&path) || (1..path.len()).any(|n| leaves.contains(&path[..n])) {
@@ -212,6 +220,16 @@ pub(super) fn select(
         if nodes.len() + new > config.shred_max_fields {
             continue;
         }
+        let added = path[path.len() - new..]
+            .iter()
+            .map(|name| field(name))
+            .sum::<usize>()
+            + (new - 1) * object
+            + scalar;
+        if layout + added > crate::storage::FILE_METADATA_BYTES as usize / 2 {
+            break;
+        }
+        layout += added;
         for n in 1..=path.len() {
             nodes.insert(path[..n].to_vec());
         }

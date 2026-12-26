@@ -403,17 +403,11 @@ async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
         .map(|name| Field::new(name, DataType::Binary, false))
         .collect();
     let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
-        .with_metadata(
-            [
-                (
-                    "ARROW:extension:name".into(),
-                    "arrow.parquet.variant".into(),
-                ),
-                ("ARROW:extension:metadata".into(), String::new()),
-                ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
-            ]
-            .into(),
-        );
+        .with_metadata([
+            ("ARROW:extension:name", "arrow.parquet.variant"),
+            ("ARROW:extension:metadata", ""),
+            ("kivodb.variant_encoding", "parquet.variant/1"),
+        ]);
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_id", DataType::Int64, false),
         Field::new(
@@ -760,17 +754,11 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
         .map(|name| Field::new(name, DataType::Binary, false))
         .collect();
     let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
-        .with_metadata(
-            [
-                (
-                    "ARROW:extension:name".into(),
-                    "arrow.parquet.variant".into(),
-                ),
-                ("ARROW:extension:metadata".into(), String::new()),
-                ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
-            ]
-            .into(),
-        );
+        .with_metadata([
+            ("ARROW:extension:name", "arrow.parquet.variant"),
+            ("ARROW:extension:metadata", ""),
+            ("kivodb.variant_encoding", "parquet.variant/1"),
+        ]);
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_id", DataType::Int64, false),
         Field::new(

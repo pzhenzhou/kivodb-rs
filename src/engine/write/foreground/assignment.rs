@@ -60,7 +60,7 @@ pub(in crate::write) fn verify(
         let mut expected = relation::arrow_field(f);
         expected
             .metadata_mut()
-            .insert("kivodb.field_id".into(), f.id.to_string());
+            .insert("kivodb.field_id", f.id.to_string());
         if expected != **field
             || pk.fields.iter().any(|p| p.0[0] == f.id)
             || layout.is_some_and(|l| l.cluster_fields().iter().any(|p| p.0[0] == f.id))

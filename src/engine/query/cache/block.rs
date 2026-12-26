@@ -164,10 +164,7 @@ impl PhysicalColumn {
             DataType::Boolean | DataType::Utf8View | DataType::BinaryView
         ) || data.data_type().primitive_width().is_some();
         if simple {
-            self.detached_bytes += data
-                .get_slice_memory_size()
-                .map_err(failure::corrupt)?
-                .saturating_add(payload);
+            self.detached_bytes += super::strings::slice_bytes(&data)?.saturating_add(payload);
         }
         self.non_inline_bytes += payload;
         if matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {

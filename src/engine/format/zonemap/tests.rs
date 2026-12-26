@@ -406,7 +406,7 @@ fn legacy_shard_marks_omitted_width_unknown() {
     let old = layout();
     let batch = Shard::build(&old, &[entry(1, 2, 10)]).unwrap().batch;
     let mut meta = batch.schema().metadata().clone();
-    meta.insert("kivodb.format".into(), "analytics-zonemap-shard/1".into());
+    meta.insert("kivodb.format", "analytics-zonemap-shard/1");
     let n = batch.num_columns() - 5;
     let schema = Arc::new(Schema::new_with_metadata(
         batch.schema().fields()[..n].to_vec(),
@@ -479,7 +479,7 @@ fn m9_legacy_patch_bindings_upgrade_without_object_rewrites() {
         let n = batch.num_columns() - if version == 3 { 2 } else { 5 };
         let mut meta = batch.schema().metadata().clone();
         meta.insert(
-            "kivodb.format".into(),
+            "kivodb.format",
             format!("analytics-zonemap-shard/{version}"),
         );
         let legacy = Arc::new(Schema::new_with_metadata(

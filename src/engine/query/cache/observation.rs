@@ -22,6 +22,12 @@ pub(in crate::query) enum Delivery {
 
 #[derive(Default)]
 pub(in crate::query) struct CacheWork {
+    #[cfg(test)]
+    column_hits: AtomicU64,
+    #[cfg(test)]
+    decoded_payload_bytes: AtomicU64,
+    #[cfg(test)]
+    path_extraction_rows: AtomicU64,
     predicate_acquisitions: AtomicU64,
     skipped_blocks: AtomicU64,
     block_regroups: AtomicU64,
@@ -60,6 +66,30 @@ impl Drop for WorkTimer<'_> {
 impl super::ReadCache {
     pub(in crate::query) fn observations(&self) -> &CacheWork {
         &self.work
+    }
+}
+
+#[cfg(test)]
+impl CacheWork {
+    pub(in crate::query) fn column_hit(&self) {
+        self.column_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn extraction(&self, rows: usize) {
+        self.path_extraction_rows
+            .fetch_add(rows as u64, Ordering::Relaxed);
+    }
+
+    // Logical buffer lengths on export, including child buffers and validity.
+    // A borrowed buffer counts on each export. Backing charges are separate.
+    pub(in crate::query) fn decoded(&self, array: &arrow_array::ArrayRef) {
+        fn payload(data: &arrow_data::ArrayData) -> usize {
+            data.buffers().iter().map(|b| b.len()).sum::<usize>()
+                + data.nulls().map_or(0, |n| n.len().div_ceil(8))
+                + data.child_data().iter().map(payload).sum::<usize>()
+        }
+        self.decoded_payload_bytes
+            .fetch_add(payload(&array.to_data()) as u64, Ordering::Relaxed);
     }
 }
 
@@ -150,6 +180,12 @@ impl CacheWork {
         let physical_column_fills = self.physical_column_fills.load(Ordering::Relaxed);
         let resolved_column_fills = self.resolved_column_fills.load(Ordering::Relaxed);
         CacheWorkSample {
+            #[cfg(test)]
+            column_hits: self.column_hits.load(Ordering::Relaxed),
+            #[cfg(test)]
+            decoded_payload_bytes: self.decoded_payload_bytes.load(Ordering::Relaxed),
+            #[cfg(test)]
+            path_extraction_rows: self.path_extraction_rows.load(Ordering::Relaxed),
             predicate_acquisitions: self.predicate_acquisitions.load(Ordering::Relaxed),
             skipped_blocks: self.skipped_blocks.load(Ordering::Relaxed),
             block_regroups: self.block_regroups.load(Ordering::Relaxed),

@@ -11,6 +11,24 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::error;
 use crate::storage::{self, Provenance};
+
+/// Arrow 60 charges the entire variadic arena for a sliced view. Detaching
+/// copies the selected descriptors plus only the payload they reference.
+pub(in crate::query) fn slice_bytes(data: &ArrayData) -> Result<usize, EngineError> {
+    fn arenas(data: &ArrayData) -> usize {
+        match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => data
+                .buffers()
+                .iter()
+                .skip(1)
+                .map(|buffer| buffer.capacity())
+                .sum(),
+            _ => data.child_data().iter().map(arenas).sum(),
+        }
+    }
+    Ok(data.get_slice_memory_size().map_err(failure::corrupt)? - arenas(data))
+}
+
 /// Detach one string result under the producing query's memory reservation.
 pub(in crate::query) fn canonical(
     array: ArrayRef,

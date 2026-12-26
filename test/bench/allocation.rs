@@ -17,6 +17,35 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static COUNTS: Cell<Counts> = const { Cell::new(Counts { calls: 0, bytes: 0, reallocations: 0, moved_bytes: 0 }) };
 }
+// Synchronous builder probes borrow their inputs for the entire interval.
+// Track the net live bytes on this thread, including buffers held at return.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LIVE_BYTES: Cell<Option<(i64, i64)>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+#[cfg(test)]
+pub(crate) static PEAK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[cfg(test)]
+fn resize(delta: i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if PROCESS_ACTIVE.load(Relaxed) {
+        let live = LIVE.fetch_add(delta, Relaxed) + delta;
+        if live > PEAK.load(Relaxed) {
+            PEAK.fetch_max(live, Relaxed);
+        }
+    }
+    let _ = LIVE_BYTES.try_with(|state| {
+        if let Some((live, peak)) = state.get() {
+            let next = live + delta;
+            state.set(Some((next, peak.max(next))));
+        }
+    });
+}
+
 pub struct CountingAllocator;
 fn add(size: usize, realloc: bool, moved: usize) {
     if PROCESS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -45,6 +74,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // SAFETY: Forwards the caller-validated `GlobalAlloc::alloc` layout directly to `BackingAllocator`.
         let p = unsafe { BackingAllocator.alloc(layout) };
         if !p.is_null() {
+            #[cfg(test)]
+            resize(layout.size() as i64);
             add(layout.size(), false, 0);
         }
         p
@@ -54,6 +85,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // SAFETY: Forwards the caller-validated `GlobalAlloc::alloc_zeroed` layout directly to `BackingAllocator`.
         let p = unsafe { BackingAllocator.alloc_zeroed(layout) };
         if !p.is_null() {
+            #[cfg(test)]
+            resize(layout.size() as i64);
             add(layout.size(), false, 0);
         }
         p
@@ -63,6 +96,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
         // SAFETY: Forwards the caller-validated `GlobalAlloc::realloc` arguments directly to `BackingAllocator`.
         let p = unsafe { BackingAllocator.realloc(ptr, layout, size) };
         if !p.is_null() {
+            #[cfg(test)]
+            resize(size as i64 - layout.size() as i64);
             add(
                 size,
                 true,
@@ -75,6 +110,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: Forwards the caller-validated `GlobalAlloc::dealloc` pointer and layout to `BackingAllocator`.
         unsafe { BackingAllocator.dealloc(ptr, layout) }
+        #[cfg(test)]
+        resize(-(layout.size() as i64));
     }
 }
 pub fn start() {

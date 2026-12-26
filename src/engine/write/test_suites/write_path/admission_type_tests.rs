@@ -83,7 +83,7 @@ fn records(rows: &[(i64, i64)], form: Form) -> RecordBatch {
         matches!(form, Form::ChildNullable),
     );
     if matches!(form, Form::ChildMetadata) {
-        at_field = at_field.with_metadata([("external".into(), "child".into())].into());
+        at_field = at_field.with_metadata([("external", "child")]);
     }
     let mut item = Field::new(
         if matches!(form, Form::ListName) {
@@ -95,7 +95,7 @@ fn records(rows: &[(i64, i64)], form: Form) -> RecordBatch {
         matches!(form, Form::ListNullable),
     );
     if matches!(form, Form::ListMetadata) {
-        item = item.with_metadata([("external".into(), "item".into())].into());
+        item = item.with_metadata([("external", "item")]);
     }
     let items: ArrayRef = Arc::new(ListArray::new(
         Arc::new(item),
@@ -313,20 +313,14 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
                 .iter()
                 .zip(definition.fields())
                 .map(|(field, declared)| {
-                    field.as_ref().clone().with_nullable(true).with_metadata(
-                        [
-                            ("kivodb.field_id".into(), declared.id.to_string()),
-                            ("external".into(), "ignored".into()),
-                        ]
-                        .into(),
-                    )
+                    field.as_ref().clone().with_nullable(true).with_metadata([
+                        ("kivodb.field_id", declared.id.to_string()),
+                        ("external", "ignored".to_owned()),
+                    ])
                 })
                 .collect();
             RecordBatch::try_new(
-                Arc::new(Schema::new_with_metadata(
-                    fields,
-                    [("external".into(), "schema".into())].into(),
-                )),
+                Arc::new(Schema::new_with_metadata(fields, [("external", "schema")])),
                 plain.columns().to_vec(),
             )
             .unwrap()
@@ -390,7 +384,7 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
         fields[0]
             .as_ref()
             .clone()
-            .with_metadata([("kivodb.field_id".into(), "0".into())].into()),
+            .with_metadata([("kivodb.field_id", "0")]),
     );
     let invalid =
         RecordBatch::try_new(Arc::new(Schema::new(fields)), plain.columns().to_vec()).unwrap();
@@ -635,20 +629,14 @@ async fn w3_single_file_schema_ignores_input_annotations() {
         .iter()
         .zip(table.inner.definition.fields())
         .map(|(field, declared)| {
-            field.as_ref().clone().with_nullable(true).with_metadata(
-                [
-                    ("kivodb.field_id".into(), declared.id.to_string()),
-                    ("external".into(), "ignored".into()),
-                ]
-                .into(),
-            )
+            field.as_ref().clone().with_nullable(true).with_metadata([
+                ("kivodb.field_id", declared.id.to_string()),
+                ("external", "ignored".to_owned()),
+            ])
         })
         .collect();
     let input = RecordBatch::try_new(
-        Arc::new(Schema::new_with_metadata(
-            fields,
-            [("external".into(), "schema".into())].into(),
-        )),
+        Arc::new(Schema::new_with_metadata(fields, [("external", "schema")])),
         plain.columns().to_vec(),
     )
     .unwrap();
@@ -691,7 +679,7 @@ async fn textension_top_level_rejects_before_revision() {
     let records = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Utf8, false)
-                .with_metadata([("ARROW:extension:name".into(), "arrow.json".into())].into()),
+                .with_metadata([("ARROW:extension:name", "arrow.json")]),
             Field::new("value", DataType::Utf8, true),
         ])),
         vec![
@@ -732,20 +720,22 @@ async fn textension_nested_child_rejects_before_revision() {
         .as_any()
         .downcast_ref::<StructArray>()
         .unwrap();
-    let fields: Vec<_> =
-        value
-            .fields()
-            .iter()
-            .map(|field| {
-                if field.name() == "label" {
-                    Arc::new(field.as_ref().clone().with_metadata(
-                        [("ARROW:extension:name".into(), "arrow.json".into())].into(),
-                    ))
-                } else {
-                    field.clone()
-                }
-            })
-            .collect();
+    let fields: Vec<_> = value
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.name() == "label" {
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_metadata([("ARROW:extension:name", "arrow.json")]),
+                )
+            } else {
+                field.clone()
+            }
+        })
+        .collect();
     let value = StructArray::new(fields.into(), value.columns().to_vec(), None);
     let records = RecordBatch::try_new(
         Arc::new(Schema::new(vec![

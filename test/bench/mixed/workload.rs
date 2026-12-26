@@ -865,17 +865,11 @@ impl Generator {
             .map(|name| Field::new(name, DataType::Binary, false))
             .collect();
         let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
-            .with_metadata(
-                [
-                    (
-                        "ARROW:extension:name".into(),
-                        "arrow.parquet.variant".into(),
-                    ),
-                    ("ARROW:extension:metadata".into(), String::new()),
-                    ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
-                ]
-                .into(),
-            );
+            .with_metadata([
+                ("ARROW:extension:name", "arrow.parquet.variant"),
+                ("ARROW:extension:metadata", ""),
+                ("kivodb.variant_encoding", "parquet.variant/1"),
+            ]);
         if self.wide || (self.attributes.is_empty() && extra_count == 0) {
             columns.push((
                 variant_field,

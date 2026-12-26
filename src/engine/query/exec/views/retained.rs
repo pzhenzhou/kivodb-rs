@@ -192,7 +192,7 @@ impl Inspection {
     fn views<T: ByteViewType>(&mut self, array: &GenericByteViewArray<T>) {
         self.buffer(array.views().inner());
         let mut arena = 0usize;
-        for buffer in array.data_buffers() {
+        for buffer in array.data_buffers().iter() {
             self.buffer(buffer);
             arena = arena.saturating_add(buffer.capacity());
         }

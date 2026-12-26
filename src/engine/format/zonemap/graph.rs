@@ -89,7 +89,7 @@ pub(crate) fn children(
     for field in fields {
         check(field, 0, &mut nodes)?;
     }
-    let actual = arrow_ipc::convert::fb_to_schema(wire);
+    let actual = arrow_ipc::convert::try_fb_to_schema(wire).map_err(failure::corrupt)?;
     let metadata = actual.metadata();
     let get = |name: &str| {
         metadata
@@ -141,7 +141,7 @@ pub(crate) fn children(
         | "analytics-zonemap-shard/3"
         | "analytics-zonemap-shard/4" => layout.shard,
         "analytics-deletions/1" => layout.deletions,
-        "analytics-pk-index/1" => crate::format::exact::snapshot_schema(metadata.clone()),
+        "analytics-pk-index/1" => crate::format::exact::snapshot_schema(metadata.into()),
         _ => return Err(failure::corrupt("zonemap graph format")),
     };
     let batch = codec::decode_authenticated(

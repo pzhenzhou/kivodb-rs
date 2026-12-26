@@ -228,6 +228,11 @@ fn parse_array(
                 "fixed-length ARRAY types are not supported".into(),
             ));
         }
+        ArrayElemTypeDef::Qualified(_, _) => {
+            return Err(CatalogError::Unsupported(
+                "qualified ARRAY types are not supported".into(),
+            ));
+        }
         ArrayElemTypeDef::None => {
             return Err(CatalogError::InvalidInput(
                 "ARRAY requires an element type, e.g. ARRAY<VARCHAR>".into(),

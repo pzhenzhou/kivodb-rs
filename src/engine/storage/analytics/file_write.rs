@@ -781,6 +781,8 @@ fn object_ref(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRe
 mod tests;
 
 mod encode;
+#[cfg(test)]
+pub(crate) use encode::{FILE_METADATA_BYTES, scratch_claim};
 pub(crate) use encode::{RewritePolicy, admits};
 mod upload;
 

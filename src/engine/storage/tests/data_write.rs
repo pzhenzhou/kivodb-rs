@@ -5,10 +5,11 @@ use tokio::fs;
 use tokio::fs::File;
 use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, oneshot};
+use vortex::array::ArrayRef as VortexArray;
 use vortex::array::stream::ArrayStreamExt;
-use vortex::array::{ArrayRef as VortexArray, expr};
 use vortex::buffer::ByteBuffer;
 use vortex::error::VortexResult;
+use vortex::expr;
 use vortex::file::{OpenOptionsSessionExt, VortexFile, WriteSummary};
 use vortex::layout::{LayoutChildType, LayoutRef};
 

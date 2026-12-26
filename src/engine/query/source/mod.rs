@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{Field, Schema, SchemaRef};
+use datafusion::datasource::source::{DataSource as DataFusionSource, OpenArgs};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::filter::batch_filter;
@@ -19,15 +20,22 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{StreamExt, stream};
 use tokio::sync::{OnceCell, oneshot};
 use vortex::VortexSessionDefault;
-use vortex::array::expr::transform::replace;
-use vortex::array::expr::{Expression, col, get_item, pack, root};
+use vortex::aggregate_fn::session::AggregateFnSession;
+use vortex::array::memory::MemorySession;
+use vortex::array::optimizer::kernels::KernelSession;
+use vortex::array::session::ArraySession;
 use vortex::array::stats::StatsSet;
 use vortex::arrow::{ArrowSession, ArrowSessionExt};
 use vortex::buffer::Buffer;
+use vortex::dtype::session::DTypeSession;
 use vortex::dtype::{DType, FieldPath, Nullability};
 use vortex::error::VortexResult;
+use vortex::expr::stats::session::StatsSession;
+use vortex::expr::transform::replace;
+use vortex::expr::{Expression, col, get_item, pack, root};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::session::RuntimeSessionExt;
+use vortex::scalar_fn::session::ScalarFnSession;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
@@ -65,9 +73,39 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::storage::segment_checksum;
 
-/// Vortex splits that one base task advances at a time. Vortex cuts splits
-/// at multiples of 8192 rows, and a default file has at most 16384 rows.
+/// One file task can advance two 8192-row splits. Exact PK reads must
+/// preserve file order. Fetch-limited scans also expose just one output.
 const TASK_SPLITS: usize = 2;
+
+fn open_adapter(
+    source: &dyn DataFusionSource,
+    context: Arc<TaskContext>,
+    ordered: bool,
+) -> Result<SendableRecordBatchStream, EngineError> {
+    let partitions = if ordered { 1 } else { TASK_SPLITS };
+    let adapter = source
+        .repartitioned(partitions, 0, None)
+        .map_err(from_datafusion)?
+        .ok_or_else(|| EngineError::ComponentFailed {
+            component: "query file scan",
+            reason: "the Vortex adapter rejected its split bound".into(),
+        })?;
+    let count = adapter.output_partitioning().partition_count();
+    if count == 1 {
+        return adapter.open(0, context).map_err(from_datafusion);
+    }
+    // Vortex distributes one lazy scan across the sibling outputs.
+    let state = adapter.create_sibling_state(context.session_config().options());
+    let mut batches = stream::SelectAll::new();
+    for index in 0..count {
+        let args = OpenArgs::new(index, context.clone()).with_shared_state(state.clone());
+        batches.push(adapter.open_with_args(args).map_err(from_datafusion)?);
+    }
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        adapter.eq_properties().schema().clone(),
+        batches,
+    )))
+}
 
 /// The metadata reader needs array kernels and codecs only. It cannot spawn
 /// work, open files or retain a query's executor across requests.
@@ -79,8 +117,16 @@ pub(super) struct SchemaInference {
 impl Default for SchemaInference {
     fn default() -> Self {
         let defaults = VortexSession::default();
-        let metadata = vortex::array::array_session();
-        vortex::arrow::initialize(&metadata);
+        let metadata = VortexSession::empty()
+            .with::<ArraySession>()
+            .with::<KernelSession>()
+            .with::<DTypeSession>()
+            .with::<ScalarFnSession>()
+            .with::<StatsSession>()
+            .with::<AggregateFnSession>()
+            .with::<MemorySession>();
+        vortex::expr::initialize(&metadata);
+        vortex::functions::initialize(&metadata);
         vortex::file::register_default_encodings(&metadata);
         Self {
             arrow: defaults.arrow().clone(),
@@ -474,6 +520,8 @@ impl BaseScan {
         input: &ObjectInput,
         charge: Arc<MemoryReservation>,
     ) -> Result<VortexFile, EngineError> {
+        let dynamic = matches!(kind, ScanInput::DynamicPatch);
+        let mut suffix = None;
         self.reads.registration.record_scan_open(kind);
         let footer = input
             .cached
@@ -481,7 +529,7 @@ impl BaseScan {
                 let cached = self
                     .cache
                     .open_footer(object, &self.reads.registration, || async {
-                        let initial = Arc::new(InitialSegments::new(charge.new_empty()));
+                        let initial = Arc::new(InitialSegments::new(charge.new_empty(), dynamic));
                         let opened = self
                             .executor
                             .session()
@@ -494,15 +542,21 @@ impl BaseScan {
                         let checksums = segment_checksum::checksums(&opened).map_err(|error| {
                             failure::corrupt(format!("data object {}: {error}", object.key()))
                         })?;
-                        self.cache
-                            .admit_initial(
-                                &initial,
-                                object,
-                                opened.footer(),
-                                &checksums,
-                                &self.reads,
-                            )
-                            .map_err(from_vortex)?;
+                        if dynamic {
+                            // Keep the opening read local to this handle. Only demanded
+                            // segments go through CRC verification and cache admission.
+                            suffix = Some(initial);
+                        } else {
+                            self.cache
+                                .admit_initial(
+                                    &initial,
+                                    object,
+                                    opened.footer(),
+                                    &checksums,
+                                    &self.reads,
+                                )
+                                .map_err(from_vortex)?;
+                        }
                         Ok(CachedFooter {
                             bytes: 0,
                             pins: None,
@@ -516,7 +570,7 @@ impl BaseScan {
                 Ok::<_, EngineError>(Arc::new(cached))
             })
             .await?;
-        let direct = FileReader::segment(object.clone(), self.reads.clone());
+        let direct = FileReader::segment(object.clone(), self.reads.clone(), dynamic);
         let opened = self
             .executor
             .session()
@@ -536,6 +590,7 @@ impl BaseScan {
             self.reads.clone(),
             footer.clone(),
             charge.clone(),
+            suffix,
         );
         Ok(opened.with_segment_source(Arc::new(segments)))
     }
@@ -588,7 +643,7 @@ impl DataSource for VisibleFileSource {
         }
         if let Some(f) = &self.path_filter {
             request.filter = Some(match request.filter {
-                Some(other) => vortex::array::expr::and(other, f.clone()),
+                Some(other) => vortex::expr::and(other, f.clone()),
                 None => f.clone(),
             });
         }
@@ -757,8 +812,15 @@ fn build_virtual_vortex_plan(
                         });
                     }
                     ColumnExtraction::Unshredded => {
-                        let raw_pos =
-                            select_vortex_column(&mut vortex_projection, spec.source_index);
+                        let index = if let Some(expr) =
+                            super::dynamic::projection::Paths::residual(dyn_inferred, [spec])
+                        {
+                            pack_fields.push((spec.name.clone(), expr));
+                            pack_fields.len() - 1
+                        } else {
+                            spec.source_index
+                        };
+                        let raw_pos = select_vortex_column(&mut vortex_projection, index);
                         output_builds.push(OutputBuild::Unshredded {
                             raw_pos,
                             source_field: dyn_stored.clone(),
@@ -897,12 +959,13 @@ fn materialize_virtual_batch(
                         .columns()
                         .get(*raw_pos)
                         .ok_or_else(|| failure::corrupt("virtual raw column out of bounds"))?;
-                    #[cfg(test)]
-                    if crate::storage::shredding::is_shredded(source_field, raw.data_type()) {
-                        super::dynamic::probe::record_unshred(history);
-                    }
-                    let unshredded = crate::storage::shredding::decode(raw.clone(), source_field)
-                        .map_err(failure::corrupt)?;
+                    let unshredded =
+                        if crate::storage::shredding::is_shredded(source_field, raw.data_type()) {
+                            crate::storage::shredding::variant_view(raw)
+                                .map_err(failure::corrupt)?
+                        } else {
+                            raw.clone()
+                        };
                     decoded_roots.push((*raw_pos, unshredded.clone()));
                     unshredded
                 };

@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::VortexResult;
-use vortex::io::VortexReadAt;
+use vortex::io::{CoalesceConfig, VortexReadAt};
 
 use super::error::to_vortex;
 use super::registry::Registration;
@@ -219,6 +219,7 @@ pub(super) struct FileReader {
     object: Arc<ObjectRef>,
     reads: QueryReads,
     single_attempt: bool,
+    adjacent: bool,
 }
 
 impl FileReader {
@@ -227,19 +228,27 @@ impl FileReader {
             object,
             reads,
             single_attempt: false,
+            adjacent: false,
         }
     }
 
-    pub(super) fn segment(object: Arc<ObjectRef>, reads: QueryReads) -> Self {
+    pub(super) fn segment(object: Arc<ObjectRef>, reads: QueryReads, adjacent: bool) -> Self {
         Self {
             object,
             reads,
             single_attempt: true,
+            adjacent,
         }
     }
 }
 
 impl VortexReadAt for FileReader {
+    fn coalesce_config(&self) -> Option<CoalesceConfig> {
+        // Merge adjacent patch segments only. Never bridge unrelated payloads.
+        self.adjacent
+            .then(|| CoalesceConfig::new(0, CoalesceConfig::in_memory().max_size))
+    }
+
     fn concurrency(&self) -> usize {
         self.reads.concurrency
     }

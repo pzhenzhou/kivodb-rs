@@ -6,7 +6,6 @@ use arrow_array::{
 };
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, Schema};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::filter::batch_filter;
 use datafusion::prelude::SessionContext;
@@ -55,26 +54,25 @@ async fn m9_exact_predicates_keep_constant_subtrees_and_view_semantics() {
         ("CAST(s AS BIGINT)>0", false),
         ("id/0>0", false),
     ] {
+        // Project the predicate so DataFusion optimizes its types without
+        // replacing a NOT IN (0, NULL) filter with an empty relation.
         let frame = context
-            .sql(&format!("SELECT * FROM t WHERE {text}"))
+            .sql(&format!("SELECT *, {text} AS pred FROM t"))
             .await
             .unwrap();
         let plan = context
             .state()
             .optimize(&frame.into_unoptimized_plan())
             .unwrap();
-        let mut predicate_plan = None;
-        plan.apply(|node| {
-            if let LogicalPlan::Filter(filter) = node {
-                predicate_plan = Some((filter.predicate.clone(), filter.input.schema().clone()));
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
-        let (expression, input) = predicate_plan.unwrap();
+        let LogicalPlan::Projection(projection) = plan else {
+            panic!("expected a projection for {text}");
+        };
         let expression = context
             .state()
-            .create_physical_expr(expression, &input)
+            .create_physical_expr(
+                projection.expr.last().unwrap().clone().unalias(),
+                projection.input.schema(),
+            )
             .unwrap();
         assert_eq!(
             predicate::exact(&expression, &schema, 4),

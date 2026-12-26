@@ -20,6 +20,17 @@ use crate::query::dynamic::extract;
 use crate::query::error::from_datafusion;
 use crate::storage::{self, Provenance};
 
+/// Retain the same Arrow width as a native Int32 leaf when all values
+/// fit. The cached reader widens the part back to the SQL result type.
+pub(super) fn compact(array: ArrayRef) -> Result<ArrayRef, EngineError> {
+    if let Some(values) = array.as_any().downcast_ref::<arrow_array::Int64Array>()
+        && values.iter().flatten().all(|v| i32::try_from(v).is_ok())
+    {
+        return arrow_cast::cast(&array, &DataType::Int32).map_err(failure::corrupt);
+    }
+    Ok(array)
+}
+
 fn unchanged(input: &ArrayRef, read: &FieldRead) -> bool {
     match &read.materialization {
         Materialization::Declared(field) => {
@@ -141,10 +152,7 @@ pub(super) fn selected(
         let materialization = charge.new_empty();
         materialization
             .try_grow(
-                taken
-                    .to_data()
-                    .get_slice_memory_size()
-                    .map_err(failure::corrupt)?
+                strings::slice_bytes(&taken.to_data())?
                     .saturating_add(sizing::view_payload_bytes(&taken.to_data()))
                     .saturating_add(1024)
                     .saturating_mul(2),
@@ -182,6 +190,22 @@ pub(super) fn selected(
 
 /// Convert selected physical rows. Callers own the input through conversion and
 /// transfer or compact surviving buffers before returning a batch.
+pub(super) fn for_cache(
+    input: ArrayRef,
+    read: &FieldRead,
+    charge: &MemoryReservation,
+    work: &ReadCache,
+    phase: ColumnPhase,
+) -> Result<ArrayRef, EngineError> {
+    if read.extraction().is_none() {
+        return Ok(input);
+    }
+    charge
+        .try_grow(conversion_bound(&input)?)
+        .map_err(from_datafusion)?;
+    compact(convert(&input, read, &read.key.target, work, phase)?)
+}
+
 fn convert(
     input: &ArrayRef,
     read: &FieldRead,
@@ -197,6 +221,13 @@ fn convert(
         }
         _ => 0,
     };
+    #[cfg(test)]
+    if matches!(
+        read.materialization,
+        Materialization::Path(..) | Materialization::Partial(_)
+    ) {
+        work.observations().extraction(input.len());
+    }
     let timer = work.column_conversion(phase, whole_rows);
     let result = match &read.materialization {
         Materialization::Declared(field) => {
@@ -206,12 +237,7 @@ fn convert(
         Materialization::Path(root, spec) => {
             if storage::shredding::is_shredded(root, input.data_type()) {
                 let variant = storage::shredding::variant_view(input).map_err(failure::corrupt)?;
-                extract::extract_variant_path(
-                    &variant,
-                    spec.variant_path(),
-                    &spec.target_type,
-                    &spec.name,
-                )?
+                extract::extract_from_unshredded(&variant, spec)?
             } else {
                 extract::extract_from_unshredded(input, spec)?
             }
@@ -257,9 +283,7 @@ fn conversion_bound(array: &ArrayRef) -> Result<usize, EngineError> {
             })
     }
     let data = array.to_data();
-    // Arrow counts only selected offset ranges and view descriptors. Add the
-    // referenced view payload, not the capacity of borrowed cache buffers.
-    let selected = data.get_slice_memory_size().map_err(failure::corrupt)?;
+    let selected = strings::slice_bytes(&data)?;
     Ok(selected
         .saturating_add(sizing::view_payload_bytes(&data))
         .saturating_add(slots(&data).saturating_mul(32))
@@ -292,10 +316,7 @@ pub(super) fn exported(
         }
     };
     let data = output.into_data();
-    let logical = data
-        .get_slice_memory_size()
-        .map_err(failure::corrupt)?
-        .saturating_add(sizing::view_payload_bytes(&data));
+    let logical = strings::slice_bytes(&data)?.saturating_add(sizing::view_payload_bytes(&data));
     let owner = charge.new_empty();
     let headers = data
         .get_array_memory_size()

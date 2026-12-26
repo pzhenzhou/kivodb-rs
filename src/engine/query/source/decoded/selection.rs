@@ -13,6 +13,7 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::cache::columns::BorrowedColumn;
+use crate::query::cache::strings;
 use crate::query::error::from_datafusion;
 use crate::storage::{self, Provenance};
 
@@ -148,9 +149,7 @@ impl Selection {
     /// Variable and nested arrays use Arrow's selected slice size as a bound.
     pub(super) fn allocation_bound(&self, input: &ArrayRef) -> Result<usize, EngineError> {
         fn bound(data: &ArrayData) -> Result<usize, EngineError> {
-            Ok(data
-                .get_slice_memory_size()
-                .map_err(failure::corrupt)?
+            Ok(strings::slice_bytes(data)?
                 .saturating_add(super::sizing::view_payload_bytes(data))
                 .saturating_add(1024)
                 .saturating_mul(4))

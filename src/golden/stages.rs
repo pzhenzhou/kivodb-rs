@@ -212,7 +212,8 @@ pub(super) async fn compare(
             }
             if case.id == "Q21" {
                 let files = t.golden_spill_files();
-                report.coverage(stage, "Q21 spill files > 0", files, files > 0);
+                let check = format!("Q21 spill files > 0 for {}", case.req.sql);
+                report.coverage(stage, &check, files, files > 0);
             }
             let input = format!(
                 "sql={} params={:?} memory_bytes={:?} threads={:?}",
@@ -663,7 +664,10 @@ pub(super) async fn staged<O: MetadataObjects + DataObjects>(
         result?;
     }
     if name == Table::Telemetry {
-        report.line("config Q21 operator_min_bytes=1048576 threads=1 sort_memory_bytes=16777216 aggregate_memory_bytes=50331648");
+        report.line(&format!(
+            "config Q21 operator_min_bytes={}",
+            c.query.operator_min_bytes
+        ));
         let pad = "x".repeat(270);
         for batch in 0..500 {
             let rows = (0..100)

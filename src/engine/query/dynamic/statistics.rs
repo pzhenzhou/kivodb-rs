@@ -56,6 +56,19 @@ impl Path {
         bounds(snapshot, file, &self.key, self.kind).is_some()
     }
 
+    /// A wider SQL integer can read a complete, narrower signed leaf.
+    pub(super) fn narrower_integer(&self, snapshot: &Snapshot, file: &str) -> Option<DataType> {
+        let candidates: &[DataType] = match self.target {
+            DataType::Int64 => &[DataType::Int32, DataType::Int16, DataType::Int8],
+            DataType::Int32 => &[DataType::Int16, DataType::Int8],
+            _ => return None,
+        };
+        candidates.iter().find_map(|ty| {
+            let tag = statistics::physical_tag(ty)?;
+            bounds(snapshot, file, &self.key, tag).map(|_| ty.clone())
+        })
+    }
+
     pub(in crate::query) fn null_scalar(&self, statistic: Statistic) -> Option<ScalarValue> {
         let dtype = if matches!(statistic, Statistic::Nulls) {
             &DataType::UInt64

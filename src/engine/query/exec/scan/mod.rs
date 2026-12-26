@@ -529,10 +529,7 @@ impl PendingScan {
             scan.properties().scheduling_type
         );
         assert_eq!(self.fetch(), scan.fetch());
-        assert_eq!(
-            self.supports_limit_pushdown(),
-            scan.supports_limit_pushdown()
-        );
+        assert_eq!(self.limit_behavior(), scan.limit_behavior());
         let args = StatisticsArgs::new();
         assert_eq!(
             self.statistics_from_inputs(&[], &args)?,

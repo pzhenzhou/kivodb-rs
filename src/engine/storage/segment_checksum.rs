@@ -8,31 +8,35 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use futures_util::future::{BoxFuture, Shared};
+use futures_util::{FutureExt, TryFutureExt};
 use vortex::VortexSessionDefault;
 use vortex::array::RawMetadata;
+use vortex::array::buffer::BufferHandle;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::editions::{
     Edition, EditionDeclaration, EditionFamily, EditionId, EditionMember, EditionSessionExt,
 };
-use vortex::error::{VortexResult, vortex_bail, vortex_err};
+use vortex::error::{SharedVortexResult, VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex::file::VortexFile;
 use vortex::io::runtime::Handle;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::segments::{
-    SegmentFuture, SegmentId, SegmentSink, SegmentSinkRef, SegmentSource, SharedSegmentSource,
+    SegmentFuture, SegmentId, SegmentSink, SegmentSinkRef, SegmentSource,
 };
 use vortex::layout::sequence::{SendableSequentialStream, SequenceId, SequencePointer};
 use vortex::layout::session::LayoutSessionExt;
 use vortex::layout::{
-    Layout, LayoutChildType, LayoutDeserializeArgs, LayoutEncoding, LayoutId, LayoutParts,
+    Layout, LayoutChildType, LayoutDeserializeArgs, LayoutId, LayoutParts, LayoutPlugin,
     LayoutReaderContext, LayoutReaderRef, LayoutRef, LayoutStrategy, LayoutWriterContext, VTable,
     layout_children,
 };
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
+use vortex::utils::aliases::dash_map::DashMap;
 
 const CHECKSUM_BYTES: usize = size_of::<u32>();
 const LAYOUT_ID: &str = "kivodb.crc32c";
@@ -47,6 +51,7 @@ static FAMILY: EditionFamily = EditionFamily {
 static DECLARATION: EditionDeclaration = EditionDeclaration {
     edition: Edition {
         id: EditionId::new("kivodb", 2026, 10, 0),
+        immutable: true,
         min_library_version: None,
     },
     added: &[EditionMember::layout(&LAYOUT_ID)],
@@ -55,15 +60,15 @@ static DECLARATION: EditionDeclaration = EditionDeclaration {
 /// Return a session that can read and write checksummed data files. Every
 /// reader that relies on the root layout for verification uses this session.
 pub(crate) fn vortex_session(runtime: Handle) -> VortexSession {
-    build_session(runtime, &Checksummed as &dyn LayoutEncoding)
+    build_session(runtime, &Checksummed as &dyn LayoutPlugin)
 }
 
 /// Use only with a segment source that verifies every untrusted read.
 pub(crate) fn vortex_session_preverified(runtime: Handle) -> VortexSession {
-    build_session(runtime, &PreverifiedChecksummed as &dyn LayoutEncoding)
+    build_session(runtime, &PreverifiedChecksummed as &dyn LayoutPlugin)
 }
 
-fn build_session(runtime: Handle, layout: &'static dyn LayoutEncoding) -> VortexSession {
+fn build_session(runtime: Handle, layout: &'static dyn LayoutPlugin) -> VortexSession {
     let session = VortexSession::default().with_handle(runtime);
     session.layouts().register(layout);
     session
@@ -356,16 +361,47 @@ pub(crate) fn verifying_source(
 ) -> Arc<dyn SegmentSource> {
     // Vortex shares origin reads below this layer. Share verification too
     // while ordered sub-splits await the same physical segment.
-    Arc::new(SharedSegmentSource::new(VerifyingSource {
+    Arc::new(VerifyingSource {
         inner,
         checksums,
-    }))
+        in_flight: DashMap::default(),
+    })
+}
+
+#[derive(Default)]
+struct VerifiedRead {
+    future: OnceLock<Shared<BoxFuture<'static, SharedVortexResult<BufferHandle>>>>,
+}
+
+impl VerifiedRead {
+    fn request(
+        self: Arc<Self>,
+        id: SegmentId,
+        expected: u32,
+        source: &dyn SegmentSource,
+    ) -> SegmentFuture {
+        let future = self
+            .future
+            .get_or_init(|| {
+                verify_read(id, expected, source.request(id))
+                    .map_err(Arc::new)
+                    .boxed()
+                    .shared()
+            })
+            .clone();
+        Box::pin(async move {
+            // Keep the weak map entry joinable until the last waiter leaves.
+            let _read = self;
+            future.await.map_err(VortexError::from)
+        })
+    }
 }
 
 /// Verifies the CRC32C of each requested segment before returning it.
 struct VerifyingSource {
     inner: Arc<dyn SegmentSource>,
     checksums: Arc<[u32]>,
+    in_flight: DashMap<SegmentId, Weak<VerifiedRead>>,
 }
 
 static CRC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -377,18 +413,34 @@ pub(crate) fn crc_bytes() -> u64 {
 
 impl SegmentSource for VerifyingSource {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        let expected = self.checksums.get(*id as usize).copied();
-        let segment = self.inner.request(id);
-        Box::pin(async move {
-            let expected = expected.ok_or_else(|| vortex_err!("segment {id} has no checksum"))?;
-            let handle = segment.await?;
-            let bytes = handle
-                .as_host_opt()
-                .ok_or_else(|| vortex_err!("segment {id} is not in host memory"))?;
-            if !verify_segment(bytes.as_slice(), expected) {
-                vortex_bail!("segment {id} checksum mismatch");
-            }
-            Ok(handle)
-        })
+        let Some(&expected) = self.checksums.get(*id as usize) else {
+            return Box::pin(async move { vortex_bail!("segment {id} has no checksum") });
+        };
+        // Register eagerly for Vortex coalescing, outside the map guard. Only the
+        // waiters own the read, so a later fetch must verify its own bytes.
+        let read = {
+            let mut slot = self.in_flight.entry(id).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let read = Arc::new(VerifiedRead::default());
+                *slot = Arc::downgrade(&read);
+                read
+            })
+        };
+        read.request(id, expected, self.inner.as_ref())
     }
+}
+
+async fn verify_read(
+    id: SegmentId,
+    expected: u32,
+    segment: SegmentFuture,
+) -> VortexResult<BufferHandle> {
+    let handle = segment.await?;
+    let bytes = handle
+        .as_host_opt()
+        .ok_or_else(|| vortex_err!("segment {id} is not in host memory"))?;
+    if !verify_segment(bytes.as_slice(), expected) {
+        vortex_bail!("segment {id} checksum mismatch");
+    }
+    Ok(handle)
 }

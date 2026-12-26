@@ -42,6 +42,7 @@ impl ErrorClass {
 pub(super) enum ScanInput {
     Base,
     Patch,
+    DynamicPatch,
 }
 
 /// Recorders of one table. A query records once, when its registration ends.
@@ -134,7 +135,7 @@ impl QueryMetrics {
     pub(super) fn scan_open(&self, input: ScanInput) {
         let counter = match input {
             ScanInput::Base => &self.scan_base_opens,
-            ScanInput::Patch => &self.scan_patch_opens,
+            ScanInput::Patch | ScanInput::DynamicPatch => &self.scan_patch_opens,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -349,6 +350,12 @@ pub(in crate::query) enum ReadOwner {
 /// is RAM, shared-flight/keeper, disk, origin. Unavailable gauges are None.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheWorkSample {
+    #[cfg(test)]
+    pub(crate) column_hits: u64,
+    #[cfg(test)]
+    pub(crate) decoded_payload_bytes: u64,
+    #[cfg(test)]
+    pub(crate) path_extraction_rows: u64,
     pub predicate_acquisitions: u64,
     pub skipped_blocks: u64,
     pub block_regroups: u64,

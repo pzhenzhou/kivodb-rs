@@ -23,13 +23,11 @@ use crate::domain::error::EngineError;
 use crate::object_store;
 use crate::resources::encoding::JOBS;
 use crate::resources::{Claim, Lease};
+pub(crate) use crate::storage::FILE_METADATA_BYTES;
 use crate::storage::analytics::FormatError;
 use crate::storage::data_write::DataInput;
 use crate::storage::shredding::statistics;
 use crate::storage::{data_write, segment_checksum};
-
-/// Per-file allowance for the footer, segment headers, zone maps and padding.
-pub(super) const FILE_METADATA_BYTES: u64 = 64 << 10;
 
 /// Temporary disk claimed for one batch at admission. Encoded arrays are never
 /// larger than their canonical form. Per-segment structure is not bounded by
@@ -42,7 +40,7 @@ fn temporary_claim(shape: &DataInput, config: &FileWriteConfig) -> u64 {
 
 /// Scratch bytes reserved for one batch, derived from the encoder's own
 /// workspace estimate for Variant columns.
-pub(super) fn scratch_claim(
+pub(crate) fn scratch_claim(
     shape: &DataInput,
     batch: &RecordBatch,
     config: &FileWriteConfig,

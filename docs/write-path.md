@@ -123,8 +123,18 @@ bindings on metadata-only updates.
 
 Consolidate the winning changes for a block with its previous replacements.
 Sparse blocks store strictly increasing local UInt16 positions and nullable
-values. An omitted position retains its Base value. Keep whole Dynamic
-values unshredded. For Fixed values, compare the estimated uncompressed
+values. An omitted position retains its Base value.
+
+A Dynamic assignment replaces the entire logical document. Checkpoint and
+compaction encode its sparse values with the same file-local Variant
+writer as Base. Each occurrence has one authoritative
+payload in a typed leaf or residual. Each file selects its own paths within
+the layout and workspace budgets. Readers use its footer to distinguish
+shredded values from older binary Variant values. Consolidation, rebase
+and absorption reconstruct logical documents. Deletion trimming reads only
+positions. A Dynamic assignment invalidates file-wide path pruning bounds.
+
+For Fixed values, compare the estimated uncompressed
 buffers including validity and positions. For a block of `n` rows with
 `d` changes, promote when `P(d) + V(d) + 2d >= P(n) + V(n)`. Here `P`
 is the Arrow payload size and `V` is the nullable validity bitmap size.

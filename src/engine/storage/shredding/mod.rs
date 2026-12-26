@@ -54,8 +54,11 @@ fn part<'a>(array: &'a StructArray, name: &str) -> Result<&'a ArrayRef, Error> {
         .ok_or_else(|| invalid(format!("missing shredded field {name}")))
 }
 
-/// Transient bytes per row and selected path for shredding builders, masks and offsets.
-const PATH_ROW_BYTES: u64 = 128;
+/// Allow two live builders with a 16-byte scalar or view, residual
+/// offset, masks and alignment, including growth to the next capacity.
+const PATH_ROW_BYTES: u64 = 2 * 2 * (16 + 4 + 4);
+/// Gathered replacements retain the existing read-side workspace envelope.
+const REPLACEMENT_ROW_BYTES: usize = 128;
 /// Path-survey allowance for one encoding attempt (unchanged from the old fixed 16 MiB).
 const SURVEY_BYTES: u64 = 16 << 20;
 
@@ -208,7 +211,7 @@ pub(crate) fn replacement_workspace(values: &ArrayRef, physical: &DataType) -> u
             values
                 .len()
                 .saturating_mul(paths(physical))
-                .saturating_mul(PATH_ROW_BYTES as usize),
+                .saturating_mul(REPLACEMENT_ROW_BYTES),
         )
         .saturating_add(physical.size().saturating_mul(4))
 }

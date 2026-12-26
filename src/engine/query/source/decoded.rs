@@ -10,8 +10,8 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::stream;
 use tokio::sync::OnceCell;
-use vortex::array::expr::{Expression, col, pack};
 use vortex::dtype::Nullability;
+use vortex::expr::{Expression, col, pack};
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use super::{BaseScan, FileScan, ScanOptions, sizing};
@@ -22,6 +22,7 @@ use crate::query::cache::columns::{BorrowedColumn, ColumnCache, ColumnKey};
 use crate::query::cache::observation::ColumnPhase;
 use crate::query::cache::strings;
 use crate::query::dynamic::extract::{self, ColumnExtraction};
+use crate::query::dynamic::projection::variant_physical_type;
 use crate::query::error::{from_datafusion, from_vortex, to_datafusion};
 use crate::query::memory;
 use crate::query::snapshot::{BLOCK_ROWS, BlockVisibility};
@@ -55,36 +56,13 @@ enum Materialization {
     Path(Arc<Field>, extract::VirtualDynamicColumn),
 }
 
-// Variant kernels consume offset-backed wire bytes. Internal shredded fields
-// do not use DataFusion view kernels; standalone string slots still do.
-fn variant_physical_type(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::BinaryView => DataType::Binary,
-        DataType::Utf8View => DataType::Utf8,
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|field| {
-                    Arc::new(
-                        field
-                            .as_ref()
-                            .clone()
-                            .with_data_type(variant_physical_type(field.data_type())),
-                    )
-                })
-                .collect(),
-        ),
-        _ => data_type.clone(),
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn variant_export_uses_compact_children_within_fill_budget() {
     use arrow_array::{BinaryViewArray, StringViewArray, StructArray};
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
     use vortex::session::VortexSession;
 
     let binary: ArrayRef = Arc::new(BinaryViewArray::from_iter(
@@ -113,23 +91,35 @@ fn variant_export_uses_compact_children_within_fill_budget() {
     let session = VortexSession::default();
     let encoded = session.arrow().from_arrow_array(input, true).unwrap();
     let mut ctx = session.create_execution_ctx();
-    let bytes = sizing::payload(&encoded, &target, &session, &mut ctx)
+    let bytes = sizing::payload(&encoded, &target, &mut ctx)
         .unwrap()
         .unwrap();
     let reservation = WINDOW * 96 + 1024 + bytes * 4;
-    let output = session
-        .arrow()
-        .execute_arrow(
-            encoded,
-            Some(&Field::new("v", target.clone(), true)),
-            &mut ctx,
-        )
+    let output = encoded
+        .execute_arrow(Some(&Field::new("v", target.clone(), true)), &mut ctx)
         .unwrap();
     assert_eq!(output.data_type(), &target);
     assert!(output.get_array_memory_size() <= reservation);
 }
 
 impl FieldRead {
+    fn extraction(&self) -> Option<&extract::VirtualDynamicColumn> {
+        match &self.materialization {
+            Materialization::Partial(v) | Materialization::Path(_, v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn cached(&self) -> std::borrow::Cow<'_, Self> {
+        if let Some(spec) = self.extraction() {
+            let mut read = self.clone();
+            read.resolve_path(spec);
+            std::borrow::Cow::Owned(read)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     fn fixed(&self, file: &FileScan) -> bool {
         file.visibility
             .file()
@@ -207,10 +197,7 @@ impl BaseScan {
                                 [
                                     (
                                         "metadata",
-                                        vortex::array::expr::get_item(
-                                            "metadata",
-                                            col(name.as_str()),
-                                        ),
+                                        vortex::expr::get_item("metadata", col(name.as_str())),
                                     ),
                                     ("leaf", extract::vortex_leaf_expr(name, &spec.field_names)),
                                 ],
@@ -230,11 +217,28 @@ impl BaseScan {
                                 Materialization::Partial(spec.clone()),
                             )
                         }
-                        ColumnExtraction::Unshredded => (
-                            col(name.as_str()),
-                            stored_type.clone(),
-                            Materialization::Path(declared.clone(), spec.clone()),
-                        ),
+                        ColumnExtraction::Unshredded => {
+                            let (expr, dtype) = if let Some(expr) =
+                                crate::query::dynamic::projection::Paths::residual(actual, [spec])
+                            {
+                                let dtype = expr
+                                    .return_dtype(footer.footer.dtype())
+                                    .map_err(from_vortex)?;
+                                let field = self
+                                    .schemas
+                                    .arrow
+                                    .to_arrow_field(name, &dtype)
+                                    .map_err(from_vortex)?;
+                                (expr, field.data_type().clone())
+                            } else {
+                                (col(name.as_str()), stored_type.clone())
+                            };
+                            (
+                                expr,
+                                dtype,
+                                Materialization::Path(declared.clone(), spec.clone()),
+                            )
+                        }
                     }
                 }
             };
@@ -252,10 +256,11 @@ impl BaseScan {
                 physical = DataType::Utf8View;
             }
             let mut key = keys[index].clone();
-            key.target = physical.clone();
-            if matches!(materialization, Materialization::Path(..)) {
-                key.path.clear();
-                key.nested.clear();
+            if !matches!(
+                materialization,
+                Materialization::Path(..) | Materialization::Partial(_)
+            ) {
+                key.target = physical.clone();
             }
             reads.push(FieldRead {
                 expr,
@@ -303,9 +308,7 @@ impl BaseScan {
         for slot in &slots[output_slots.len()..] {
             fields.push(match slot {
                 ProjectionSlot::Real(index) => options.stored.field(*index).clone().into(),
-                ProjectionSlot::Virtual(spec) => {
-                    Arc::new(Field::new(&spec.name, spec.target_type.clone(), true))
-                }
+                ProjectionSlot::Virtual(spec) => Arc::new(spec.field()),
             });
         }
         let refs = file.visibility.file().patches();
@@ -763,7 +766,7 @@ impl BaseScan {
                 column.output(
                     r.start,
                     &selected,
-                    cursor.cached_read(i),
+                    &cursor.cached_read(i).cached(),
                     field.data_type(),
                     work,
                     &self.cache,
@@ -798,7 +801,7 @@ impl BaseScan {
             let value = if let Some(column) = &columns.columns[i] {
                 materialize::all(
                     column.slice(rows.clone()),
-                    cursor.cached_read(i),
+                    &cursor.cached_read(i).cached(),
                     charge,
                     &self.cache,
                     ColumnPhase::Predicate,

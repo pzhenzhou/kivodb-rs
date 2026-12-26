@@ -100,7 +100,11 @@ impl BaseScan {
             };
             let sparse = field.key.sparse.is_some();
             match read {
-                ColumnRead::Ready(value) => values[i] = Some(value),
+                ColumnRead::Ready(value) => {
+                    #[cfg(test)]
+                    self.cache.observations().column_hit();
+                    values[i] = Some(value);
+                }
                 ColumnRead::Wait(wait) if sparse => resolved_waits.push((i, wait)),
                 ColumnRead::Wait(wait) => waits.push((i, wait)),
                 ColumnRead::Fill(owner) if sparse => {
@@ -243,7 +247,11 @@ impl BaseScan {
                 .cache
                 .acquire_shared(key.clone(), self.reads.registration.memory())
             {
-                Ok(Some(ColumnRead::Ready(column))) => ready[*slot] = Some(column),
+                Ok(Some(ColumnRead::Ready(column))) => {
+                    #[cfg(test)]
+                    self.cache.observations().column_hit();
+                    ready[*slot] = Some(column);
+                }
                 Ok(Some(ColumnRead::Wait(wait))) => waits.push((*slot, wait)),
                 Ok(Some(ColumnRead::Fill(owner))) => owners.push((*slot, owner, field.clone())),
                 Ok(None) | Err(EngineError::ResourceExhausted { .. }) => {}

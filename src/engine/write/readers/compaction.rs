@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use vortex::array::VortexSessionExecute;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::stream::SendableArrayStream;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec, VortexFile};
@@ -160,9 +160,7 @@ impl<S: MetadataObjects> VortexReadAt for Positioned<S> {
                 reader.range(&object, range, budget, deadline).await
             }
             .await
-            .map_err(|e| {
-                VortexError::External(Box::new(e), Box::new(std::backtrace::Backtrace::capture()))
-            })?;
+            .map_err(VortexError::external)?;
             let bytes = Bytes::from_owner(LeasedBytes(read, lease));
             let buffer = if alignment.is_ptr_aligned(bytes.as_ptr()) {
                 ByteBuffer::from_bytes_aligned(bytes, alignment)
@@ -398,14 +396,9 @@ impl SparseCursor {
             return Ok(None);
         };
         use arrow_array::cast::AsArray;
-        let array = self
-            .session
-            .arrow()
-            .execute_arrow(
-                batch.map_err(scan_error)?,
-                Some(&self.target),
-                &mut self.session.create_execution_ctx(),
-            )
+        let array = batch
+            .map_err(scan_error)?
+            .execute_arrow(Some(&self.target), &mut self.session.create_execution_ctx())
             .map_err(scan_error)?;
         let batch = RecordBatch::from(array.as_struct());
         let ords = batch
@@ -493,14 +486,8 @@ impl Projection {
                 .ok_or_else(|| corrupt("short compaction column"))?
                 .map_err(scan_error)?;
             let target = Field::new("", DataType::Struct(self.schema.fields().clone()), false);
-            let array = self
-                .session
-                .arrow()
-                .execute_arrow(
-                    chunk,
-                    Some(&target),
-                    &mut self.session.create_execution_ctx(),
-                )
+            let array = chunk
+                .execute_arrow(Some(&target), &mut self.session.create_execution_ctx())
                 .map_err(scan_error)?;
             if array.is_empty() {
                 return Err(corrupt("empty compaction column"));

@@ -9,9 +9,10 @@ use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::varbin::VarBinArraySlotsExt;
 use vortex::array::arrays::{Constant, Dict, Filter, FilterArray, Struct, VarBin, VarBinView};
 use vortex::array::{ArrayRef as Encoded, ExecutionCtx, IntoArray};
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt};
 use vortex::layout::arrays::shared::{Shared, SharedArrayExt};
+#[cfg(test)]
 use vortex::session::VortexSession;
 
 use crate::domain::error::EngineError;
@@ -21,7 +22,6 @@ use crate::query::error::from_vortex;
 pub(in crate::query::source) fn payload(
     array: &Encoded,
     target: &DataType,
-    session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> Result<Option<usize>, EngineError> {
     // Full-block promotion budgets already include headers and owned copies.
@@ -34,18 +34,17 @@ pub(in crate::query::source) fn payload(
     {
         return Ok(Some(size));
     }
-    measure(array, target, session, ctx, false)
+    measure(array, target, ctx, false)
 }
 
 fn measure(
     array: &Encoded,
     target: &DataType,
-    session: &VortexSession,
     ctx: &mut ExecutionCtx,
     exact: bool,
 ) -> Result<Option<usize>, EngineError> {
     if let Some(shared) = array.as_opt::<Shared>() {
-        return measure(shared.current_array_ref(), target, session, ctx, exact);
+        return measure(shared.current_array_ref(), target, ctx, exact);
     }
     match target {
         DataType::Utf8 | DataType::Utf8View | DataType::Binary | DataType::BinaryView => {
@@ -53,9 +52,9 @@ fn measure(
                 && let Some(dict) = array.as_opt::<Dict>()
                 && dict.values().len() > crate::query::snapshot::BLOCK_ROWS
             {
-                return selected_dictionary(array, session, ctx);
+                return selected_dictionary(array, ctx);
             }
-            let bytes = lengths(array, session, ctx)?.map(|(_, sum)| sum);
+            let bytes = lengths(array, ctx)?.map(|(_, sum)| sum);
             if bytes.is_none()
                 && (exact || matches!(target, DataType::Binary | DataType::BinaryView))
             {
@@ -72,7 +71,7 @@ fn measure(
             // child also needs validity, offsets or views, and an Arrow header.
             let mut bytes = array.len().div_ceil(8);
             for (child, field) in record.iter_unmasked_fields().zip(fields) {
-                let Some(size) = measure(child, field.data_type(), session, ctx, exact)? else {
+                let Some(size) = measure(child, field.data_type(), ctx, exact)? else {
                     return Ok(array.statistics().compute_uncompressed_size_in_bytes(ctx));
                 };
                 bytes = bytes
@@ -96,10 +95,9 @@ fn measure(
 pub(super) fn exact_payload(
     array: &Encoded,
     target: &DataType,
-    session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> Result<Option<usize>, EngineError> {
-    measure(array, target, session, ctx, true)
+    measure(array, target, ctx, true)
 }
 
 /// Charge the dictionary backing and the payload of the selected codes. Inspect only
@@ -107,7 +105,6 @@ pub(super) fn exact_payload(
 /// would require a reservation before its size was known.
 fn selected_dictionary(
     array: &Encoded,
-    session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> Result<Option<usize>, EngineError> {
     let dict = array.as_opt::<Dict>().expect("dictionary encoding");
@@ -117,9 +114,10 @@ fn selected_dictionary(
     if !dict.values().is_host() || array.len() > crate::query::snapshot::BLOCK_ROWS {
         return Ok(None);
     }
-    let codes = session
-        .arrow()
-        .execute_arrow(dict.codes().clone(), None, ctx)
+    let codes = dict
+        .codes()
+        .clone()
+        .execute_arrow(None, ctx)
         .map_err(from_vortex)?;
     let codes = arrow_cast::cast(&codes, &DataType::UInt64).map_err(failure::corrupt)?;
     let codes = codes
@@ -138,13 +136,9 @@ fn selected_dictionary(
     Ok(Some(bytes))
 }
 
-fn lengths(
-    array: &Encoded,
-    session: &VortexSession,
-    ctx: &mut ExecutionCtx,
-) -> Result<Option<(usize, usize)>, EngineError> {
+fn lengths(array: &Encoded, ctx: &mut ExecutionCtx) -> Result<Option<(usize, usize)>, EngineError> {
     if let Some(shared) = array.as_opt::<Shared>() {
-        return lengths(shared.current_array_ref(), session, ctx);
+        return lengths(shared.current_array_ref(), ctx);
     }
     if let Some(values) = array.as_opt::<Constant>() {
         let width = if let Some(binary) = values.scalar().as_binary_opt() {
@@ -164,14 +158,12 @@ fn lengths(
         if dict.values().len() > crate::query::snapshot::BLOCK_ROWS {
             return Ok(None);
         }
-        return Ok(
-            lengths(dict.values(), session, ctx)?.map(|(max, dictionary)| {
-                (
-                    max,
-                    dictionary.saturating_add(max.saturating_mul(array.len())),
-                )
-            }),
-        );
+        return Ok(lengths(dict.values(), ctx)?.map(|(max, dictionary)| {
+            (
+                max,
+                dictionary.saturating_add(max.saturating_mul(array.len())),
+            )
+        }));
     }
     // A sparse Vortex projection can keep its selection outside FSST.
     // Apply that same mask to numeric lengths, without expanding any strings.
@@ -190,10 +182,7 @@ fn lengths(
     } else {
         return Ok(None);
     };
-    let values = session
-        .arrow()
-        .execute_arrow(numeric, None, ctx)
-        .map_err(from_vortex)?;
+    let values = numeric.execute_arrow(None, ctx).map_err(from_vortex)?;
     let values = arrow_cast::cast(&values, &DataType::UInt64).map_err(failure::corrupt)?;
     let values = values
         .as_any()
@@ -256,7 +245,7 @@ fn encoded_utf8_lengths_bound_the_single_arrow_export() {
     )
     .into_array();
     assert_eq!(
-        exact_payload(&selected, &DataType::Utf8, &session, &mut ctx).unwrap(),
+        exact_payload(&selected, &DataType::Utf8, &mut ctx).unwrap(),
         Some(3 * text.len())
     );
     let dict = DictArray::new(
@@ -266,17 +255,12 @@ fn encoded_utf8_lengths_bound_the_single_arrow_export() {
     .into_array();
     let constant = ConstantArray::new(Scalar::from(text), 128).into_array();
     for encoded in [fsst, dict, view, plain, constant] {
-        let bound = payload(&encoded, &DataType::Utf8, &session, &mut ctx)
+        let bound = payload(&encoded, &DataType::Utf8, &mut ctx)
             .unwrap()
             .unwrap();
         assert!(bound >= 128 * text.len());
-        let arrow = session
-            .arrow()
-            .execute_arrow(
-                encoded,
-                Some(&Field::new("s", DataType::Utf8, true)),
-                &mut ctx,
-            )
+        let arrow = encoded
+            .execute_arrow(Some(&Field::new("s", DataType::Utf8, true)), &mut ctx)
             .unwrap();
         let expected: ArrayRef = Arc::new(StringArray::from(vec![text; 128]));
         assert_eq!(&arrow, &expected);
@@ -320,14 +304,11 @@ fn nested_binary_export_fits_exact_staging() {
                 false,
             );
             for (input, target) in [(&encoded, &field), (&root, &nested)] {
-                let bound = exact_payload(input, target.data_type(), &session, ctx)
+                let bound = exact_payload(input, target.data_type(), ctx)
                     .unwrap()
                     .unwrap();
                 assert!(bound >= bytes.len() * 128);
-                let exported = session
-                    .arrow()
-                    .execute_arrow(input.clone(), Some(target), ctx)
-                    .unwrap();
+                let exported = input.clone().execute_arrow(Some(target), ctx).unwrap();
                 assert!(input.len() * 96 + 1024 + 4 * bound >= exported.get_array_memory_size());
             }
         }

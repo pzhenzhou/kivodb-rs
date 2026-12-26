@@ -199,7 +199,7 @@ impl ScanDescription {
         Ok(Some(updated))
     }
 
-    // DataFusion 55.2 exposes this extraction through its deprecated public wrapper.
+    // DataFusion 56 exposes this extraction through its deprecated public wrapper.
     #[allow(deprecated)]
     pub(super) fn properties(&self, partitions: usize) -> Result<PlanProperties> {
         if self.exact.is_empty() {

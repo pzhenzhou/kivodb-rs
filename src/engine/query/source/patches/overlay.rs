@@ -8,9 +8,9 @@ use crate::domain::failure;
 use crate::query::source::{
     ArrowSessionExt, BaseScan, FileScan, FileVisibility, PreparedRows, ProjectionSlot,
     RecordBatchOptions, RecordBatchStreamAdapter, ScanOptions, SendableRecordBatchStream,
-    StreamExt, TASK_SPLITS, TaskContext, VisibleFileSource, VortexDataSource, batch_filter,
+    StreamExt, TaskContext, VisibleFileSource, VortexDataSource, batch_filter,
     build_virtual_arrow_schema, build_virtual_vortex_plan, conform, dynamic_extract,
-    from_datafusion, from_vortex, materialize_virtual_batch, to_datafusion,
+    from_datafusion, from_vortex, materialize_virtual_batch, open_adapter, to_datafusion,
 };
 
 impl FileVisibility {
@@ -178,14 +178,7 @@ impl BaseScan {
                     })?,
                     None => adapter,
                 };
-            let adapter = adapter
-                .repartitioned(TASK_SPLITS, 0, None)
-                .map_err(from_datafusion)?
-                .ok_or_else(|| EngineError::ComponentFailed {
-                    component: "query file scan",
-                    reason: "the Vortex adapter rejected its split bound".into(),
-                })?;
-            let batches = adapter.open(0, context).map_err(from_datafusion)?;
+            let batches = open_adapter(adapter.as_ref(), context, ordered)?;
             let schema = output.clone();
             #[cfg(test)]
             let history = file.visibility.schema.identity().clone();
@@ -305,14 +298,7 @@ impl BaseScan {
             }
             None => adapter,
         };
-        let adapter = adapter
-            .repartitioned(TASK_SPLITS, 0, None)
-            .map_err(from_datafusion)?
-            .ok_or_else(|| EngineError::ComponentFailed {
-                component: "query file scan",
-                reason: "the Vortex adapter rejected its split bound".into(),
-            })?;
-        let batches = adapter.open(0, context).map_err(from_datafusion)?;
+        let batches = open_adapter(adapter.as_ref(), context, ordered)?;
         let schema = output.clone();
         let output_builds = plan.output_builds;
         let visibility = file.visibility.clone();

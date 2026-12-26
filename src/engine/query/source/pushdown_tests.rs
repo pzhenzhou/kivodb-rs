@@ -101,12 +101,12 @@ fn model(batch: &RecordBatch, predicate: &Arc<dyn PhysicalExpr>, visible: &[u64]
 
 async fn scan(source: &dyn DataFusionSource) -> Vec<u64> {
     let ctx = SessionContext::new();
-    let batches: Vec<RecordBatch> = source
-        .open(0, ctx.task_ctx())
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
+    let batches: Vec<RecordBatch> =
+        crate::query::source::open_adapter(source, ctx.task_ctx(), false)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
     batches
         .iter()
         .flat_map(|batch| {
@@ -905,7 +905,7 @@ mod residual;
 
 #[tokio::test]
 async fn projected_row_index_survives_selection_ranges_splits_and_filters() {
-    use vortex::array::expr::{col, gt, lit, pack};
+    use vortex::expr::{col, gt, lit, pack};
     use vortex::layout::layouts::row_idx::row_idx;
     let session = VortexSession::default().with_handle(TokioRuntime::current());
     let batch = RecordBatch::try_from_iter([(
@@ -943,11 +943,7 @@ async fn projected_row_index_survives_selection_ranges_splits_and_filters() {
         .build()
         .await
         .unwrap();
-    let adapter = adapter
-        .repartitioned(crate::query::source::TASK_SPLITS, 0, None)
-        .unwrap()
-        .unwrap();
-    let mut actual = scan(adapter.as_ref()).await;
+    let mut actual = scan(&adapter).await;
     actual.sort_unstable();
     let expected = (8001..23000)
         .filter(|i| ![8001, 8192, 16386, 22000].contains(i))

@@ -5,11 +5,38 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use vortex::arrow::ArrowSessionExt;
+use vortex::compressor::BtrBlocksCompressor;
 use vortex::file::{WriteOptionsSessionExt, WriteStrategyBuilder, WriteSummary};
+use vortex::layout::LayoutStrategy;
+use vortex::layout::layouts::collect::CollectStrategy;
+use vortex::layout::layouts::compressed::CompressingStrategy;
+use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex::layout::layouts::table::TableStrategy;
+use vortex::layout::layouts::zoned::writer::ZonedStrategy;
 use vortex::session::VortexSession;
 
 use super::StorageError;
 use super::segment_checksum::ChecksumStrategy;
+
+/// Keep the compressed, zoned layout for a single row. Vortex 0.96 otherwise
+/// treats every leaf as a constant scalar and skips compression, so even a
+/// repeated-value list can exceed the file limit. One row needs no splitting.
+pub(super) fn write_strategy(session: &VortexSession, rows: usize) -> Arc<dyn LayoutStrategy> {
+    let child = if rows == 1 {
+        let flat = CompressingStrategy::new(
+            FlatLayoutStrategy::default(),
+            BtrBlocksCompressor::from_session(session),
+        );
+        let column = ZonedStrategy::new(flat.clone(), flat.clone(), Default::default());
+        Arc::new(TableStrategy::new(
+            Arc::new(CollectStrategy::new(flat)),
+            Arc::new(column),
+        )) as Arc<dyn LayoutStrategy>
+    } else {
+        WriteStrategyBuilder::from_session(session).build()
+    };
+    Arc::new(ChecksumStrategy::new(child))
+}
 
 /// Physical shape of one input batch. Admission compares it with configured
 /// caps; it is not a quota or a process RSS estimate.
@@ -191,9 +218,7 @@ pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
             "kivodb.arrow-schema/1",
             vortex::buffer::ByteBuffer::from(metadata),
         )
-        .with_strategy(Arc::new(ChecksumStrategy::new(
-            WriteStrategyBuilder::from_session(session).build(),
-        )))
+        .with_strategy(write_strategy(session, array.len()))
         .write(&mut draining, array.to_array_stream())
         .await;
     // Every sink failure is deferred until Vortex has awaited its layout task.
@@ -257,4 +282,17 @@ impl<W: vortex::io::VortexWrite> vortex::io::VortexWrite for DrainSink<'_, W> {
         }
         Ok(())
     }
+}
+
+/// Measure a candidate before the file writer applies its layout budget.
+#[cfg(test)]
+pub(crate) async fn candidate_bytes(
+    session: &VortexSession,
+    batch: RecordBatch,
+    logical: arrow_schema::SchemaRef,
+    footer_bytes: u64,
+) -> Result<Vec<u8>, StorageError> {
+    let mut bytes = Vec::new();
+    encode_bounded(session, batch, logical, &mut bytes, footer_bytes).await?;
+    Ok(bytes)
 }

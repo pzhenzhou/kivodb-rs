@@ -173,7 +173,7 @@ pub(crate) fn stored_page(
             )
         ) {
         let mut metadata = schema.metadata().clone();
-        metadata.insert("kivodb.format".into(), version.unwrap().into());
+        metadata.insert("kivodb.format", version.unwrap());
         let fields = schema
             .fields()
             .iter()

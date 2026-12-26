@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::execution::memory_pool::MemoryReservation;
-use vortex::array::expr::Expression;
+use vortex::expr::Expression;
 use vortex::layout::LayoutRef;
 use vortex::mask::Mask;
 
@@ -97,7 +97,7 @@ impl BaseScan {
         }
         if let Some(expr) = path {
             // StructReader only delegates single-field expressions.
-            for part in vortex::array::expr::forms::conjuncts(&expr) {
+            for part in vortex::expr::forms::conjuncts(&expr) {
                 self.exclude(&table, &part, rows, &source, &mut excluded)
                     .await;
             }

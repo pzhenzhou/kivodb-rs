@@ -3,18 +3,17 @@ use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Metadata, Schema, SchemaRef, TimeUnit};
 use vortex::array::VortexSessionExecute;
 use vortex::array::stream::ArrayStreamExt;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::buffer::ByteBuffer;
-use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
+use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
 use vortex::io::runtime::Handle;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::session::VortexSession;
 
-use super::segment_checksum::{self, ChecksumStrategy};
-use super::{StorageError, bound, corrupt, invalid};
+use super::{StorageError, bound, corrupt, data_write, invalid, segment_checksum};
 use crate::common::config::StorageLimits;
 
 const SCHEMA_KEY: &str = "kivodb.arrow-schema/1";
@@ -57,9 +56,7 @@ impl VortexCodec {
             .session
             .write_options()
             .with_metadata_segment(SCHEMA_KEY, ByteBuffer::from(metadata))
-            .with_strategy(Arc::new(ChecksumStrategy::new(
-                WriteStrategyBuilder::from_session(&self.session).build(),
-            )))
+            .with_strategy(data_write::write_strategy(&self.session, array.len()))
             .write(&mut sink, array.to_array_stream())
             .await;
         if sink.exceeded {
@@ -133,14 +130,8 @@ impl VortexCodec {
         // Export the plain storage struct; the batch below attaches the
         // pinned schema, including the Variant extension, without a copy.
         let target = Field::new("", DataType::Struct(storage.fields().clone()), false);
-        let arrow = self
-            .session
-            .arrow()
-            .execute_arrow(
-                array,
-                Some(&target),
-                &mut self.session.create_execution_ctx(),
-            )
+        let arrow = array
+            .execute_arrow(Some(&target), &mut self.session.create_execution_ctx())
             .map_err(corrupt)?;
         let root = arrow
             .as_any()
@@ -265,7 +256,7 @@ fn validate_field(
 }
 
 fn count_metadata(
-    metadata: &std::collections::HashMap<String, String>,
+    metadata: &Metadata,
     bytes: &mut usize,
     limits: &StorageLimits,
 ) -> Result<(), StorageError> {

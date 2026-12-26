@@ -8,7 +8,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
-use vortex::array::expr::Expression;
+use vortex::expr::Expression;
 
 pub(super) use self::prune::BloomReader;
 use self::prune::ZonemapStatistics;

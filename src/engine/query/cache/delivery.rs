@@ -84,7 +84,7 @@ impl ReadCache {
         &self,
         range: CachedRange<'_>,
         reads: &QueryReads,
-        fetch: impl Fn(Instant) -> F,
+        mut fetch: impl FnMut(Instant) -> F,
         mut decode: impl FnMut(&ByteBuffer, BytesSource) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         let CachedRange {
@@ -260,15 +260,28 @@ impl vortex::io::VortexReadAt for CopyingReadAt {
 /// Installed on the initial open only. A refused reservation just loses a hint.
 pub(in crate::query) struct InitialSegments {
     buffers: Mutex<Vec<(SegmentId, ByteBuffer)>>,
+    detach: bool,
     charge: MemoryReservation,
 }
 
 impl InitialSegments {
-    pub(in crate::query) fn new(charge: MemoryReservation) -> Self {
+    pub(in crate::query) fn new(charge: MemoryReservation, detach: bool) -> Self {
         Self {
+            detach,
             buffers: Mutex::default(),
             charge,
         }
+    }
+
+    pub(super) fn requested(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
+        let mut buffers = self
+            .buffers
+            .lock()
+            .map_err(|_| vortex_err!("initial segments poisoned"))?;
+        Ok(buffers
+            .iter()
+            .position(|(key, _)| *key == id)
+            .map(|i| buffers.swap_remove(i).1))
     }
 
     fn take(&self) -> VortexResult<Vec<(SegmentId, ByteBuffer)>> {
@@ -339,6 +352,12 @@ impl SegmentCache for InitialSegments {
                 .try_grow(buffer.len().saturating_add(256))
                 .is_ok()
             {
+                // A retained slice could pin the uncharged rest of the suffix.
+                let buffer = if self.detach {
+                    ByteBuffer::copy_from_aligned(buffer.as_slice(), buffer.alignment())
+                } else {
+                    buffer
+                };
                 self.buffers
                     .lock()
                     .map_err(|_| vortex_err!("initial segments poisoned"))?

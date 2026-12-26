@@ -27,27 +27,18 @@ pub(crate) fn variant_field(name: &str, nullable: bool) -> Field {
         .into_iter()
         .map(|child| Field::new(child, DataType::Binary, false))
         .collect();
-    Field::new(name, DataType::Struct(children), nullable).with_metadata(
-        [
-            (EXTENSION_TYPE_NAME_KEY.to_owned(), EXTENSION.to_owned()),
-            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
-            (
-                "kivodb.variant_encoding".to_owned(),
-                "parquet.variant/1".to_owned(),
-            ),
-        ]
-        .into(),
-    )
+    Field::new(name, DataType::Struct(children), nullable).with_metadata([
+        (EXTENSION_TYPE_NAME_KEY, EXTENSION),
+        (EXTENSION_TYPE_METADATA_KEY, ""),
+        ("kivodb.variant_encoding", "parquet.variant/1"),
+    ])
 }
 
 /// The schema that Vortex receives for a pinned Arrow schema.
 ///
-/// Vortex stores a field with the Variant extension as `DType::Variant`, and
-/// Vortex 0.90 cannot export that type to Arrow once a column spans more than
-/// one row block. This mapping removes the extension keys, so Vortex stores
-/// the same `metadata` and `value` bytes as a plain struct. The pinned schema,
-/// kept in the file metadata, still carries the extension; readers attach it
-/// again by building their batch with that schema.
+/// Removing the extension keys preserves the plain struct layout used by
+/// existing files. Vortex would otherwise import the field as `DType::Variant`.
+/// Readers restore the extension from the pinned schema in the file metadata.
 pub(crate) fn storage_schema(schema: &Schema) -> Schema {
     let fields: Fields = schema.fields().iter().map(|f| storage_field(f)).collect();
     Schema::new_with_metadata(fields, schema.metadata().clone())

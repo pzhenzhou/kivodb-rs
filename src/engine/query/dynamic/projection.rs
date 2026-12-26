@@ -1,16 +1,40 @@
 //! Narrow a file-local Dynamic object to the union of paths used by a query.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use parquet_variant::{VariantPathElement, WritableMetadataBuilder};
-use vortex::array::expr::{Expression, col, get_item, lit, pack};
 use vortex::array::scalar::Scalar;
 use vortex::dtype::{DType, Nullability};
+use vortex::expr::{Expression, col, get_item, lit, pack};
 
 use crate::query::snapshot::FileVisibility;
 use crate::storage::shredding::statistics;
+
+// Variant kernels consume offset-backed wire bytes. Internal shredded fields
+// do not use DataFusion view kernels; standalone string slots still do.
+pub(in crate::query) fn variant_physical_type(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::BinaryView => DataType::Binary,
+        DataType::Utf8View => DataType::Utf8,
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|field| {
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(variant_physical_type(field.data_type())),
+                    )
+                })
+                .collect(),
+        ),
+        _ => data_type.clone(),
+    }
+}
 
 #[derive(Debug, Default)]
 pub(in crate::query) struct Paths {
@@ -20,6 +44,34 @@ pub(in crate::query) struct Paths {
 }
 
 impl Paths {
+    /// Project an object union from this file's layout. A missing child
+    /// lives in the residual of its nearest shredded ancestor.
+    pub(in crate::query) fn residual<'a>(
+        field: &Field,
+        specs: impl IntoIterator<Item = &'a super::extract::VirtualDynamicColumn>,
+    ) -> Option<Expression> {
+        let mut paths = Self::default();
+        for spec in specs {
+            if spec.field_names.is_empty() {
+                continue;
+            }
+            let mut at = &mut paths;
+            for name in &spec.field_names {
+                at = at.children.entry(name.clone()).or_default();
+            }
+            at.whole = true;
+        }
+        let root = col(field.name().as_str());
+        let mut fields = paths.node(
+            field,
+            root.clone(),
+            false,
+            &mut WritableMetadataBuilder::default(),
+        )?;
+        fields.insert(0, ("metadata".into(), get_item("metadata", root)));
+        Some(pack(fields, Nullability::NonNullable))
+    }
+
     pub(in crate::query) fn collect(
         plan: &LogicalPlan,
         name: &str,
@@ -41,7 +93,8 @@ impl Paths {
                                 VariantPathElement::Field { name } => {
                                     at = at.children.entry(name.to_string()).or_default()
                                 }
-                                VariantPathElement::Index { .. } => {
+                                VariantPathElement::Index { .. }
+                                | VariantPathElement::ListElement => {
                                     at.whole = true;
                                     break;
                                 }
@@ -199,7 +252,13 @@ impl Paths {
         };
         let (_, typed) = parts.find("typed_value")?;
         let typed_expr = get_item("typed_value", expr.clone());
-        let residual = if pure {
+        // If every requested child has its own node, the children's
+        // value/typed_value validity already records missing parents.
+        let children_only = pure
+            || (self.targets.is_empty()
+                && !self.whole
+                && matches!(typed.data_type(),DataType::Struct(children) if self.children.keys().all(|name|children.find(name).is_some())));
+        let residual = if children_only {
             lit(Scalar::null(DType::Binary(Nullability::Nullable)))
         } else {
             get_item("value", expr.clone())
@@ -208,7 +267,7 @@ impl Paths {
         let typed = if let DataType::Struct(children) = typed.data_type() {
             fields.push((
                 "object_present".into(),
-                if pure {
+                if children_only {
                     lit(true)
                 } else {
                     get_item("object_present", expr)

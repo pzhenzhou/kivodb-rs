@@ -91,7 +91,7 @@ impl ValidatedBatch {
                 let mut target = arrow_field(field);
                 target
                     .metadata_mut()
-                    .insert("kivodb.field_id".into(), field.id.to_string());
+                    .insert("kivodb.field_id", field.id.to_string());
                 fields.push(target);
                 columns.push(if rows.len() == self.batch.num_rows() {
                     array.clone()

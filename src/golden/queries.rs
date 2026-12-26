@@ -535,9 +535,9 @@ pub(super) fn spill() -> Vec<Case> {
         "SELECT site,try_variant_get(value,'$.status','STRING') AS status,count(*) FROM telemetry GROUP BY site,status ORDER BY site,status",
     ] {
         let mut case = Case::new("Q21", sql);
-        // External sort reserves 10 MiB for merging before accepting a batch.
+        // The final sort of the grouped rows fits at 48 MiB on DataFusion 56.
         case.req.memory_bytes = Some(if sql.contains("GROUP BY") {
-            48 << 20
+            40 << 20
         } else {
             16 << 20
         });

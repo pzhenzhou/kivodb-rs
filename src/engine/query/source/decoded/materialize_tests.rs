@@ -9,7 +9,7 @@ use arrow_array::{
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use vortex::array::expr::col;
+use vortex::expr::col;
 
 use super::super::selection::Selection;
 use super::super::{FieldRead, Materialization, sizing};
@@ -41,7 +41,7 @@ async fn path_conversion_does_not_compact_unrelated_view_payload() {
     use parquet_variant_compute::VariantArrayBuilder;
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
     use vortex::session::VortexSession;
 
     let text = "x".repeat(256 << 10);
@@ -82,13 +82,8 @@ async fn path_conversion_does_not_compact_unrelated_view_payload() {
         .arrow()
         .to_arrow_field("v", encoded.dtype())
         .unwrap();
-    let input = session
-        .arrow()
-        .execute_arrow(
-            encoded,
-            Some(&requested),
-            &mut session.create_execution_ctx(),
-        )
+    let input = encoded
+        .execute_arrow(Some(&requested), &mut session.create_execution_ctx())
         .unwrap();
     assert!(
         sizing::view_payload_bytes(&input.to_data()) >= text.len(),

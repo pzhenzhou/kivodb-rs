@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use vortex::array::expr::Expression;
+use vortex::expr::Expression;
 
 use crate::common::identity::TableHistory;
 
@@ -161,6 +161,20 @@ pub(in crate::query) async fn pause_output(history: &TableHistory) {
 pub(in crate::query) fn physical_projection(history: &TableHistory, expr: &Expression) {
     if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.physical_projections.push(expr.to_string());
+    }
+}
+
+pub(in crate::query) fn patch_projection(history: &TableHistory, schema: &arrow_schema::Schema) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.physical_projections.push(format!(
+            "patch({})",
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
     }
 }
 

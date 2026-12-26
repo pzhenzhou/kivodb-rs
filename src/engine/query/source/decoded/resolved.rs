@@ -73,7 +73,10 @@ impl BaseScan {
                 .patches()
                 .block(key.field, key.block)
                 .ok_or_else(|| failure::corrupt("missing sparse block"))?;
-            entry.insert(self.block_patch(&cursor.file, pack, key.block).await?);
+            entry.insert(
+                self.block_patch(&cursor.file, pack, key.block, &cursor.slots)
+                    .await?,
+            );
         }
         Ok(())
     }
@@ -134,13 +137,17 @@ impl BaseScan {
             };
             let base = match &cursor.slots[i] {
                 ProjectionSlot::Virtual(_) => {
-                    materialize::all(part.clone(), source, &work, &self.cache, phase)?
+                    materialize::all(part.clone(), &source.cached(), &work, &self.cache, phase)?
                 }
                 ProjectionSlot::Real(_) => part.clone(),
             };
             let range = origin + start as u64..origin + end as u64;
             let merged =
                 patch.merge(base, range.clone(), range, &cursor.slots[i], &work, layout)?;
+            let merged = match cursor.slots[i] {
+                ProjectionSlot::Virtual(_) => materialize::compact(merged)?,
+                ProjectionSlot::Real(_) => merged,
+            };
             let array = strings::private_strings(merged)?;
             if !self
                 .cache

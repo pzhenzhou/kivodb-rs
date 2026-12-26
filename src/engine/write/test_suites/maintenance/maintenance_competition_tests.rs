@@ -15,7 +15,7 @@ async fn compete(explicit: bool) {
     config.compaction.enabled = true;
     config.checkpoint.trigger_bytes = 1;
     config.checkpoint.interval = Duration::from_millis(10);
-    config.compaction.interval = Duration::from_secs(60);
+    let advancing = config.compaction.fan_in + 1;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
         .await
@@ -23,7 +23,8 @@ async fn compete(explicit: bool) {
     let table = create_table(&db, "events").await;
     let hooks = &table.inner.publication_hooks;
     let query = indexed("SELECT id, variant_to_json(value) FROM events ORDER BY id");
-    let mut keys = vec![1, 101];
+    // Adjacent files become eligible for packing without the overlap age gate.
+    let mut keys = vec![1, 2];
     hooks.arm(CheckpointPhase::Upload);
     table.put(batch(keys.clone())).await.unwrap();
     table.start_install_window();
@@ -58,7 +59,13 @@ async fn compete(explicit: bool) {
             observed = true;
             break;
         }
-        if target == p.checkpointed().csn {
+        // Keep a checkpoint due past the packing threshold. Only a drained
+        // checkpoint may yield to automatic selection.
+        if turn <= advancing {
+            assert!(target > p.checkpointed().csn);
+            assert_eq!(sample.compaction.checks, 0);
+        } else {
+            assert_eq!(target, p.checkpointed().csn);
             assert!(sample.compaction.checks > 0);
             check_rows(table.query(query.clone()).await.unwrap(), &keys).await;
             let (selection, end) = table.finish_install_window();
@@ -69,16 +76,17 @@ async fn compete(explicit: bool) {
             assert!(end.generation > selection.start.generation);
             table.start_install_window();
             rewrite = Some((target, generation));
-        } else {
-            let n = i64::from(turn + 1);
+        }
+        if turn != advancing {
+            let next = keys.last().unwrap() + 1;
+            let pair = [next, next + 1];
             let r = table
-                .put(batch(vec![n, 100 + n]))
+                .put(batch(pair.to_vec()))
                 .await
                 .unwrap()
                 .commit_point();
             table.await_indexed(r).await.unwrap();
-            keys.extend([n, 100 + n]);
-            keys.sort();
+            keys.extend(pair);
             if explicit {
                 table.request_maintenance().unwrap();
             }
@@ -90,7 +98,7 @@ async fn compete(explicit: bool) {
     }
     assert!(
         observed,
-        "no bounded selection and installation before eight ordinary checkpoints"
+        "no automatic merge and subsequent checkpoint within eight uploads"
     );
     let (window, end) = table.finish_install_window();
     if explicit {
@@ -107,7 +115,7 @@ async fn compete(explicit: bool) {
     assert!(db.close().await.unwrap().unresolved_operation.is_none());
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_checkpoints_share_turns_with_due_selection() {
+async fn ordinary_checkpoints_preempt_selection_until_drained() {
     compete(false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

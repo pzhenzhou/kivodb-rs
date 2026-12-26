@@ -324,7 +324,8 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     let (_store, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
     let now = time::Instant::now();
-    let oversized = t.try_submit_put(batch((0..8).collect())).unwrap();
+    // Exceed the group byte limit before the paused deadline can fire.
+    let oversized = t.try_submit_put(batch((0..16).collect())).unwrap();
     let guard = Instant::now();
     while oversized.completion.borrow().is_none() {
         assert!(guard.elapsed() < Duration::from_secs(10));
@@ -332,7 +333,9 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     }
     assert!(matches!(
         oversized.wait().await,
-        Err(EngineError::ResourceExhausted { .. })
+        Err(EngineError::ResourceExhausted {
+            resource: "single encoded record"
+        })
     ));
     assert_eq!(t.watermarks().unwrap().committed().csn, 0);
     assert_eq!(time::Instant::now(), now);

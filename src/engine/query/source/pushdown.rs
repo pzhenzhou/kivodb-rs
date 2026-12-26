@@ -101,7 +101,7 @@ impl Pushdown {
     pub(in crate::query) fn path_filter(
         &self,
         visibility: &FileVisibility,
-    ) -> Option<vortex::array::expr::Expression> {
+    ) -> Option<vortex::expr::Expression> {
         let predicate = self.dynamic_predicate.as_ref()?;
         if visibility.schema.fields().iter().any(|f| {
             f.logical_type == crate::common::schema::LogicalType::Dynamic

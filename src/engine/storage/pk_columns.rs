@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field};
+use vortex::array::VortexSessionExecute;
 use vortex::array::dtype::{DType, Nullability};
-use vortex::array::expr::BoundExpression;
 use vortex::array::stream::ArrayStreamExt;
-use vortex::array::{VortexSessionExecute, expr};
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::ByteBuffer;
+use vortex::expr;
+use vortex::expr::BoundExpression;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::io::runtime::tokio::TokioRuntime;
 
@@ -54,9 +55,8 @@ pub(crate) async fn decode(
         .read_all()
         .await
         .map_err(corrupt)?;
-    let arrow = session
-        .arrow()
-        .execute_arrow(array, Some(&target), &mut session.create_execution_ctx())
+    let arrow = array
+        .execute_arrow(Some(&target), &mut session.create_execution_ctx())
         .map_err(corrupt)?;
     let root = arrow
         .as_any()

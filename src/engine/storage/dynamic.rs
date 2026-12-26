@@ -63,9 +63,9 @@ pub fn convert_dynamic(
         encode(&node, &mut budget)?
     };
     let mut metadata = field.metadata().clone();
-    metadata.insert("ARROW:extension:name".into(), EXTENSION.into());
-    metadata.insert("ARROW:extension:metadata".into(), String::new());
-    metadata.insert("kivodb.variant_encoding".into(), "parquet.variant/1".into());
+    metadata.insert("ARROW:extension:name", EXTENSION);
+    metadata.insert("ARROW:extension:metadata", "");
+    metadata.insert("kivodb.variant_encoding", "parquet.variant/1");
     let field = Field::new(
         field.name(),
         output.data_type().clone(),
@@ -246,12 +246,12 @@ fn bind<'a>(
         // External standard Variant need not carry Kivo's persisted marker.
         // An explicit incompatible marker is still an error.
         let mut metadata = field.metadata().clone();
-        metadata
-            .entry("ARROW:extension:metadata".into())
-            .or_default();
-        metadata
-            .entry("kivodb.variant_encoding".into())
-            .or_insert_with(|| "parquet.variant/1".into());
+        if !metadata.contains_key("ARROW:extension:metadata") {
+            metadata.insert("ARROW:extension:metadata", "");
+        }
+        if !metadata.contains_key("kivodb.variant_encoding") {
+            metadata.insert("kivodb.variant_encoding", "parquet.variant/1");
+        }
         validate_field(&field.clone().with_metadata(metadata), extension)?;
         return Ok(Node {
             array,
