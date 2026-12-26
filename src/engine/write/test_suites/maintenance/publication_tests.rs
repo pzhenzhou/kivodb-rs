@@ -23,6 +23,7 @@ use crate::object_store::{MetadataObjects, *};
 pub(in crate::write) enum Hold {
     Phase(CheckpointPhase),
     Switch,
+    RetireCatchUp,
 }
 impl From<CheckpointPhase> for Hold {
     fn from(phase: CheckpointPhase) -> Self {

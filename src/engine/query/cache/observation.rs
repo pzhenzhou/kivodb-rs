@@ -27,7 +27,8 @@ pub(in crate::query) struct CacheWork {
     block_regroups: AtomicU64,
     packed_scans: AtomicU64,
     packed_rows: AtomicU64,
-    column_fills: AtomicU64,
+    physical_column_fills: AtomicU64,
+    resolved_column_fills: AtomicU64,
     column_joins: AtomicU64,
     fill_rows: [AtomicU64; 3],
     fill_us: [AtomicU64; 3],
@@ -67,15 +68,21 @@ impl CacheWork {
         &self,
         phase: ColumnPhase,
         keys: usize,
-        fills: usize,
+        physical: usize,
+        resolved: usize,
         joins: usize,
     ) {
         if matches!(phase, ColumnPhase::Predicate) {
             self.predicate_acquisitions
                 .fetch_add(keys as u64, Ordering::Relaxed);
         }
-        if fills != 0 {
-            self.column_fills.fetch_add(fills as u64, Ordering::Relaxed);
+        if physical != 0 {
+            self.physical_column_fills
+                .fetch_add(physical as u64, Ordering::Relaxed);
+        }
+        if resolved != 0 {
+            self.resolved_column_fills
+                .fetch_add(resolved as u64, Ordering::Relaxed);
         }
         if joins != 0 {
             self.column_joins.fetch_add(joins as u64, Ordering::Relaxed);
@@ -140,13 +147,17 @@ impl CacheWork {
 
     pub(in crate::query) fn sample(&self) -> CacheWorkSample {
         let load = |values: &[AtomicU64; 3]| array::from_fn(|i| values[i].load(Ordering::Relaxed));
+        let physical_column_fills = self.physical_column_fills.load(Ordering::Relaxed);
+        let resolved_column_fills = self.resolved_column_fills.load(Ordering::Relaxed);
         CacheWorkSample {
             predicate_acquisitions: self.predicate_acquisitions.load(Ordering::Relaxed),
             skipped_blocks: self.skipped_blocks.load(Ordering::Relaxed),
             block_regroups: self.block_regroups.load(Ordering::Relaxed),
             packed_scans: self.packed_scans.load(Ordering::Relaxed),
             packed_rows: self.packed_rows.load(Ordering::Relaxed),
-            column_fills: self.column_fills.load(Ordering::Relaxed),
+            column_fills: physical_column_fills.wrapping_add(resolved_column_fills),
+            physical_column_fills,
+            resolved_column_fills,
             column_joins: self.column_joins.load(Ordering::Relaxed),
             fill_rows: load(&self.fill_rows),
             fill_us: load(&self.fill_us),

@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use super::request::Visibility;
 #[cfg(test)]
 use super::sample::ReadSample;
-use super::sample::{ErrorClass, QueryMetrics};
+use super::sample::{ErrorClass, QueryMetrics, ScanInput};
 use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::read::ReadCancellation;
@@ -420,8 +420,8 @@ impl Registration {
         self.metrics.scan_bytes(bytes);
     }
 
-    pub(crate) fn record_scan_open(&self) {
-        self.metrics.scan_open();
+    pub(super) fn record_scan_open(&self, input: ScanInput) {
+        self.metrics.scan_open(input);
     }
 
     pub(crate) fn record_scan_segment_request(&self) {

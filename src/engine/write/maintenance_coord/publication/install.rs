@@ -2,6 +2,7 @@
 use std::future::Future;
 use std::mem;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::time::Instant;
 
@@ -11,12 +12,10 @@ use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::write::checkpoint_state::InstallMode;
 use crate::write::failed;
+use crate::write::lanes::{IndexState, PauseKind};
 use crate::write::table_core::{Table, compaction_update, mark_service_failed};
 
-pub(super) fn owns_parent(
-    index: &crate::write::lanes::IndexState,
-    pending: &PendingPublication,
-) -> bool {
+pub(super) fn owns_parent(index: &IndexState, pending: &PendingPublication) -> bool {
     let view = &index.view;
     let original = &pending.original.current;
     view.base.as_ref() == Some(&original.manifest)
@@ -151,7 +150,7 @@ pub(super) async fn switch(
                             index.indexed_raw_bytes.saturating_sub(checkpoint_bytes);
                         index.anchor_rows = remaining_rows;
                     }
-                    released = index.release_pause();
+                    released = release_pause(table, index);
                 }
                 mem::replace(&mut index.view, prepared.clone())
             },
@@ -236,13 +235,28 @@ pub(super) async fn switch(
     }))
 }
 
+/// Consume each pause once under the publication lock. Only physical rewrites
+/// contribute to the compaction lifecycle after the lock is released.
+fn release_pause(table: &Table, index: &mut IndexState) -> Option<Duration> {
+    let pause = index.pause.take()?;
+    let elapsed = pause.started_at.elapsed();
+    match pause.kind {
+        PauseKind::AdvancingPriority => {
+            table.checkpoint_timings.record_advancing_pause(elapsed);
+            None
+        }
+        PauseKind::PhysicalRewrite => Some(elapsed),
+        PauseKind::LegacySameC => None,
+    }
+}
+
 pub(super) fn unpause(table: &Arc<Table>, pause: &str) {
     let released = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if p.index.pause.as_ref().map(|owner| owner.id.as_str()) != Some(pause) {
             return;
         }
-        p.index.release_pause()
+        release_pause(table, &mut p.index)
     };
     table.service.index_lane.request(table);
     if let Some(elapsed) = released

@@ -1,11 +1,13 @@
 //! Private endpoint reduction. A retry never changes the source of a partial revision.
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 
 use super::{Table, failed};
 use crate::checkpoint::corrupt;
+use crate::common::metrics::ElapsedMicros;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
@@ -23,20 +25,28 @@ pub(super) fn deadline() -> EngineError {
     }
 }
 
+pub(super) struct Endpoint<'a> {
+    pub view: &'a Arc<ReadView>,
+    pub priority: bool,
+}
+
+/// Keep partial work for retry. Return the completed owner to the service
+/// so retirement cannot hold up the equal-Q switch.
 pub(super) async fn advance(
-    table: &Table,
+    table: &Arc<Table>,
     state: &mut CatchUp,
-    endpoint: Arc<ReadView>,
+    target: Endpoint<'_>,
     snapshot: &Arc<DirectorySnapshot>,
     workspace: &Arc<Loan>,
     until: Instant,
     progress: &mut LocalProgress,
-) -> Result<(), EngineError> {
+) -> Result<Option<InProgress>, EngineError> {
+    let endpoint = target.view;
     if state.completed_h > endpoint.indexed_csn() {
         return Err(corrupt("regressing Q"));
     }
     if state.completed_h == endpoint.indexed_csn() {
-        return Ok(());
+        return Ok(None);
     }
     if state.work.is_none() {
         state.work = Some(InProgress {
@@ -47,7 +57,7 @@ pub(super) async fn advance(
                 completed_rev: state.completed_h,
                 ..Default::default()
             },
-            source: endpoint,
+            source: endpoint.clone(),
         });
     }
     let budget = indexing::lookup_budget(table)?;
@@ -66,6 +76,9 @@ pub(super) async fn advance(
                 .lock()
                 .map_err(|_| failed())?
                 .record_local(progress.sample(Some(state)));
+            let lookup = target
+                .priority
+                .then(|| ElapsedMicros::start(&table.checkpoint_timings.priority_lookup_us));
             let results = indexing::resolve_base_for_handoff(
                 table,
                 snapshot.clone(),
@@ -74,6 +87,7 @@ pub(super) async fn advance(
                 until.into_std(),
             )
             .await?;
+            drop(lookup);
             let roots = Arc::get_mut(&mut state.roots).ok_or_else(failed)?;
             roots.begin_coverage(snapshot, roots.has_no_winners());
             let mut masks = 0;
@@ -98,7 +112,18 @@ pub(super) async fn advance(
     let def = table.definition.clone();
     let limit = table.service.config.write.index_workspace_bytes;
     let mut roots = state.roots.as_ref().clone();
+    let queued = target
+        .priority
+        .then(|| (table.clone(), std::time::Instant::now()));
     state.roots = super::on_cpu(table, move || {
+        let _timer = queued.as_ref().map(|(owner, start)| {
+            let timings = &owner.checkpoint_timings;
+            timings.priority_cpu_queue_us.fetch_add(
+                u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            ElapsedMicros::start(&timings.priority_rebind_us)
+        });
         roots.rebind(
             &def,
             &dirs,
@@ -112,8 +137,7 @@ pub(super) async fn advance(
     .await??;
     let done = state.work.take().ok_or_else(failed)?;
     state.completed_h = done.source.indexed_csn();
-    super::release_roots(table, done).await;
-    Ok(())
+    Ok(Some(done))
 }
 
 /// The end cursor is tentative until every predecessor mask succeeds.

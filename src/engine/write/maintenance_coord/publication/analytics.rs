@@ -21,6 +21,7 @@ use crate::resources::{Claim, Lease, Loan, Retained};
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::visibility::ReadView;
 use crate::write::checkpoint_state::{CatchUp, InstallMode, Step, UploadEvent, remote_error};
+use crate::write::lanes::{IndexPause, PauseKind};
 use crate::write::proposal::{Proposal, ProposalMode};
 use crate::write::table_core::Table;
 use crate::write::{failed, indexing};
@@ -355,8 +356,12 @@ pub(super) async fn start_analytics(
                     .publication_hooks
                     .pause_acquisitions
                     .fetch_add(1, Ordering::Relaxed);
-                publication.index.pause = Some(crate::write::lanes::IndexPause {
-                    physical_rewrite,
+                publication.index.pause = Some(IndexPause {
+                    kind: if physical_rewrite {
+                        PauseKind::PhysicalRewrite
+                    } else {
+                        PauseKind::LegacySameC
+                    },
                     started_at: std::time::Instant::now(),
                     id: pause.clone(),
                 });

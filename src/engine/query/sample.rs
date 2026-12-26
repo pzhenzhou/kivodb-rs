@@ -39,6 +39,11 @@ impl ErrorClass {
     }
 }
 
+pub(super) enum ScanInput {
+    Base,
+    Patch,
+}
+
 /// Recorders of one table. A query records once, when its registration ends.
 #[derive(Debug, Default)]
 pub(crate) struct QueryMetrics {
@@ -57,7 +62,8 @@ pub(crate) struct QueryMetrics {
     scan_footer_inits: AtomicU64,
     scan_files: AtomicU64,
     scan_bytes: AtomicU64,
-    scan_opens: AtomicU64,
+    scan_base_opens: AtomicU64,
+    scan_patch_opens: AtomicU64,
     scan_segment_requests: AtomicU64,
     tail_chunks: AtomicU64,
     tail_stage1_survivor_rows: AtomicU64,
@@ -125,8 +131,12 @@ impl QueryMetrics {
         self.scan_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(crate) fn scan_open(&self) {
-        self.scan_opens.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn scan_open(&self, input: ScanInput) {
+        let counter = match input {
+            ScanInput::Base => &self.scan_base_opens,
+            ScanInput::Patch => &self.scan_patch_opens,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn scan_segment_request(&self) {
@@ -176,6 +186,8 @@ impl QueryMetrics {
     pub(crate) fn sample(&self) -> ReadSample {
         let errors: [u64; ErrorClass::COUNT] =
             array::from_fn(|class| self.errors[class].load(Ordering::Relaxed));
+        let scan_base_opens = self.scan_base_opens.load(Ordering::Relaxed);
+        let scan_patch_opens = self.scan_patch_opens.load(Ordering::Relaxed);
         ReadSample {
             cpu_turn_ns: self.cpu_turn_ns.load(Ordering::Relaxed),
             cpu_slot_wait_ns: self.cpu_slot_wait_ns.load(Ordering::Relaxed),
@@ -190,7 +202,9 @@ impl QueryMetrics {
             scan_footer_inits: self.scan_footer_inits.load(Ordering::Relaxed),
             scan_files: self.scan_files.load(Ordering::Relaxed),
             scan_bytes: self.scan_bytes.load(Ordering::Relaxed),
-            scan_opens: self.scan_opens.load(Ordering::Relaxed),
+            scan_opens: scan_base_opens.wrapping_add(scan_patch_opens),
+            scan_base_opens,
+            scan_patch_opens,
             scan_segment_requests: self.scan_segment_requests.load(Ordering::Relaxed),
             scan_crc_bytes: crate::storage::segment_checksum::crc_bytes(),
             tail_chunks: self.tail_chunks.load(Ordering::Relaxed),
@@ -245,6 +259,10 @@ pub struct ReadSample {
     pub scan_bytes: u64,
     /// Object open attempts, including repeated Base and patch opens.
     pub scan_opens: u64,
+    /// Open attempts on Base data objects.
+    pub scan_base_opens: u64,
+    /// Open attempts on dense and sparse patch objects.
+    pub scan_patch_opens: u64,
     /// Number of segment requests processed by `FileSegments::request`.
     pub scan_segment_requests: u64,
     /// Process-wide segment bytes verified by `VerifyingSource` CRC32C checks.
@@ -337,6 +355,10 @@ pub struct CacheWorkSample {
     pub packed_scans: u64,
     pub packed_rows: u64,
     pub column_fills: u64,
+    /// Elected owners of clean or dense replacement columns.
+    pub physical_column_fills: u64,
+    /// Elected owners of sparse resolutions, excluding clean dependencies.
+    pub resolved_column_fills: u64,
     pub column_joins: u64,
     pub fill_rows: [u64; 3],
     pub fill_us: [u64; 3],

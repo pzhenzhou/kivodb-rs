@@ -59,6 +59,7 @@ use super::error::{from_datafusion, from_vortex, to_datafusion};
 mod executor;
 pub(super) use self::executor::QueryExecutor;
 use super::objects::{FileReader, QueryReads};
+use super::sample::ScanInput;
 use super::snapshot::{BlockVisibility, DeltaCoverage, FileVisibility, Visible, VisibleSelection};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -430,6 +431,7 @@ impl BaseScan {
         charge: Arc<MemoryReservation>,
     ) -> Result<VortexFile, EngineError> {
         self.open_object(
+            ScanInput::Base,
             file.visibility.file().data().data(),
             &file.footers.base,
             charge,
@@ -448,6 +450,7 @@ impl BaseScan {
                 let charge = MemoryConsumer::new("Fixed input segments").register(pool);
                 let opened = self
                     .open_object(
+                        ScanInput::Patch,
                         state
                             .patches()
                             .legacy(crate::format::LegacyPatch::Fixed)
@@ -466,11 +469,12 @@ impl BaseScan {
 
     async fn open_object(
         &self,
+        kind: ScanInput,
         object: &Arc<crate::format::ObjectRef>,
         input: &ObjectInput,
         charge: Arc<MemoryReservation>,
     ) -> Result<VortexFile, EngineError> {
-        self.reads.registration.record_scan_open();
+        self.reads.registration.record_scan_open(kind);
         let footer = input
             .cached
             .get_or_try_init(|| async {

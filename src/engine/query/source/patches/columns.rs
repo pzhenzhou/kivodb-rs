@@ -17,6 +17,7 @@ use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::query::sample::ScanInput;
 use crate::query::source::{
     BaseScan, FileScan, OutputBuild, SendableRecordBatchStream, VirtualDynamicColumn,
     dynamic_extract, from_datafusion, to_datafusion,
@@ -96,6 +97,7 @@ impl BaseScan {
                 let charge = MemoryConsumer::new("sparse replacements").register(pool);
                 let opened = self
                     .open_object(
+                        ScanInput::Patch,
                         state
                             .patches()
                             .legacy(crate::format::LegacyPatch::Dynamic)
@@ -226,7 +228,7 @@ impl BaseScan {
                 }
                 let charge = MemoryConsumer::new("patch segments").register(pool);
                 let opened = self
-                    .open_object(source, &state.footer, Arc::new(charge))
+                    .open_object(ScanInput::Patch, source, &state.footer, Arc::new(charge))
                     .await?;
                 if opened.row_count() != packed_rows {
                     return Err(failure::corrupt("patch object extent"));

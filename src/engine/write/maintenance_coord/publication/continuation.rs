@@ -1,7 +1,6 @@
 //! Local completion owns no remote write capability. One service task keeps
 //! the ticket and the deadline through cooperative turns and backoff.
 use std::sync::Arc;
-#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -11,9 +10,11 @@ use super::install::{Attempt, Candidate, hook, switch};
 use super::{PendingPublication, Table, anchors, block, catch_up, failed};
 use crate::api::CheckpointPhase;
 use crate::common::identity::CommitPoint;
+use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::write::checkpoint_local::LocalProgress;
-use crate::write::checkpoint_state::{CatchUp, InstallMode, LocalSample};
+use crate::write::checkpoint_state::{CatchUp, InProgress, InstallMode, LocalSample};
+use crate::write::lanes::{IndexPause, PauseKind};
 use crate::write::proposal::Bundle;
 
 pub(super) async fn release_build(table: &Table, bundle: Bundle) -> Result<(), EngineError> {
@@ -168,11 +169,40 @@ async fn run(
                 publication_id: pending.current.publication.clone(),
             });
         }
-        let result = attempt(table, pending, state.as_mut(), until, progress).await;
+        // The service owns retirement on every exit. The attempt's priority
+        // guard has already dropped, even on a lost switch or an error.
+        let mut completed = None;
+        let result = attempt(
+            table,
+            pending,
+            state.as_mut(),
+            until,
+            progress,
+            &mut completed,
+        )
+        .await;
+        if let Some(Completed { done, priority }) = completed {
+            let _timer = priority
+                .then(|| ElapsedMicros::start(&table.checkpoint_timings.priority_release_roots_us));
+            #[cfg(test)]
+            table
+                .publication_hooks
+                .at(crate::write::publication_tests::Hold::RetireCatchUp)
+                .await;
+            super::release_roots(table, done).await;
+        }
         match result {
             Ok(Attempt::Done(point)) => return Ok(point),
             Ok(Attempt::Busy) => progress.lock_yields += 1,
-            Ok(Attempt::Race) => progress.switch_races += 1,
+            Ok(Attempt::Race) => {
+                progress.switch_races += 1;
+                if state.is_some() {
+                    table
+                        .checkpoint_timings
+                        .catch_up_switch_races
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
             Err(EngineError::MaintenanceDeadline { .. }) => {}
             Err(e) if retry_io(&e) => {
                 progress.consecutive_io_failures += 1;
@@ -222,12 +252,18 @@ impl Drop for Priority<'_> {
     }
 }
 
+struct Completed {
+    done: InProgress,
+    priority: bool,
+}
+
 async fn attempt(
     table: &Arc<Table>,
     pending: &PendingPublication,
     state: Option<&mut CatchUp>,
     until: Instant,
     progress: &mut LocalProgress,
+    completed: &mut Option<Completed>,
 ) -> Result<Attempt, EngineError> {
     if !progress.directory_staged {
         hook(table, CheckpointPhase::Install).await;
@@ -280,15 +316,18 @@ async fn attempt(
         let id = pending.current.publication.as_str();
         // The initial attempt and its retry window are optimistic. If
         // another round cannot start, yield the next boundary after a loss.
-        let priority = progress.switch_races > 0
-            && (progress.switch_races > table.service.config.checkpoint.retry_attempts as u64
-                || crate::resources::Pool::new(
-                    table.service.resources.clone(),
-                    "index handoff",
-                    table.service.config.write.index_handoff_pool_bytes,
-                )
-                .available_permits()
-                    < state.handoff.amount("index handoff") as usize);
+        let retry_limit =
+            progress.switch_races > table.service.config.checkpoint.retry_attempts as u64;
+        let pool_pressure = progress.switch_races > 0
+            && !retry_limit
+            && crate::resources::Pool::new(
+                table.service.resources.clone(),
+                "index handoff",
+                table.service.config.write.index_handoff_pool_bytes,
+            )
+            .available_permits()
+                < state.handoff.amount("index handoff") as usize;
+        let priority = retry_limit || pool_pressure;
         let live = {
             let mut p = table.publication.lock().map_err(|_| failed())?;
             if priority {
@@ -300,8 +339,8 @@ async fn attempt(
                     .publication_hooks
                     .pause_acquisitions
                     .fetch_add(1, Ordering::Relaxed);
-                p.index.pause = Some(crate::write::lanes::IndexPause {
-                    physical_rewrite: false,
+                p.index.pause = Some(IndexPause {
+                    kind: PauseKind::AdvancingPriority,
                     started_at: std::time::Instant::now(),
                     id: id.to_owned(),
                 });
@@ -310,16 +349,26 @@ async fn attempt(
         };
         _priority = priority.then(|| Priority { table, id });
         let snapshot = pending.prepared.directories.as_ref().ok_or_else(failed)?;
-        catch_up::advance(
+        if priority {
+            table.checkpoint_timings.record_priority(
+                live.indexed_csn().saturating_sub(state.completed_h),
+                pool_pressure,
+            );
+        }
+        *completed = catch_up::advance(
             table,
             state,
-            live.clone(),
+            catch_up::Endpoint {
+                view: &live,
+                priority,
+            },
             snapshot,
             &workspace,
             until,
             progress,
         )
-        .await?;
+        .await?
+        .map(|done| Completed { done, priority });
         let current_q = table
             .publication
             .lock()

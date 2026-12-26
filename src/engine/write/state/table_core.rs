@@ -206,6 +206,17 @@ pub(in crate::write) struct CheckpointTimings {
     pub(in crate::write) physical_remap_us: AtomicU64,
     pub(in crate::write) current_cas_us: AtomicU64,
     pub(in crate::write) local_switch_us: AtomicU64,
+    pub(in crate::write) advancing_index_pause_count: AtomicU64,
+    pub(in crate::write) advancing_index_pause_total_us: AtomicU64,
+    pub(in crate::write) advancing_index_pause_max_us: AtomicU64,
+    pub(in crate::write) catch_up_switch_races: AtomicU64,
+    pub(in crate::write) priority_pool_pressure_count: AtomicU64,
+    pub(in crate::write) priority_delta_revisions_total: AtomicU64,
+    pub(in crate::write) priority_delta_revisions_max: AtomicU64,
+    pub(in crate::write) priority_lookup_us: AtomicU64,
+    pub(in crate::write) priority_rebind_us: AtomicU64,
+    pub(in crate::write) priority_cpu_queue_us: AtomicU64,
+    pub(in crate::write) priority_release_roots_us: AtomicU64,
     pub(in crate::write) overlay_rebase_us: AtomicU64,
     pub(in crate::write) exact_prepare_us: AtomicU64,
     pub(in crate::write) exact_shard_upload_us: AtomicU64,
@@ -217,6 +228,27 @@ pub(in crate::write) struct CheckpointTimings {
 }
 
 impl CheckpointTimings {
+    pub(in crate::write) fn record_advancing_pause(&self, elapsed: Duration) {
+        let us = duration_us(elapsed);
+        self.advancing_index_pause_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.advancing_index_pause_total_us
+            .fetch_add(us, Ordering::Relaxed);
+        self.advancing_index_pause_max_us
+            .fetch_max(us, Ordering::Relaxed);
+    }
+
+    pub(in crate::write) fn record_priority(&self, delta: u64, pool_pressure: bool) {
+        if pool_pressure {
+            self.priority_pool_pressure_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.priority_delta_revisions_total
+            .fetch_add(delta, Ordering::Relaxed);
+        self.priority_delta_revisions_max
+            .fetch_max(delta, Ordering::Relaxed);
+    }
+
     pub(in crate::write) fn publication_times(&self) -> [u64; 3] {
         [
             &self.physical_remap_us,
@@ -240,6 +272,23 @@ impl CheckpointTimings {
             Duration::from_micros(self.physical_remap_us.load(Ordering::Relaxed));
         sample.current_cas = Duration::from_micros(self.current_cas_us.load(Ordering::Relaxed));
         sample.local_switch = Duration::from_micros(self.local_switch_us.load(Ordering::Relaxed));
+        sample.advancing_index_pause_count =
+            self.advancing_index_pause_count.load(Ordering::Relaxed);
+        sample.advancing_index_pause_total_us =
+            self.advancing_index_pause_total_us.load(Ordering::Relaxed);
+        sample.advancing_index_pause_max_us =
+            self.advancing_index_pause_max_us.load(Ordering::Relaxed);
+        sample.catch_up_switch_races = self.catch_up_switch_races.load(Ordering::Relaxed);
+        sample.priority_pool_pressure_count =
+            self.priority_pool_pressure_count.load(Ordering::Relaxed);
+        sample.priority_delta_revisions_total =
+            self.priority_delta_revisions_total.load(Ordering::Relaxed);
+        sample.priority_delta_revisions_max =
+            self.priority_delta_revisions_max.load(Ordering::Relaxed);
+        sample.priority_lookup_us = self.priority_lookup_us.load(Ordering::Relaxed);
+        sample.priority_rebind_us = self.priority_rebind_us.load(Ordering::Relaxed);
+        sample.priority_cpu_queue_us = self.priority_cpu_queue_us.load(Ordering::Relaxed);
+        sample.priority_release_roots_us = self.priority_release_roots_us.load(Ordering::Relaxed);
         sample.overlay_rebase =
             Duration::from_micros(self.overlay_rebase_us.load(Ordering::Relaxed));
         sample.exact_prepare = Duration::from_micros(self.exact_prepare_us.load(Ordering::Relaxed));
