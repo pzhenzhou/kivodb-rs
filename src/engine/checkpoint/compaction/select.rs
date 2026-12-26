@@ -96,6 +96,7 @@ pub(crate) fn evaluate(
         inputs,
         files,
         test_limits(config, false),
+        config.target_rows,
         threshold,
         &fanout::scan(files, config.max_boundaries)?,
         &mut 0,
@@ -106,6 +107,7 @@ fn evaluate_set(
     inputs: Vec<Arc<Entry>>,
     files: &[Arc<Entry>],
     limits: Limits<'_>,
+    pack_rows: usize,
     threshold: usize,
     catalog: &[Segment],
     canonical_rejections: &mut u64,
@@ -172,7 +174,7 @@ fn evaluate_set(
             } else {
                 threshold.max(config.merge_base)
             }
-            || !inputs.iter().all(|f| f.packable(config))
+            || !inputs.iter().all(|f| f.packable(config, pack_rows))
             || inputs.windows(2).any(|pair| pair[0].key >= pair[1].key)
         {
             return rejected(Rejection::NoOverlap);
@@ -216,7 +218,12 @@ fn evaluate_set(
     if cuts.len() > config.max_boundaries {
         return rejected(Rejection::Boundaries);
     }
-    let estimated = match plan::estimate(&inputs, &cuts, config) {
+    let rows_per_output = if reason == Reason::SmallFiles {
+        pack_rows
+    } else {
+        config.target_rows
+    };
+    let estimated = match plan::estimate(&inputs, &cuts, config, rows_per_output) {
         Ok(outputs) => outputs,
         Err(EngineError::ResourceExhausted { .. }) => return rejected(Rejection::OutputCapacity),
         Err(error) => return Err(error),
@@ -292,6 +299,7 @@ struct SearchKey {
     input: u64,
     memory: u64,
     io: Option<(u64, usize)>,
+    pack_rows: usize,
     target: (usize, u64, usize),
 }
 
@@ -354,7 +362,9 @@ pub(crate) fn choose_for_rewrite(
     mut excluded: impl FnMut(&Candidate) -> bool,
 ) -> Result<Selection, EngineError> {
     let config = limits.config;
+    let pack_rows = catalog.pack_rows(config);
     let key = SearchKey {
+        pack_rows,
         layout: catalog.layout,
         generation: catalog.descriptors,
         quiet: limits.quiet,
@@ -420,6 +430,7 @@ pub(crate) fn choose_for_rewrite(
                 vec![file.clone()],
                 &files,
                 limits,
+                pack_rows,
                 threshold,
                 &[],
                 &mut result.canonical_rejections,
@@ -534,6 +545,7 @@ pub(crate) fn choose_for_rewrite(
             inputs,
             &files,
             limits,
+            pack_rows,
             threshold,
             &warnings,
             &mut result.canonical_rejections,

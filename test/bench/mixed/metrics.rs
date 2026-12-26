@@ -17,12 +17,22 @@ fn compaction_report_separates_pause_high_water_from_deltas() {
     let mut before = CompactionSample::default();
     before.lifecycle.index_pause_max_us = 50;
     before.lifecycle.index_pause_total_us = 70;
+    before.lifecycle.encoder_yields = 2;
+    before.lifecycle.io_budget = 5;
     let mut after = before.clone();
     after.lifecycle.index_pause_total_us += 10;
     after.lifecycle.publications += 1;
+    after.lifecycle.encoder_yields += 1;
+    after.lifecycle.io_budget += 3;
+    after.lifecycle.admission_io_budget += 2;
+    after.lifecycle.workspace_budget += 4;
     let report = compaction(&before, &after);
     assert_eq!(report["through_drain"]["publications"], 1);
     assert_eq!(report["through_drain"]["index_pause_total_us"], 10);
+    assert_eq!(report["through_drain"]["encoder_yields"], 1);
+    assert_eq!(report["through_drain"]["io_budget"], 3);
+    assert_eq!(report["through_drain"]["admission_io_budget"], 2);
+    assert_eq!(report["through_drain"]["workspace_budget"], 4);
     assert_eq!(report["index_pause_lifetime_max_us"], 50);
     assert!(report["through_drain"].get("index_pause_max_us").is_none());
 }
@@ -161,6 +171,10 @@ pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value 
             ("no_candidate".to_owned(), c.no_candidate),
             ("builds".to_owned(), c.builds),
             ("builds_completed".to_owned(), c.builds_completed),
+            ("encoder_yields".to_owned(), c.encoder_yields),
+            ("io_budget".to_owned(), c.io_budget),
+            ("admission_io_budget".to_owned(), c.admission_io_budget),
+            ("workspace_budget".to_owned(), c.workspace_budget),
             ("publications".to_owned(), c.publications),
             ("input_files".to_owned(), c.input_files),
             ("output_files".to_owned(), c.output_files),
@@ -233,6 +247,8 @@ pub fn diagnostics(
             "packed_scans": cache.packed_scans,
             "packed_rows": cache.packed_rows,
             "column_fills": cache.column_fills,
+            "physical_column_fills": cache.physical_column_fills,
+            "resolved_column_fills": cache.resolved_column_fills,
             "column_joins": cache.column_joins,
             "fill_rows": cache.fill_rows,
             "fill_us": cache.fill_us,
@@ -255,6 +271,9 @@ pub fn diagnostics(
         "scan_footer_inits": read.scan_footer_inits,
         "scan_files": read.scan_files,
         "scan_opens": read.scan_opens,
+        "scan_base_opens": read.scan_base_opens,
+        "scan_patch_opens": read.scan_patch_opens,
+        "stale_builds": table.index_sample().stale_builds,
         "i_minus_q": progress.committed().csn - progress.indexed().csn,
         "q_minus_c": progress.indexed().csn - progress.checkpointed().csn,
         "upload_attempt_bytes": {"base":base,"patch":patch,"pk_delta":delta,"pk_shard":shard,"metadata":metadata,"manifest":manifest},
@@ -263,6 +282,17 @@ pub fn diagnostics(
         "physical_remap_us": checkpoint.physical_remap.as_micros(),
         "current_cas_us": checkpoint.current_cas.as_micros(),
         "local_switch_us": checkpoint.local_switch.as_micros(),
+        "advancing_index_pause_count": checkpoint.advancing_index_pause_count,
+        "advancing_index_pause_total_us": checkpoint.advancing_index_pause_total_us,
+        "advancing_index_pause_max_us": checkpoint.advancing_index_pause_max_us,
+        "catch_up_switch_races": checkpoint.catch_up_switch_races,
+        "priority_pool_pressure_count": checkpoint.priority_pool_pressure_count,
+        "priority_delta_revisions_total": checkpoint.priority_delta_revisions_total,
+        "priority_delta_revisions_max": checkpoint.priority_delta_revisions_max,
+        "priority_lookup_us": checkpoint.priority_lookup_us,
+        "priority_rebind_us": checkpoint.priority_rebind_us,
+        "priority_cpu_queue_us": checkpoint.priority_cpu_queue_us,
+        "priority_release_roots_us": checkpoint.priority_release_roots_us,
         "overlay_rebase_us": checkpoint.overlay_rebase.as_micros(),
     }))
 }

@@ -116,7 +116,7 @@ pub(super) async fn turn(
         .run(backend.compact(input, directory, config, readers, &mut stage))
         .await;
     if update(table, |state| {
-        state.record_steps(control.counts());
+        state.record_steps(control.counts(), control.encoder_yields());
         if let Ok(bundle) = &built {
             state.record_job(&bundle.report, queue_us);
             if let Some(id) = &bundle.report.publication {
@@ -340,7 +340,7 @@ async fn requeue(
     let stats = bundle.proposal.stats();
     update(table, |state| {
         let after = control.counts();
-        state.record_steps((after.0 - before.0, after.1 - before.1));
+        state.record_steps((after.0 - before.0, after.1 - before.1), 0);
         state.catchup_elapsed(started.elapsed());
         state.record_uploads(bundle.report.publication.as_deref(), &stats);
         Ok(())

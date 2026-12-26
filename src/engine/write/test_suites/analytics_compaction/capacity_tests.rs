@@ -233,21 +233,26 @@ async fn m9_writer_limit_and_premature_flush() {
                 .unwrap();
             let result = table.request_compaction().unwrap().wait().await.unwrap();
             assert_eq!(
-                result.compaction.unwrap().output_files,
-                if full { 2 } else { 1 }
+                table.maintenance_sample().compaction.lifecycle.builds,
+                u64::from(!full)
             );
-            table.publish_checkpoint().unwrap().wait().await.unwrap();
-            table.discard_local_checkpoint().await.unwrap();
+            if full {
+                assert!(result.compaction.is_none() && result.publication.is_none());
+            } else {
+                assert_eq!(result.compaction.unwrap().output_files, 1);
+                table.publish_checkpoint().unwrap().wait().await.unwrap();
+                table.discard_local_checkpoint().await.unwrap();
+            }
             let snapshot = table.read_view().unwrap().directories().unwrap().clone();
             let files = fixture_files(&reader, snapshot).await;
-            assert_eq!(files.len(), if full { 2 } else { 1 });
+            assert_eq!(files.len(), if full { 4 } else { 1 });
             assert_eq!(
                 files.iter().map(|f| f.data().row_count()).sum::<u64>(),
                 4 * count as u64
             );
             let sample = table.maintenance_sample().compaction;
             let mut jobs = sample.lifecycle.jobs();
-            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs.len(), usize::from(!full));
             if let Some(job) = jobs.next_back() {
                 assert_eq!(job.reason, "SmallFiles");
                 assert_eq!(job.input_rows, job.output_rows);

@@ -108,6 +108,7 @@ pub(crate) async fn select(
         readers.files.as_ref(),
         snapshot,
         config,
+        config.target_rows,
         deadline,
         lease,
         None,

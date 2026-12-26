@@ -109,6 +109,25 @@ impl Fixture {
         assert_eq!(files[0].patches().packs().filter(|p| !p.dense()).count(), 2);
     }
 
+    fn attribution(&self) -> [u64; 4] {
+        let read = self.table.read_sample();
+        let work = self.db.cache_sample().work;
+        assert_eq!(
+            read.scan_base_opens + read.scan_patch_opens,
+            read.scan_opens
+        );
+        assert_eq!(
+            work.physical_column_fills + work.resolved_column_fills,
+            work.column_fills
+        );
+        [
+            read.scan_base_opens,
+            read.scan_patch_opens,
+            work.physical_column_fills,
+            work.resolved_column_fills,
+        ]
+    }
+
     async fn repeat(&self, sql: &str) {
         let expected = run(&self.table, sql).await.unwrap();
         assert!(!expected.is_empty());
@@ -117,6 +136,7 @@ impl Fixture {
         self.trace.sparse_work();
         let before = self.table.read_sample();
         let fills = self.db.cache_sample().work.fill_rows;
+        let counts = self.attribution();
         let actual = run(&self.table, sql).await.unwrap();
         assert_eq!(actual, expected);
         let after = self.table.read_sample();
@@ -132,6 +152,7 @@ impl Fixture {
         assert_eq!(work, [0; 6]);
         assert!(self.trace.sparse_work().is_empty());
         assert_eq!(self.db.cache_sample().work.fill_rows, fills);
+        assert_eq!(self.attribution(), counts);
     }
 }
 
@@ -175,6 +196,42 @@ async fn m9_cached_footer_cold_columns() {
     assert_eq!(after.scan_executed_files - before.scan_executed_files, 1);
     assert_eq!(after.scan_tasks - before.scan_tasks, 1);
     f.repeat(sql).await;
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_patch_fill_attribution_and_deletion_reuse() {
+    use crate::api::Delete;
+
+    let f = Fixture::new(128, 128 << 20).await;
+    let sql = "SELECT score FROM samples";
+    f.patch(7, 42).await;
+    let [base, patch, physical, resolved] = f.attribution();
+    f.repeat(sql).await;
+    assert_eq!(
+        f.attribution(),
+        [base + 1, patch + 1, physical + 1, resolved + 1]
+    );
+
+    let batch = records(0..128, 55, &vec![None; 128])
+        .project(&[0, 1])
+        .unwrap();
+    let rev = f.table.update(Update::new(batch.clone())).await.unwrap();
+    f.table.await_indexed(rev.commit_point()).await.unwrap();
+    checkpoint(&f.table).await;
+    let [base, patch, physical, resolved] = f.attribution();
+    f.repeat(sql).await;
+    assert_eq!(f.attribution(), [base, patch + 1, physical + 1, resolved]);
+
+    let key = batch.slice(0, 1).project(&[0]).unwrap();
+    let rev = f.table.delete(Delete::new(key)).await.unwrap();
+    f.table.await_indexed(rev.commit_point()).await.unwrap();
+    checkpoint(&f.table).await;
+    let before = f.attribution();
+    let result = run(&f.table, sql).await.unwrap();
+    assert_eq!(cells(&result, 0), vec![ScalarValue::Int64(Some(55)); 127]);
+    assert_eq!(f.attribution(), before);
+    eprintln!("M9 Base/patch opens and physical/resolved fills {before:?}");
     f.db.close().await.unwrap();
 }
 

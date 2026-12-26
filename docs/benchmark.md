@@ -1,22 +1,22 @@
 # Benchmark
 
-**Background compaction stayed enabled during warmup and all three load rounds** (`compaction.enabled = true`). KivoDB ran physical compaction of base Vortex files and ordinal consolidation of column patches. Ordinal consolidation preserves row positions and the checkpointed revision (`C`). The engine recorded **zero physical index pauses (0 µs)** across the run.
+**Background compaction stayed enabled during warmup and all three load rounds** (`compaction.enabled = true`). KivoDB compacted base Vortex files and consolidated column patches. Ordinal consolidation preserves row positions and the checkpointed revision (`C`). The engine recorded **zero physical index pauses (0 µs)** and **zero advancing priority index pauses (0 µs)**.
 
-The `device-rich` benchmark passed all three rounds and all four correctness checks on one AWS EC2 `m5.xlarge` with Amazon S3. At 12,000 write rows/s and 24 queries/s, the highest query p99 was **98.0 ms**. The measurements come from `report.json` and `intervals.jsonl` for run `f363a457-9072-439b-b3c0-f94b6d57a722` at commit `57144f7`.
+The `device-rich` benchmark passed all three rounds and all four correctness checks on one AWS EC2 `m5.xlarge` with Amazon S3. At 12,000 write rows/s and 24 queries/s, `distinct-devices` had the highest query p99 at **124.0 ms** in `indexed` mode. The highest `wait_indexed` p99 was **107.4 ms** for the same query. The measurements come from `report.json` and `intervals.jsonl` for run `a891efc5-d0fb-4ac4-ad52-b39e1000dcae` at commit `d19c3bf`.
 
 ## Scenario and dataset
 
 The driver ran a device telemetry service in one application process. The service ingested keyed mutations while it ran SQL aggregations, time-window scans and batch primary-key lookups.
 
-- **Preload.** The driver loaded 3.00M rows in 87.4 s (34,328 rows/s). The data spans about 42.9 event-hours at 70,000 rows/event-hour. The generator models 100,000 devices with 20% hot skew, 200,000 active mutable keys, 32 device models, 256 sites and 16 event types.
-- **Checkpoint and warmup.** The initial checkpoint took 24.5 s after write acknowledgement and left 67 base files. The driver completed 1,440 read-only queries in 60 s. During warmup, four physical compaction jobs packed small files and reduced the base file count to 51.
-- **Load.** Each round ran for 240 s at 24 queries/s. Writes increased from 0 to 6,000 to 12,000 rows/s. The rounds ended with 3.00M, 4.20M and 6.60M active rows. After the final drain, 89 base Vortex files remained. Of the 564 data files produced, 179 contained shredded fields. The engine recorded zero shredding workspace skips.
+- **Preload.** The driver loaded 3.00M rows in 88.9 s (33,734 rows/s). The data spans about 42.9 event-hours at 70,000 rows/event-hour. The generator models 100,000 devices with 20% hot skew, 200,000 active mutable keys, 32 device models, 256 sites and 16 event types.
+- **Checkpoint and warmup.** The initial checkpoint took 25.4 s after write acknowledgement and left 67 base files. The driver completed 1,440 read-only queries in 60 s. With the small-file target aligned to the checkpoint row limit, the engine ran no physical rewrites during warmup. The base file count stayed at 67.
+- **Load.** Each round ran for 240 s at 24 queries/s. Writes increased from 0 to 6,000 to 12,000 rows/s. The rounds ended with 3.00M, 4.20M and 6.60M active rows. After the final drain, 131 base Vortex files remained. Of the 653 data files produced, 138 contained shredded fields. The engine recorded zero shredding workspace skips.
 - **Write mix.** The driver used 16 writers and batches of 100 rows. It assigned 85% of batches to inserts (`Put` upserts), 10% to partial updates (`site_id`, `is_fault`, `fault_code`), 3% to full-row corrections that change dynamic values and 2% to deletes.
 - **Read mix.** Twelve readers ran seven SQL query families. The `indexed` and `real_time` modes use `Visibility::Indexed` and `Visibility::RealTime`. In `wait_indexed`, the client calls `await_queryable` on the latest committed write before it starts an indexed query. [Query SQL](#b-query-sql)
 
 ### Schema and variable-size `Dynamic` records
 
-The table ([device-rich.sql](../test/bench/workloads/device-rich.sql)) combines 8 static columns (`~67–77 B` per row) with one `Dynamic` (`Variant`) column:
+The table ([device-rich.sql](../test/bench/workloads/device-rich.sql)) combines 8 static columns (about 67–77 B of logical values per row) with one `Dynamic` (`Variant`) column.
 
 ```sql
 CREATE TABLE device_events (
@@ -29,12 +29,12 @@ CREATE TABLE device_events (
 CLUSTER BY ("timestamp", event_id);
 ```
 
-Across the run, `value` spans **139 distinct attribute paths** with `3` to `13` populated fields per row and no `ALTER TABLE`:
-- **Dense (`70%–100%`)**: `os_ver` (`100%`), `app_ver` (`100%`), `net_type` (`90%`), `carrier` (`80%`), `battery` (`75%`), `mem_mb` (`70%`).
-- **Conditional (`15%–45%`)**: `lat_ms` (`45%`), `http_code` (`30%`), `ab_group` (`~25%`), `trace_id` (`20%`, 16-char hex), `err_kind` (`15%`).
-- **Sparse long-tail (`128` paths)**: each row adds one base path from `attr_000..attr_063`; after schema evolution begins, `25%` of new rows add a second path from `attr_064..attr_127` (`75` active paths in preload → `139` by Round 3).
+Across the run, `value` contained **139 distinct attribute paths**. Each row had `3` to `13` populated fields. The schema required no `ALTER TABLE`.
+- **Dense fields (70%–100%)** include `os_ver` (100%), `app_ver` (100%), `net_type` (90%), `carrier` (80%), `battery` (75%) and `mem_mb` (70%).
+- **Conditional fields (15%–45%)** include `lat_ms` (45%), `http_code` (30%), `ab_group` (about 25%), `trace_id` (20%, 16 hex digits) and `err_kind` (15%).
+- **Sparse fields (128 paths)** include one path per row from `attr_000..attr_063`. After path evolution starts, 25% of new rows add a second path from `attr_064..attr_127`. The number of active paths rose from 75 at preload to 139 by Round 3.
 
-Because each row activates a different attribute subset, `value` varies by **>4×** (`61 B` to `263 B` compact JSON) and total logical row size varies by **~2.7×** (`~128 B` to `~340 B`):
+In the following examples, compact JSON size varies by **more than 4×** (61 B to 263 B). Estimated logical row size varies by **about 2.7×** (128 B to 340 B). These examples illustrate the workload. The benchmark does not measure individual row sizes.
 
 1. **Compact row (3 dynamic fields — `value`: `61 B`, row `~128 B`)**
    - Static: `event_id=1048592`, `timestamp=2025-01-01 12:14:08`, `device_id="A3F19C04E2B87D156A9014C8E7B23F10"`, `event_name="hb_ping"`, `device_model="model-14"`, `site_id=42`, `is_fault=false`, `fault_code=NULL`
@@ -46,17 +46,17 @@ Because each row activates a different attribute subset, `value` varies by **>4�
    - Static: `event_id=3812097`, `timestamp=2025-01-03 18:09:55`, `device_id="F091A6C3B4E28D70519C2A8E6F3B4D12"`, `event_name="net_err"`, `device_model="model-23"`, `site_id=205`, `is_fault=true`, `fault_code="fault-12"`
    - `value`: `{"os_ver":"Android-15","app_ver":"4.29.0","net_type":"wifi","carrier":"tmobile","battery":19,"mem_mb":4096,"lat_ms":3842.5,"http_code":503,"ab_group":"experiment-3","err_kind":"timeout","trace_id":"9f4c2a18e0b75d31","attr_009":84729104821934,"attr_091":"val-987"}`
 
-**Why unpredictable row size makes this harder than fixed-width benchmarks**:
-- **Byte-accurate budgeting**: A 100-row batch has no fixed memory or I/O footprint; backpressure credits, WAL flushes, checkpoints, and cache eviction must track real retained bytes.
-- **Online path evolution**: New sparse attributes (`attr_064..attr_127`) appear mid-run without schema changes. KivoDB shreds frequent paths (`>= 5%`, up to `16` fields/file) into typed Vortex columns and keeps sparse paths in the Variant residual.
-- **Mixed column and document queries**: Queries extract single typed paths (`try_variant_get`), group on multiple dynamic fields, and serialize full rows (`variant_to_json`) over the same column.
+**Why row size matters**
+- **Byte budgets.** The size of a 100-row batch varies. Backpressure, WAL flushes, checkpoints and cache eviction must account for the bytes they retain.
+- **Online path evolution.** New sparse attributes (`attr_064..attr_127`) appear without schema changes. KivoDB stores frequent paths (at least 5%, up to 16 fields per file) in typed Vortex columns. It keeps sparse paths in the Variant residual.
+- **Mixed queries.** Queries extract typed paths (`try_variant_get`), group on multiple dynamic fields and serialize the full document (`variant_to_json`) from the same column.
 
 ## Environment
 
 | Item | Value |
 | --- | --- |
 | Instance / OS | AWS EC2 `m5.xlarge` (`4 vCPU`, `16 GiB RAM`), Linux `7.0.0-1018-aws` (`x86_64`), release build |
-| Benchmark binary SHA-256 | `55eee28e4e1348a65fa9ef7e57ef3a91f9c02fc2c5267146e885ec63a1cf6b95` |
+| Benchmark binary SHA-256 | `9b10b2c42b502cfd0b08e2e5b6ab5968c28bbec1c1e972e949a24e478d7545f9` |
 | CPU and driver | The benchmark detected `4` logical CPUs and used `2` driver threads. |
 | Object store / allocator | Amazon S3 (`ap-southeast-2`), `mimalloc` (`--features mimalloc`) |
 | Engine limits | `memory_limit = 12 GiB`, `local_disk_space = 32 GiB`, `threads.total = 9` (`read=4`, `write=2`, `index/ckpt/maint=1`) |
@@ -68,53 +68,53 @@ Because each row activates a different attribute subset, `value` varies by **>4�
 
 The driver completed all 60,480 planned operations with zero errors, timeouts or unsent operations.
 
-**[Background compaction](write-path.md#background-column-maintenance) stayed enabled in every round.** The engine packed small files during warmup and Rounds 1 and 2. It installed nine ordinal consolidations in Round 2 and 12 in Round 3. No physical build completed in Round 3.
+**[Background compaction](write-path.md#background-column-maintenance) stayed enabled in every round.** The engine published no physical rewrites in Rounds 1 and 2. It installed 10 ordinal consolidations in Round 2. In Round 3 it published one physical rewrite and 19 ordinal consolidations.
 
 Latency starts at planned arrival. It ends at cursor exhaustion for queries and at completion for writes. Each range shows the lowest and highest percentile across the indicated query families and visibility modes.
 
-The first file count is the number of base files after drain. The second counts all data files produced since preload began, including column patches and compaction output, even if unpublished. The skip count tracks shredding workspace limits. Between the Round 2 drain and the Round 3 start, the counts changed from 44 / 242 to 45 / 243.
+The first file count is the number of base files after drain. The second counts all data files produced since preload began, including column patches and compaction output, even if unpublished. The skip count tracks shredding workspace limits. Between the Round 2 drain and the Round 3 start, the counts changed from 89 / 247 to 90 / 248.
 
 | Metric | Round 1 (read-only) | Round 2 (6k write rows/s) | Round 3 (12k write rows/s) |
 | --- | ---: | ---: | ---: |
 | Write rate / read rate | `0 rows/s` / `24.0 QPS` | `6,000 rows/s` / `24.0 QPS` | `12,000 rows/s` / `24.0 QPS` |
 | Active rows (start → end) | `3.00M → 3.00M` | `3.00M → 4.20M` | `4.20M → 6.60M` |
-| **Compaction enabled** (physical / ordinal publications) | **Yes** · 5 / 0 | **Yes** · 3 / 9 | **Yes** · 0 / 12 |
-| Files after drain (base / total produced) | `32 / 102` (0 skips) | `44 / 242` (0 skips) | `89 / 564` (0 skips) |
-| **Query `indexed` / `real_time` p50** | **`5.2–40.2 ms`** | **`6.0–42.1 ms`** | **`6.6–50.0 ms`** |
-| **Query `indexed` / `real_time` p99** | **`8.6–61.4 ms`** | **`16.1–76.9 ms`** | **`23.1–89.3 ms`** |
-| **Query `wait_indexed` p50 / p99** | **`5.6–39.4` / `9.6–60.6 ms`** | **`6.8–42.7` / `14.9–60.6 ms`** | **`7.1–48.5` / `22.5–98.0 ms`** |
-| **Write `insert` p50 / p99** (85%) | — | **`6.1` / `15.1 ms`** | **`6.5` / `16.8 ms`** |
-| **Write `update` p50 / p99** (10%) | — | **`4.9` / `15.5 ms`** | **`5.0` / `23.6 ms`** |
-| **Write `correct` p50 / p99** (3%) | — | **`6.2` / `16.0 ms`** | **`6.4` / `17.2 ms`** |
-| **Write `delete` p50 / p99** (2%) | — | **`4.5` / `18.3 ms`** | **`4.6` / `23.1 ms`** |
-| Host CPU (avg / p95 / peak) | `21.4% / 43.2% / 50.9%` | `33.9% / 53.9% / 60.6%` | `48.5% / 67.9% / 78.0%` |
-| Peak RSS / min available RAM | `3.57 GiB` / `10.78 GiB` | `5.66 GiB` / `8.40 GiB` | `8.41 GiB` / `5.15 GiB` |
-| Peak local disk | `769.9 MiB` | `855.9 MiB` | `822.8 MiB` |
+| **Compaction enabled** (physical / ordinal publications) | **Yes** · 0 / 0 | **Yes** · 0 / 10 | **Yes** · 1 / 19 |
+| Files after drain (base / total produced) | `67 / 67` (0 skips) | `89 / 247` (0 skips) | `131 / 653` (0 skips) |
+| **Query `indexed` / `real_time` p50** | **`4.7–32.3 ms`** | **`5.8–40.1 ms`** | **`6.9–48.9 ms`** |
+| **Query `indexed` / `real_time` p99** | **`6.8–37.8 ms`** | **`14.2–58.6 ms`** | **`23.6–124.0 ms`** |
+| **Query `wait_indexed` p50 / p99** | **`5.4–32.8` / `6.9–39.9 ms`** | **`6.1–39.7` / `13.0–57.0 ms`** | **`6.7–45.9` / `26.5–107.4 ms`** |
+| **Write `insert` p50 / p99** (85%) | — | **`5.8` / `14.3 ms`** | **`6.4` / `17.2 ms`** |
+| **Write `update` p50 / p99** (10%) | — | **`4.6` / `14.1 ms`** | **`4.9` / `24.7 ms`** |
+| **Write `correct` p50 / p99** (3%) | — | **`5.8` / `16.1 ms`** | **`6.4` / `17.2 ms`** |
+| **Write `delete` p50 / p99** (2%) | — | **`4.4` / `17.4 ms`** | **`4.6` / `22.3 ms`** |
+| Host CPU (avg / p95 / peak) | `17.4% / 23.6% / 27.6%` | `30.4% / 51.3% / 61.5%` | `48.4% / 69.5% / 88.6%` |
+| Peak RSS / min available RAM | `2.00 GiB` / `12.73 GiB` | `3.62 GiB` / `10.88 GiB` | `6.67 GiB` / `7.17 GiB` |
+| Peak local disk | `485.2 MiB` | `738.6 MiB` | `862.1 MiB` |
 
 ## Conclusions and CPU sizing
 
 ### Compaction under load
 
-- **Physical compaction.** Through Round 2, the engine completed and published all 12 physical builds (100%). It published four during warmup, five in Round 1 and three in Round 2. One build started in warmup and finished in Round 1. No commit was discarded for lack of benefit (`commit_no_benefit = 0`).
-- **Read-only load.** Round 1 had no client writes, but compaction continued to use CPU and memory. Packing reduced the base file count from 51 to 32 in the first 69 s. Host CPU averaged 34.0% over those 69 intervals and 16.2% over the remaining 171. Peak RSS was 3.57 GiB during the first period and 3.54 GiB afterward. All seven intervals with a per-operation query p99 above 60 ms occurred in that early period. The highest full-round query p99 was 61.4 ms.
-- **Full write load.** At 12,000 rows/s, advancing checkpoints had priority on the sole encoder. All 11 physical build attempts stopped at encoding for lack of capacity. Capacity limits also blocked eight requests at admission. A waiting checkpoint can preempt a physical build during encoding. The counters group several resource limits, so the exact number of preemptions is unknown.
-- **Ordinal consolidation.** The engine installed all 21 completed column-patch consolidations (nine in Round 2 and 12 in Round 3). These jobs preserved `C` and required no index pause. Across all phases, physical compaction also recorded zero pauses and 0 µs of pause time.
+- **Physical compaction.** Level 3 (L3) uses the smaller of `checkpoint.rows_per_file` and `compaction.target_rows` to identify small files. Here the limit was 65,536 rows. A full checkpoint file no longer qualifies for packing solely because the compaction target is 131,072 rows.
+- **Read-only load.** Round 1 started and ended with 67 base files. No checkpoint build or physical rewrite ran. Host CPU averaged 17.4%. Peak resident set size (RSS) was 2.00 GiB. The highest query p99 was 39.9 ms.
+- **Full write load.** At 12,000 rows/s, advancing checkpoints had priority on the single encoder. The engine selected two physical builds to reduce file overlap. Compaction yielded the encoder six times. The engine published one rewrite. It rejected the other build at upload because of the workspace limit. The `upload_capacity` rejection and `workspace_budget` count refer to this one event.
+- **Ordinal consolidation.** The engine installed all 29 completed consolidations (10 in Round 2 and 19 in Round 3). They preserved `C`. Round 3 recorded 29 advancing checkpoint switch races. None required a priority pause.
 
 ### Observed resource usage
 
-- **CPU.** Round 3 host CPU averaged 48.5%. The p95 was 67.9% and the peak was 78.0%. Four vCPUs supplied 960 CPU-s during the 240 s load. Through drain, read workers used 227.1 CPU-s, checkpoint workers 75.3 and maintenance workers 46.2. The driver used 46.8 CPU-s, write workers 35.4, index workers 26.1 and other threads 4.3.
-- **Memory.** Peak process RSS reached 8.41 GiB, about 52.6% of the host's nominal 16 GiB. Available host RAM stayed at or above 5.15 GiB. The memory tier of `ReadCache` served 2.69 GiB of segment and whole-object hits during the Round 3 load. This includes repeated reads. After drain, decoded columns accounted for 5.03 GiB of the 5.63 GiB cache charge.
-- **Local disk.** Round 3 used up to 822.8 MiB, or 2.5% of the 32 GiB engine limit. Round 2 had the highest peak across the run at 855.9 MiB.
+- **CPU.** Round 3 host CPU averaged 48.4%. The p95 was 69.5% and the peak was 88.6%. Four vCPUs supplied 960 CPU-s during the 240 s load. Through drain, read workers used 233.0 CPU-s, checkpoint workers 87.9 and maintenance workers 23.1. The driver used 47.2 CPU-s, write workers 35.3, index workers 26.0 and other threads 4.4. Across the three rounds, the process used 915.7 CPU-s including drain (`process_cpu_seconds`).
+- **Memory.** Peak process RSS reached 6.67 GiB in Round 3, about 41.7% of the host’s nominal 16 GiB. Available host RAM stayed at or above 7.17 GiB. The memory tier of `ReadCache` served 2.80 GiB of segment and whole-object hits during the Round 3 load. This includes repeated reads. After drain, decoded columns accounted for 3.80 GiB of the 4.21 GiB cache charge.
+- **Local disk.** Round 3 had the highest peak at 862.1 MiB. This was 2.6% of the 32 GiB engine limit.
 
 ### CPU sizing scope
 
-The tested configuration used 4 vCPUs, 16 GiB RAM and nine runtime workers (`read_ratio = 0.67`). Four threads served reads, two served writes and one each served indexing, checkpoints and maintenance. This configuration sustained 12,000 write rows/s and 24 queries/s. The largest per-operation p99 was 98.0 ms for `distinct-devices` in `wait_indexed` mode.
+The tested configuration used 4 vCPUs, 16 GiB RAM and nine runtime workers (`read_ratio = 0.67`). Four threads served reads, two served writes and one each served indexing, checkpoints and maintenance. This configuration sustained 12,000 write rows/s and 24 queries/s. The largest per-operation p99 was 124.0 ms for `distinct-devices` in `indexed` mode.
 
 The test used one instance size. Allow for the embedding application's CPU and memory use when sizing a host. Runtime workers share the available CPU cores.
 
 ## Scope
 
-This report measures three load rounds on one `m5.xlarge` with a warm read cache and `mimalloc`. The highest tested load passed. The test did not determine the maximum sustainable capacity. Cold object-store reads, larger working sets, other query mixes, and different host contention can produce different latencies.
+This report covers one run of three load rounds on one `m5.xlarge` with a warm read cache and `mimalloc`. The highest tested load passed. The test did not determine the maximum sustainable capacity. Cold object-store reads, larger working sets, other query mixes, and different host contention can produce different latencies.
 
 ---
 
@@ -124,31 +124,31 @@ This report measures three load rounds on one `m5.xlarge` with a warm read cache
 
 | Operation | Policy / kind | Completed | p50 (ms) | p95 (ms) | p99 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `fault-distribution` | `indexed` | 371 | 9.8 | 16.6 | 24.2 |
-| `fault-distribution` | `real_time` | 397 | 10.5 | 15.0 | 23.1 |
-| `fault-distribution` | `wait_indexed` | 432 | 10.1 | 15.6 | 24.0 |
-| `pk-point-lookup` (16 keys) | `indexed` | 285 | 6.6 | 17.4 | 28.4 |
-| `pk-point-lookup` (16 keys) | `real_time` | 272 | 7.2 | 17.6 | 25.9 |
-| `pk-point-lookup` (16 keys) | `wait_indexed` | 289 | 7.1 | 17.0 | 22.5 |
-| `error-prefix-scan` | `indexed` | 212 | 17.6 | 30.0 | 35.5 |
-| `error-prefix-scan` | `real_time` | 211 | 18.5 | 30.7 | 34.0 |
-| `error-prefix-scan` | `wait_indexed` | 174 | 18.1 | 25.2 | 37.7 |
-| `experiment-version` | `indexed` | 290 | 17.1 | 27.2 | 34.2 |
-| `experiment-version` | `real_time` | 275 | 19.1 | 30.6 | 42.5 |
-| `experiment-version` | `wait_indexed` | 260 | 17.1 | 27.9 | 37.5 |
-| `wide-site-summary` | `indexed` | 173 | 28.1 | 40.1 | 45.0 |
-| `wide-site-summary` | `real_time` | 190 | 27.9 | 42.0 | 71.5 |
-| `wide-site-summary` | `wait_indexed` | 221 | 27.5 | 38.7 | 54.0 |
-| `device-timeline` | `indexed` | 296 | 13.4 | 23.8 | 31.9 |
-| `device-timeline` | `real_time` | 292 | 14.1 | 27.3 | 40.2 |
-| `device-timeline` | `wait_indexed` | 268 | 13.4 | 23.1 | 35.6 |
-| `distinct-devices` | `indexed` | 293 | 47.2 | 71.4 | 86.7 |
-| `distinct-devices` | `real_time` | 283 | 50.0 | 71.5 | 89.3 |
-| `distinct-devices` | `wait_indexed` | 276 | 48.5 | 76.0 | 98.0 |
-| `write/insert` (100 rows/batch) | write (85%) | 24,494 | 6.5 | 13.4 | 16.8 |
-| `write/delete` (100 rows/batch) | write (2%) | 573 | 4.6 | 14.1 | 23.1 |
+| `fault-distribution` | `indexed` | 371 | 10.6 | 19.7 | 29.4 |
+| `fault-distribution` | `real_time` | 397 | 10.3 | 15.5 | 23.6 |
+| `fault-distribution` | `wait_indexed` | 432 | 9.8 | 16.9 | 35.9 |
+| `pk-point-lookup` (16 keys) | `indexed` | 285 | 7.2 | 17.9 | 32.3 |
+| `pk-point-lookup` (16 keys) | `real_time` | 272 | 6.9 | 17.2 | 26.7 |
+| `pk-point-lookup` (16 keys) | `wait_indexed` | 289 | 6.7 | 17.0 | 26.5 |
+| `error-prefix-scan` | `indexed` | 212 | 19.2 | 33.3 | 42.4 |
+| `error-prefix-scan` | `real_time` | 211 | 18.4 | 32.3 | 39.8 |
+| `error-prefix-scan` | `wait_indexed` | 174 | 18.0 | 30.0 | 60.1 |
+| `experiment-version` | `indexed` | 290 | 17.7 | 26.8 | 39.0 |
+| `experiment-version` | `real_time` | 275 | 18.2 | 30.9 | 42.6 |
+| `experiment-version` | `wait_indexed` | 260 | 17.4 | 30.0 | 38.8 |
+| `wide-site-summary` | `indexed` | 173 | 29.5 | 45.7 | 74.2 |
+| `wide-site-summary` | `real_time` | 190 | 28.4 | 42.5 | 81.2 |
+| `wide-site-summary` | `wait_indexed` | 221 | 28.9 | 40.4 | 56.2 |
+| `device-timeline` | `indexed` | 296 | 13.5 | 24.6 | 39.8 |
+| `device-timeline` | `real_time` | 292 | 13.6 | 25.5 | 38.8 |
+| `device-timeline` | `wait_indexed` | 268 | 13.3 | 22.9 | 51.0 |
+| `distinct-devices` | `indexed` | 293 | 48.6 | 76.5 | 124.0 |
+| `distinct-devices` | `real_time` | 283 | 48.9 | 73.2 | 110.9 |
+| `distinct-devices` | `wait_indexed` | 276 | 45.9 | 74.8 | 107.4 |
+| `write/insert` (100 rows/batch) | write (85%) | 24,494 | 6.4 | 13.5 | 17.2 |
+| `write/delete` (100 rows/batch) | write (2%) | 573 | 4.6 | 14.6 | 22.3 |
 | `write/correct` (100 rows/batch) | write (3%) | 841 | 6.4 | 13.9 | 17.2 |
-| `write/update` (100 rows/batch) | write (10%) | 2,892 | 5.0 | 15.1 | 23.6 |
+| `write/update` (100 rows/batch) | write (10%) | 2,892 | 4.9 | 16.0 | 24.7 |
 
 ### B. Query SQL
 
@@ -214,30 +214,30 @@ ORDER BY c DESC LIMIT 50;
 
 ### C. Watermarks, CPU, cache, and checkpoint breakdown
 
-`I`, `Q` and `C` are the committed, indexed and checkpointed revisions. Host CPU, watermark, backlog and retained view statistics use 240 load intervals per round. Averages use the arithmetic mean. Percentiles use nearest rank. Thread CPU totals and resource peaks for memory and disk include drain. Cumulative maxima include preload and run through the end of each load window.
+`I`, `Q` and `C` are the committed, indexed and checkpointed revisions. Host CPU, revision gaps, backlog and retained view statistics use 240 load intervals per round. Averages use the arithmetic mean. Percentiles use nearest rank. Thread CPU totals and resource peaks for memory and disk include drain. Cumulative maxima include preload and run through the end of each load window.
 
-The checkpoint build counts come from changes in `checkpoint_builds` during load and drain. Round 1 had two exact-directory rollovers at the same `C`. Neither advanced the checkpoint. The checkpointed revision stayed at 3,000. The compaction row counts publications, capacity rejections and physical index pause time through drain. It excludes warmup.
+The checkpoint build counts show changes in `checkpoint_builds` during load and drain. Round 1 had no builds. `C` stayed at 3,000. The compaction row includes drain and excludes warmup. It shows physical and ordinal publications, encoder yields and upload capacity rejections. The last pair gives the physical and advancing priority index pause times.
 
-`scan_files` counts the first successful physical open of each base or patch object per query. A query can use cached decoded columns without opening the object. Segment requests can use the cache. Neither counter measures S3 requests. The CRC32C counter measures segment bytes checked across the process.
+`scan_files` counts the first successful physical open of each base or patch object per query. `scan_opens` counts open attempts. From the start of Round 3 through drain, the engine recorded 834 base opens and 1,372 patch opens (2,206 total). A query can use cached decoded columns without opening the object. Segment requests can use the cache. These counts do not measure S3 requests. The CRC32C counter measures segment bytes checked across the process.
 
-The report lists `resident_cache_bytes` in `unavailable_metrics`. The interval and round engine snapshots leave it null. The separate `diagnostics.after_drain` snapshot reports the total cache charge (`resident_cache_bytes`) and its decoded portion (`decoded_charged_bytes`). These charges include evicted buffers that readers still pin. The report gives no separate decoded-column hit rate.
+The report lists `resident_cache_bytes` in `unavailable_metrics`. The interval and round engine snapshots leave it null. `diagnostics.after_drain` reports the total cache charge (`resident_cache_bytes`) and its decoded portion (`decoded_charged_bytes`). Both include evicted buffers that readers still pin. Round 3 recorded 6,212 physical and 4,534 resolved column fills through drain (10,746 total). A dense replacement counts as a physical fill. A sparse resolution counts separately from the physical fills it needs. The report gives no separate decoded-column hit rate.
 
 | Metric (load-window deltas unless noted) | Round 1 | Round 2 | Round 3 |
 | --- | ---: | ---: | ---: |
-| Checkpoint builds (load + drain) / drain time | `2 + 0 / 9 ms` | `11 + 1 / 3,924 ms` | `21 + 1 / 4,744 ms` |
-| **Compaction** (physical / ordinal publications · encode / admission capacity rejections · index pause) | `5 / 0 · 0 / 0 · 0 µs` | `3 / 9 · 0 / 0 · 0 µs` | `0 / 12 · 11 / 8 · 0 µs` |
-| `Q − C` avg / max (revisions) | `0 / 0` | `911 / 1,624` | `1,355 / 2,361` |
+| Checkpoint builds (load + drain) / drain time | `0 + 0 / 8 ms` | `11 + 1 / 4,759 ms` | `21 + 1 / 4,717 ms` |
+| **Compaction** (physical / ordinal publications · encoder yields / upload capacity rejections · physical / advancing priority pause) | `0 / 0 · 0 / 0 · 0 / 0 µs` | `0 / 10 · 0 / 0 · 0 / 0 µs` | `1 / 19 · 6 / 1 · 0 / 0 µs` |
+| `Q − C` avg / max (revisions) | `0 / 0` | `938 / 1,683` | `1,408 / 2,376` |
 | `I − Q` p95 / max (revisions) | `0 / 0` | `1 / 1` | `1 / 1` |
-| Max index backlog / retained view | `0.0 KiB / 0.0 MiB` | `31.7 KiB / 37.0 MiB` | `32.5 KiB / 37.7 MiB` |
-| Engine CPU (read / checkpoint / write / index) | `152.8 / 15.5 / 0.0 / 0.0 s` | `201.4 / 40.4 / 17.5 / 12.1 s` | `227.1 / 75.3 / 35.4 / 26.1 s` |
-| Other CPU (maintenance / driver / other) | `30.6 / 1.2 / 2.3 s` | `26.0 / 22.8 / 3.4 s` | `46.2 / 46.8 / 4.3 s` |
-| First object opens (`scan_files`) / segment requests | `276 / 11,883` | `792 / 19,471` | `2,071 / 29,936` |
-| Memory cache hits / misses / CRC32C bytes checked | `2.52 GiB / 0 B / 169.9 MiB` | `2.54 GiB / 0 B / 185.6 MiB` | `2.69 GiB / 0 B / 322.4 MiB` |
-| Cache charge after drain (total / decoded) | `2.24 GiB / 1.93 GiB` | `3.61 GiB / 3.16 GiB` | `5.63 GiB / 5.03 GiB` |
-| Tail rows after first filter / dynamic rows extracted / max poll (cumulative) | `0.0M / 0.0M / 0.00 ms` | `138.2M / 13.3M / 8.91 ms` | `193.7M / 18.4M / 16.42 ms` |
-| Read queue wait (async / blocking, total) | `205.3 / 20.0 ms` | `363.8 / 35.4 ms` | `966.3 / 96.5 ms` |
-| Checkpoint stages (sort / encode / upload / freeze) | `0.0 / 0.0 / 2.1 / 20.4 s` | `5.9 / 14.4 / 4.4 / 36.6 s` | `17.7 / 40.6 / 6.5 / 65.9 s` |
-| PK directory shards uploaded (count / total time / slowest cumulative) | `15 / 2,156.6 ms / 868.2 ms` | `10 / 1,669.8 ms / 868.2 ms` | `10 / 1,931.0 ms / 868.2 ms` |
+| Max index backlog / retained view | `0.0 KiB / 0.0 MiB` | `32.3 KiB / 0.0 MiB` | `32.7 KiB / 37.7 MiB` |
+| Engine CPU (read / checkpoint / write / index) | `162.8 / 0.0 / 0.0 / 0.0 s` | `204.8 / 33.8 / 16.5 / 11.6 s` | `233.0 / 87.9 / 35.3 / 26.0 s` |
+| Other CPU (maintenance / driver / other) | `0.1 / 1.1 / 2.2 s` | `0.9 / 21.3 / 3.3 s` | `23.1 / 47.2 / 4.4 s` |
+| First object opens (`scan_files`) / segment requests | `46 / 1,364` | `710 / 12,545` | `2,204 / 31,415` |
+| Memory cache hits / misses / CRC32C bytes checked | `1.72 GiB / 0 B / 0.0 MiB` | `2.07 GiB / 0 B / 64.0 MiB` | `2.80 GiB / 0 B / 202.6 MiB` |
+| Cache charge after drain (total / decoded) | `1.13 GiB / 0.98 GiB` | `2.06 GiB / 1.83 GiB` | `4.21 GiB / 3.80 GiB` |
+| Tail rows after first filter / dynamic rows extracted / cumulative max poll | `0.0M / 0.0M / 0.00 ms` | `140.6M / 13.4M / 16.54 ms` | `200.2M / 18.4M / 17.16 ms` |
+| Read queue wait (async / blocking, total) | `136.1 / 11.2 ms` | `222.9 / 22.1 ms` | `910.6 / 110.4 ms` |
+| Checkpoint stages (sort / encode / upload / freeze) | `0.0 / 0.0 / 0.0 / 0.0 s` | `6.7 / 14.9 / 3.6 / 29.0 s` | `18.1 / 35.2 / 9.1 / 79.8 s` |
+| PK directory shards uploaded (count / total time / slowest cumulative) | `0 / 0.0 ms / 553.0 ms` | `4 / 635.1 ms / 635.1 ms` | `20 / 3,525.7 ms / 978.3 ms` |
 
 ### D. Benchmark command line
 

@@ -170,6 +170,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             false,
         )
         .await?;
+        let _encoding = self.writer.enter_mandatory_encode();
         for key in &self.removed {
             charge(
                 &mut mutation_bytes,

@@ -119,7 +119,8 @@ impl BaseScan {
         self.cache.observations().record_phase(
             phase,
             values.len(),
-            owners.len() + resolutions.len(),
+            owners.len(),
+            resolutions.len(),
             waits.len() + resolved_waits.len(),
         );
         self.complete_phase(cursor, owners, &mut values, phase)
@@ -249,9 +250,13 @@ impl BaseScan {
                 Err(error) => return Err(error),
             }
         }
-        self.cache
-            .observations()
-            .record_phase(phase, plan.unique.len(), owners.len(), waits.len());
+        self.cache.observations().record_phase(
+            phase,
+            plan.unique.len(),
+            owners.len(),
+            0,
+            waits.len(),
+        );
         self.complete_phase(cursor, owners, ready, phase).await?;
         self.join_columns(waits, ready, phase).await?;
         for &(slot, source) in

@@ -133,6 +133,8 @@ async fn assert_layout_matches(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn analytics_compaction_layout_model_matches_write_path() {
+    use crate::write::lanes::MaintenanceHost;
+
     for (name, batches) in sim::fidelity_workloads() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = super::publication_tests::configured(&directory);
@@ -144,10 +146,10 @@ async fn analytics_compaction_layout_model_matches_write_path() {
         config.compaction.io_budget_bytes_per_window = 1 << 40;
         config.write.maintenance_bytes += config.compaction.memory_bytes;
         let (_service, table, _objects, reader) = setup(&config).await;
-        // The test owns the schedule: a background maintenance turn checks
-        // only an enabled table, so compaction is enabled only around each
-        // explicit job. The catalog stays maintained while it is disabled.
-        table.set_compaction_enabled(false).unwrap();
+        // The model publishes each ready job explicitly. Keep the automatic
+        // maintenance turn from publishing the same bundle first.
+        crate::write::tests::until(|| table.inner.try_claim_maintenance()).await;
+        table.inner.begin_maintenance_turn();
         let mut mirror = Mirror::new(64, 128);
         let mut jobs = 0;
         let mut non_input_plans = 0;
@@ -179,11 +181,7 @@ async fn analytics_compaction_layout_model_matches_write_path() {
                     byte_model_changes += 1;
                 }
                 let predicted = prediction.real_bytes;
-                table.set_compaction_enabled(true).unwrap();
                 let outcome = table.request_compaction().unwrap().wait().await;
-                if !matches!(&outcome, Ok(ready) if ready.compaction.is_some()) {
-                    table.set_compaction_enabled(false).unwrap();
-                }
                 let ready = match outcome {
                     Ok(ready) => ready,
                     // The publication gate rejected the built plan; the
@@ -205,7 +203,7 @@ async fn analytics_compaction_layout_model_matches_write_path() {
                     break;
                 }
                 table.publish_checkpoint().unwrap().wait().await.unwrap();
-                table.set_compaction_enabled(false).unwrap();
+                table.discard_local_checkpoint().await.unwrap();
                 let after = file_shapes(&table, &reader).await;
                 let inputs: Vec<_> = before
                     .into_iter()
@@ -232,12 +230,17 @@ async fn analytics_compaction_layout_model_matches_write_path() {
                 assert_layout_matches(name, step, &table, &reader, &mirror).await;
             }
         }
-        assert!(jobs > 0, "{name} ran no compaction job");
+        if name == "ordered" {
+            assert_eq!(jobs, 0, "full disjoint files must stay in place");
+        } else {
+            assert!(jobs > 0, "{name} ran no compaction job");
+        }
         println!(
             "FIDELITY,{name},flushes={},jobs={jobs},non_input_plans={non_input_plans},rejected={rejected},\
              byte_model_changes={byte_model_changes}",
             batches.len()
         );
+        table.inner.release_maintenance();
         table.close().await.unwrap();
     }
 }

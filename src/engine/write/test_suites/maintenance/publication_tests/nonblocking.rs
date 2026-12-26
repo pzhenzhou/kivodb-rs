@@ -113,7 +113,16 @@ async fn four_late_anchors_and_busy_locks_keep_the_completed_prefix() {
     hook.advisory.store(true, Ordering::Release);
     hook.release.notify_one();
     waiter.wait().await.unwrap();
-    let s = t.checkpoint_sample().local;
+    let sample = t.checkpoint_sample();
+    let s = sample.local;
+    assert_eq!(sample.catch_up_switch_races, s.switch_races);
+    assert_eq!(sample.priority_pool_pressure_count, 0);
+    assert_eq!(
+        sample.advancing_index_pause_count,
+        hook.pause_acquisitions.load(Ordering::Relaxed) as u64
+    );
+    assert_eq!(sample.priority_delta_revisions_total, 1);
+    assert_eq!(sample.priority_delta_revisions_max, 1);
     println!("races {s:?}");
     assert!(s.switch_races >= 4 && s.lock_yields >= 6);
     assert_eq!(
@@ -657,8 +666,14 @@ async fn fixed_endpoint_keeps_foreground_live_during_private_lookup() {
     assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     hold.release.notify_one();
     waiter.wait().await.unwrap();
-    assert_eq!(t.checkpoint_sample().local.completed_h, 4);
-    assert_eq!(t.checkpoint_sample().local.slices, 3);
+    let sample = t.checkpoint_sample();
+    assert_eq!(sample.local.completed_h, 4);
+    assert_eq!(sample.local.slices, 3);
+    assert_eq!(sample.advancing_index_pause_count, 0);
+    assert_eq!(sample.priority_lookup_us, 0);
+    assert_eq!(sample.priority_cpu_queue_us, 0);
+    assert_eq!(sample.priority_rebind_us, 0);
+    assert_eq!(sample.priority_release_roots_us, 0);
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     println!(
         "catch-up lookup hold C=0 Q=2->4 pauses=0 {:?}",
@@ -907,16 +922,62 @@ async fn completion_credit_survives_pool_saturation_and_retires_with_the_reader(
     assert!(second.attempts.lock().unwrap().is_empty());
     indexed(a, vec![1, 3]).await;
     until(|| *a.inner.index_idle.borrow()).await;
-    hooks.arm(Hold::Switch);
+    let lookup = hold_lookup(a, 1);
+    hooks.arm(Hold::RetireCatchUp);
     hooks.release.notify_one();
-    until(|| hooks.entered.load(Ordering::Acquire)).await;
+    timeout(Duration::from_secs(5), lookup.entered.notified())
+        .await
+        .unwrap();
     assert!(a.inner.publication.lock().unwrap().index.pause.is_some());
     assert_eq!(used(), pool);
+    lookup.release.notify_one();
+    until(|| hooks.entered.load(Ordering::Acquire)).await;
+    let pinned = a.read_view().unwrap();
+    let next = a.put(batch(vec![4])).await.unwrap().commit_point();
+    let indexed = timeout(Duration::from_secs(5), a.await_indexed(next)).await;
+    let held = a.watermarks().unwrap();
+    let paused = a.inner.publication.lock().unwrap().index.pause.is_some();
+    let during = a.checkpoint_sample();
     hooks.release.notify_one();
-    waiter.wait().await.unwrap();
+    assert_eq!(
+        held.indexed().csn,
+        held.committed().csn,
+        "completed-root retirement held: C={} Q={} I={} paused={paused}",
+        held.checkpointed().csn,
+        held.indexed().csn,
+        held.committed().csn
+    );
+    indexed.unwrap().unwrap();
+    assert!(!paused);
+    assert_eq!(waiter.wait().await.unwrap().csn, 1);
     assert_eq!(first.attempts.lock().unwrap().len(), 1);
     assert!(a.inner.publication.lock().unwrap().index.pause.is_none());
-    let pinned = a.read_view().unwrap();
+    assert_eq!(held.checkpointed().csn, 1);
+    assert_eq!(held.indexed().csn, 3);
+    let sample = a.checkpoint_sample();
+    assert_eq!(during.advancing_index_pause_count, 1);
+    assert_eq!(during.priority_release_roots_us, 0);
+    assert_eq!(sample.advancing_index_pause_count, 1);
+    assert_eq!(
+        sample.advancing_index_pause_total_us,
+        during.advancing_index_pause_total_us
+    );
+    assert_eq!(
+        sample.advancing_index_pause_max_us,
+        sample.advancing_index_pause_total_us
+    );
+    assert_eq!(sample.catch_up_switch_races, 1);
+    assert_eq!(sample.priority_pool_pressure_count, 1);
+    assert_eq!(sample.priority_delta_revisions_total, 1);
+    assert_eq!(sample.priority_delta_revisions_max, 1);
+    assert_eq!(
+        a.maintenance_sample()
+            .compaction
+            .lifecycle
+            .index_pause_count,
+        0
+    );
+    eprintln!("held C=1 Q=I=3 CAS=1 physical pauses=0 {sample:?}");
     assert_eq!(pinned.indexed_csn(), 2);
     assert_eq!(pinned.roots().overlays().len(), 1);
     drop(rest);

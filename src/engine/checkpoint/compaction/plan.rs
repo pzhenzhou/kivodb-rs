@@ -226,6 +226,7 @@ pub(crate) fn estimate(
     inputs: &[Arc<Entry>],
     cuts: &[Vec<u8>],
     config: &CompactionConfig,
+    rows_per_output: usize,
 ) -> Result<Vec<Bounds>, EngineError> {
     let segments = fanout::scan_with(inputs, cuts, config.max_boundaries)?;
     let mut groups = vec![(0.0, 0.0, None::<Bounds>); cuts.len() + 1];
@@ -264,7 +265,7 @@ pub(crate) fn estimate(
         if rows <= 0.0 {
             continue;
         }
-        let count = (rows / config.target_rows as f64)
+        let count = (rows / rows_per_output as f64)
             .ceil()
             .max((bytes / (config.target_bytes as f64 * 0.9)).ceil()) as usize;
         if outputs.len().saturating_add(count) > config.max_output_files {

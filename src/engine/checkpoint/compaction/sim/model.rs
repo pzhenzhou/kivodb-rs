@@ -368,7 +368,7 @@ impl Model {
                 }
             })
             .collect();
-        tests::catalog(&entries)
+        tests::catalog_with_rows(&entries, self.rows_per_file)
     }
 
     /// Runs one selection and, when it returns a candidate, one job.

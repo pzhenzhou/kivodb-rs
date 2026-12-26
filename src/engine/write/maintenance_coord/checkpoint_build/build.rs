@@ -257,6 +257,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             });
             let owner = table_ref.clone();
             let encoder = writer.clone();
+            let encoding = writer.enter_mandatory_encode();
             let result = task::spawn_blocking(move || {
                 let mut directory = directory;
                 let sorted = owner.as_ref().ok_or(EngineError::Closed).and_then(|table| {
@@ -334,6 +335,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                 }
                 Err(error) => Err(error),
             };
+            drop(encoding);
             let encoded = encoded.and_then(|data| {
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
                 Ok((data, new_output(&table)?))

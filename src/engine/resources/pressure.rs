@@ -172,6 +172,7 @@ pub(crate) struct Job {
     slice: Mutex<Slice>,
     #[cfg(test)]
     peak: AtomicU64,
+    encoder_yields: AtomicU64,
     pauses: AtomicU64,
     steps: AtomicU64,
 }
@@ -191,6 +192,7 @@ impl Job {
             slice: Mutex::default(),
             #[cfg(test)]
             peak: AtomicU64::new(0),
+            encoder_yields: AtomicU64::new(0),
             pauses: AtomicU64::new(0),
             steps: AtomicU64::new(0),
         })
@@ -210,6 +212,14 @@ impl Job {
 
     pub(crate) fn cancel(&self) {
         self.stopped.send_replace(true);
+    }
+
+    pub(crate) fn record_encoder_yields(&self, count: u64) {
+        self.encoder_yields.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn encoder_yields(&self) -> u64 {
+        self.encoder_yields.load(Ordering::Relaxed)
     }
 
     pub(crate) fn counts(&self) -> (u64, u64) {
@@ -575,7 +585,15 @@ mod tests {
         assert!(futures_util::poll!(&mut second).is_pending());
         let advancing = mandatory.await.unwrap();
         assert!(futures_util::poll!(&mut second).is_pending());
+        let span = ledger.enter_mandatory_encode();
+        let other = ledger.enter_mandatory_encode();
         drop(advancing);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(span);
+        drop(request(&cut).await.unwrap());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(waiters(&ledger), 0);
+        drop(other);
         let mut held = second.await.unwrap();
         let temp = held.take("file temporary");
         let metadata = held.take("file metadata");

@@ -582,6 +582,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
         source.as_ref(),
         snapshot.clone(),
         &config.compaction,
+        config.checkpoint.rows_per_file,
         deadline,
         Retained::new(()),
         None,
@@ -607,6 +608,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
                 &truncated,
                 snapshot.clone(),
                 &config.compaction,
+                config.checkpoint.rows_per_file,
                 deadline,
                 Retained::new(()),
                 None
@@ -623,6 +625,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
             source.as_ref(),
             snapshot.clone(),
             &tiny,
+            config.checkpoint.rows_per_file,
             deadline,
             Retained::new(()),
             None
@@ -637,6 +640,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
             source.as_ref(),
             snapshot.clone(),
             &config.compaction,
+            config.checkpoint.rows_per_file,
             Instant::now() - Duration::from_secs(1),
             Retained::new(()),
             None

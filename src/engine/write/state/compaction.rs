@@ -334,8 +334,8 @@ impl State {
         Ok(error)
     }
 
-    pub(in crate::write) fn record_steps(&mut self, counts: (u64, u64)) {
-        self.lifecycle.record_steps(counts);
+    pub(in crate::write) fn record_steps(&mut self, counts: (u64, u64), encoder_yields: u64) {
+        self.lifecycle.record_steps(counts, encoder_yields);
     }
 
     pub(in crate::write) fn abandon_ready(&mut self) {

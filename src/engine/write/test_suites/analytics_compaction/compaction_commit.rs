@@ -53,6 +53,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
     let mut catalog = Catalog::empty(
         snapshot.identity.clone(),
         Generation(snapshot.generation),
+        config.checkpoint.rows_per_file,
         None,
     );
     catalog.insert(file.clone(), u64::MAX).unwrap();

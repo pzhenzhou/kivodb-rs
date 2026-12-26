@@ -106,10 +106,17 @@ pub(in crate::write) struct CheckpointAnchor {
     pub indexed_csn: CommitSeq,
 }
 
-/// A paused view fixes the cut sequence through the remote outcome.
+#[derive(Clone, Copy)]
+pub(in crate::write) enum PauseKind {
+    AdvancingPriority,
+    PhysicalRewrite,
+    LegacySameC,
+}
+
+/// Fix Q for a local priority attempt or a same-C publication.
 #[derive(Clone)]
 pub(in crate::write) struct IndexPause {
-    pub physical_rewrite: bool,
+    pub kind: PauseKind,
     pub started_at: Instant,
     pub id: String,
 }
@@ -117,7 +124,7 @@ pub(in crate::write) struct IndexPause {
 impl From<&str> for IndexPause {
     fn from(id: &str) -> Self {
         Self {
-            physical_rewrite: false,
+            kind: PauseKind::LegacySameC,
             started_at: Instant::now(),
             id: id.to_owned(),
         }
@@ -141,14 +148,6 @@ pub(in crate::write) struct IndexState {
 }
 
 impl IndexState {
-    /// Consume the pause once, including after an uncertain publication resumes.
-    pub(in crate::write) fn release_pause(&mut self) -> Option<Duration> {
-        self.pause
-            .take()
-            .filter(|p| p.physical_rewrite)
-            .map(|p| p.started_at.elapsed())
-    }
-
     pub fn new(
         schema: Arc<TableDef>,
         tail: RunPin,

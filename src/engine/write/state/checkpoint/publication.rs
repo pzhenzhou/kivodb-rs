@@ -136,6 +136,28 @@ pub struct CheckpointSample {
     pub physical_remap: Duration,
     pub current_cas: Duration,
     pub local_switch: Duration,
+    /// Advancing priority pauses released by a switch or a failed attempt.
+    pub advancing_index_pause_count: u64,
+    /// Cumulative time with Q paused for advancing priority.
+    pub advancing_index_pause_total_us: u64,
+    /// Longest advancing priority pause over the table lifetime.
+    pub advancing_index_pause_max_us: u64,
+    /// Advancing attempts that lost the equal-Q switch.
+    pub catch_up_switch_races: u64,
+    /// Priority acquisitions due to pool pressure before the retry limit.
+    pub priority_pool_pressure_count: u64,
+    /// Sum of live Q minus the completed endpoint at priority acquisition.
+    pub priority_delta_revisions_total: u64,
+    /// Largest priority suffix over the table lifetime, in revisions.
+    pub priority_delta_revisions_max: u64,
+    /// Priority predecessor lookup time, including lookup waits.
+    pub priority_lookup_us: u64,
+    /// Time executing priority rebinds on blocking workers.
+    pub priority_rebind_us: u64,
+    /// Priority rebind queue time through permit acquisition and worker dispatch.
+    pub priority_cpu_queue_us: u64,
+    /// Time retiring completed priority work after releasing the pause.
+    pub priority_release_roots_us: u64,
     pub overlay_rebase: Duration,
     pub exact_prepare: Duration,
     pub exact_shard_upload: Duration,

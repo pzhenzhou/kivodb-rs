@@ -123,10 +123,8 @@ impl Entry {
             && u128::from(self.bytes()) * config.merge_base as u128 <= config.target_bytes as u128
     }
 
-    pub(super) fn packable(&self, config: &CompactionConfig) -> bool {
-        self.live() > 0
-            && self.live() < config.target_rows as u64
-            && self.bytes() < config.target_bytes
+    pub(super) fn packable(&self, config: &CompactionConfig, pack_rows: usize) -> bool {
+        self.live() > 0 && self.live() < pack_rows as u64 && self.bytes() < config.target_bytes
     }
 
     pub(super) fn purge(&self, config: &CompactionConfig) -> bool {
@@ -253,6 +251,7 @@ pub(crate) struct Catalog {
     /// Last change to Base geometry or live mass. Patch-only cuts keep it.
     pub layout: Generation,
     pub descriptors: Generation,
+    rows_per_file: usize,
     debt: Option<Debt>,
     pub ordinal_due: bool,
     pub entries: OrdMap<Vec<u8>, Arc<Entry>>,
@@ -263,6 +262,7 @@ impl Catalog {
     pub fn empty(
         identity: TableHistory,
         generation: Generation,
+        rows_per_file: usize,
         accounting: Option<Arc<Accounting>>,
     ) -> Self {
         Self {
@@ -270,6 +270,7 @@ impl Catalog {
             generation,
             layout: generation,
             descriptors: generation,
+            rows_per_file,
             debt: None,
             ordinal_due: false,
             entries: OrdMap::new(),
@@ -361,12 +362,19 @@ impl Catalog {
         Ok(next)
     }
 
+    // Packing should repair fragmentation without rewriting normal checkpoint files
+    // just because overlap reduction has a larger output budget.
+    pub(super) fn pack_rows(&self, config: &CompactionConfig) -> usize {
+        self.rows_per_file.min(config.target_rows)
+    }
+
     // FileKey order starts with the cluster minimum. Only the largest
     // fan_in ends matter for the trigger. Selection computes the exact peak.
     fn debt(&self, config: &CompactionConfig) -> Debt {
         if let Some(debt) = self.debt {
             return debt;
         }
+        let pack_rows = self.pack_rows(config);
         let mut debt = Debt::default();
         let mut ends = Vec::<&[u8]>::with_capacity(config.fan_in);
         for file in self.entries.values() {
@@ -374,7 +382,7 @@ impl Catalog {
                 debt.purge = true;
                 break;
             }
-            debt.small += usize::from(file.packable(config));
+            debt.small += usize::from(file.packable(config, pack_rows));
             let (min, max) = file.bounds();
             ends.retain(|end| *end >= min);
             ends.push(max);
@@ -481,6 +489,7 @@ impl Catalog {
         source: &dyn DescriptorSource,
         snapshot: Arc<DirectorySnapshot>,
         config: &CompactionConfig,
+        rows_per_file: usize,
         deadline: Instant,
         lease: Retained,
         accounting: Option<Arc<Accounting>>,
@@ -503,6 +512,7 @@ impl Catalog {
         let mut catalog = Self::empty(
             snapshot.identity.clone(),
             Generation(snapshot.generation),
+            rows_per_file,
             accounting,
         );
         let mut previous = None;
