@@ -90,12 +90,6 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         "tail_chunks": scan.tail_chunks,
         "tail_stage1_survivor_rows": scan.tail_stage1_survivor_rows,
         "tail_dynamic_extract_rows": scan.tail_dynamic_extract_rows,
-        "tail_dynamic_raw_extract_rows": scan.tail_dynamic_raw_extract_rows,
-        "tail_dynamic_sealed_fill_rows": scan.tail_dynamic_sealed_fill_rows,
-        "tail_dynamic_sealed_direct_rows": scan.tail_dynamic_sealed_direct_rows,
-        "tail_dynamic_overlay_rows": scan.tail_dynamic_overlay_rows,
-        "tail_dynamic_sealed_hit_rows": scan.tail_dynamic_sealed_hit_rows,
-        "tail_dynamic_sealed_requested_rows": scan.tail_dynamic_sealed_requested_rows,
         "tail_poll_max_us": scan.tail_poll_max_us,
         "read_async_spawn_to_poll_us": scan.read_async_spawn_to_poll_us,
         "read_blocking_queue_us": scan.read_blocking_queue_us,
@@ -150,50 +144,6 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         (
             "checkpoint_prepare_columns_us",
             dur_us(checkpoint.prepare_columns),
-        ),
-        (
-            "checkpoint_prepare_columns_files",
-            checkpoint.prepare_columns_files,
-        ),
-        (
-            "checkpoint_prepare_columns_blocks",
-            checkpoint.prepare_columns_blocks,
-        ),
-        (
-            "checkpoint_prepare_columns_new_rows",
-            checkpoint.prepare_columns_new_rows,
-        ),
-        (
-            "checkpoint_prepare_columns_carried_rows",
-            checkpoint.prepare_columns_carried_rows,
-        ),
-        (
-            "checkpoint_prepare_columns_read_decode_us",
-            checkpoint.prepare_columns_read_decode_us,
-        ),
-        (
-            "checkpoint_prepare_columns_encode_us",
-            checkpoint.prepare_columns_encode_us,
-        ),
-        (
-            "checkpoint_prepare_columns_jobs_wait_us",
-            checkpoint.prepare_columns_jobs_wait_us,
-        ),
-        (
-            "checkpoint_prepare_columns_rejected_files",
-            checkpoint.prepare_columns_rejected_files,
-        ),
-        (
-            "checkpoint_prepare_columns_rejected_us",
-            checkpoint.prepare_columns_rejected_us,
-        ),
-        (
-            "checkpoint_prepare_columns_dense_rejections",
-            checkpoint.prepare_columns_dense_rejections,
-        ),
-        (
-            "checkpoint_prepare_columns_density_rejections",
-            checkpoint.prepare_columns_density_rejections,
         ),
         ("checkpoint_data_encode_us", dur_us(checkpoint.data_encode)),
         (

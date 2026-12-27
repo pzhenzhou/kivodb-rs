@@ -257,7 +257,6 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             });
             let owner = table_ref.clone();
             let encoder = writer.clone();
-            let prepare_round = round.clone();
             let encoding = writer.enter_mandatory_encode();
             let result = task::spawn_blocking(move || {
                 let mut directory = directory;
@@ -274,24 +273,13 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             let _timer = crate::common::metrics::ElapsedMicros::start(
                                 &table.checkpoint_timings.prepare_columns_us,
                             );
-                            let wait = prepare_round.jobs_wait_us();
-                            let prepared = tokio::runtime::Handle::current().block_on(
-                                super::columns::prepare(
-                                    table,
-                                    physical,
-                                    &encoder,
-                                    &work_config,
-                                    deadline,
-                                ),
-                            );
-                            table
-                                .checkpoint_timings
-                                .prepare_columns_jobs_wait_us
-                                .fetch_add(
-                                    prepare_round.jobs_wait_us() - wait,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                            prepared?
+                            tokio::runtime::Handle::current().block_on(super::columns::prepare(
+                                table,
+                                physical,
+                                &encoder,
+                                &work_config,
+                                deadline,
+                            ))?
                         };
                         super::cut::build(
                             table,

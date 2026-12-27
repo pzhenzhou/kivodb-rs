@@ -772,7 +772,6 @@ impl Fixture {
                 schemas: Arc::default(),
             },
             tail_cache: Arc::new(crate::query::exec::tail_cache::TailCache::new(0).await),
-            cpu_slots: crate::query::exec::cpu_slots::QueryCpuSlots::new(4),
             _executor: executor,
             partitions,
             probe: Arc::default(),

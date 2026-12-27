@@ -128,19 +128,6 @@ pub struct CheckpointSample {
     /// Sub-stages included in sort_winners.
     pub cut_endpoint: Duration,
     pub prepare_columns: Duration,
-    /// Attempted advancing preparation only. Rejected work overlaps the other
-    /// counters. Encode time includes mandatory FIFO wait.
-    pub prepare_columns_files: u64,
-    pub prepare_columns_blocks: u64,
-    pub prepare_columns_new_rows: u64,
-    pub prepare_columns_carried_rows: u64,
-    pub prepare_columns_read_decode_us: u64,
-    pub prepare_columns_encode_us: u64,
-    pub prepare_columns_jobs_wait_us: u64,
-    pub prepare_columns_rejected_files: u64,
-    pub prepare_columns_rejected_us: u64,
-    pub prepare_columns_dense_rejections: u64,
-    pub prepare_columns_density_rejections: u64,
     pub sort_winners: Duration,
     pub data_encode: Duration,
     pub upload_files: Duration,

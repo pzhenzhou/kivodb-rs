@@ -715,13 +715,6 @@ async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
     assert!(after_sample.tail_chunks > before_sample.tail_chunks);
     assert!(after_sample.tail_stage1_survivor_rows > before_sample.tail_stage1_survivor_rows);
     assert!(after_sample.tail_dynamic_extract_rows > before_sample.tail_dynamic_extract_rows);
-    assert_eq!(
-        after_sample.tail_dynamic_extract_rows,
-        after_sample.tail_dynamic_raw_extract_rows
-            + after_sample.tail_dynamic_sealed_fill_rows
-            + after_sample.tail_dynamic_sealed_direct_rows
-            + after_sample.tail_dynamic_overlay_rows
-    );
 
     db.close().await.unwrap();
 }
@@ -847,36 +840,13 @@ async fn sealed_tail_virtual_paths_overlay_only_replacements() {
         9
     );
 
+    // The 254 survivors request 762 path values. Only row 6 needs extraction.
     let before = table.read_sample();
     assert_eq!(read(&table, QueryRequest::new(sql)).await, reference);
     let after = table.read_sample();
     assert_eq!(
         after.tail_dynamic_extract_rows - before.tail_dynamic_extract_rows,
         3
-    );
-    assert_eq!(
-        after.tail_dynamic_overlay_rows - before.tail_dynamic_overlay_rows,
-        3
-    );
-    assert_eq!(
-        after.tail_dynamic_sealed_fill_rows,
-        before.tail_dynamic_sealed_fill_rows
-    );
-    assert_eq!(
-        after.tail_dynamic_sealed_direct_rows,
-        before.tail_dynamic_sealed_direct_rows
-    );
-    assert_eq!(
-        after.tail_dynamic_raw_extract_rows,
-        before.tail_dynamic_raw_extract_rows
-    );
-    assert_eq!(
-        after.tail_dynamic_sealed_hit_rows - before.tail_dynamic_sealed_hit_rows,
-        3 * 254
-    );
-    assert_eq!(
-        after.tail_dynamic_sealed_requested_rows - before.tail_dynamic_sealed_requested_rows,
-        3 * 254
     );
     db.close().await.unwrap();
 }

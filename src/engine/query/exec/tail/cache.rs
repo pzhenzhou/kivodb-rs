@@ -28,7 +28,6 @@ use crate::query::cache::tail_block::{BorrowedTail, RevisionSpan, TailField};
 pub(in crate::query) use crate::query::cache::tail_block::{SealedTailBlock, TailBlockKey};
 use crate::query::dynamic::extract::{self, VirtualDynamicColumn};
 use crate::query::error;
-use crate::query::sample::TailDynamicWork;
 use crate::query::snapshot::QuerySnapshot;
 use crate::query::source::filter::ScanFilter;
 use crate::storage::runs::TailBounds;
@@ -202,12 +201,9 @@ impl SealedRead<'_> {
         &self,
         spec: &VirtualDynamicColumn,
         rows: &Rows,
-    ) -> Result<(ArrayRef, TailDynamicWork), EngineError> {
+    ) -> Result<(ArrayRef, u64), EngineError> {
         let needed = rows.count();
-        let mut work = TailDynamicWork {
-            sealed_requested_rows: needed as u64,
-            ..Default::default()
-        };
+        let mut extracted_rows = 0;
         let slot = self.slot(
             spec.source_index,
             spec.field_names.clone(),
@@ -222,18 +218,14 @@ impl SealedRead<'_> {
             let source = self.clean_column(spec.source_index)?;
             let _space = self.mem.reserve(rows.gather_bound(source.part())?)?;
             let input = rows.gather(source.part(), false)?;
-            work.sealed_direct_rows = needed as u64;
-            return Ok((self.mem.extract(&input, spec)?, work));
+            return Ok((self.mem.extract(&input, spec)?, needed as u64));
         } else {
             self.cache.field(slot, self.pool, || {
                 let source = self.clean_column(spec.source_index)?;
-                work.sealed_fill_rows = self.block.rows as u64;
+                extracted_rows = self.block.rows as u64;
                 self.mem.extract(source.part(), spec)
             })?
         };
-        if work.sealed_fill_rows == 0 {
-            work.sealed_hit_rows = needed as u64;
-        }
         let view = self.snapshot.view();
         let updates = view.roots().updates();
         let field = view.schema().fields()[spec.source_index].id;
@@ -241,7 +233,7 @@ impl SealedRead<'_> {
         if !self.block.spans.iter().any(|span| {
             updates.touches(&Container::Tail(span.csn), field) && selected(span).count() != 0
         }) {
-            return Ok((full.select(rows, self.mem, true)?, work));
+            return Ok((full.select(rows, self.mem, true)?, extracted_rows));
         }
 
         let staging = self.mem.window();
@@ -284,10 +276,10 @@ impl SealedRead<'_> {
                 span_rows.ordinals(span.source_start),
                 spec,
             )?;
-            work.overlay_rows += count as u64;
+            extracted_rows += count as u64;
             parts.push(result);
         }
-        Ok((self.mem.assemble(&parts)?, work))
+        Ok((self.mem.assemble(&parts)?, extracted_rows))
     }
 }
 
@@ -431,8 +423,8 @@ impl TailCache {
         if let Some(array) = self.hit(&key, pool)? {
             return Ok(SealedColumn::Cached(array));
         }
-        // All fills run synchronously on the current CPU slot and never wait on
-        // I/O or quotas. Virtual fills only depend on declared slots.
+        // Fills run synchronously without waiting for I/O or quotas.
+        // Virtual fills depend only on declared columns.
         let flight = {
             let mut pending = self.flights.lock().map_err(|_| poisoned())?;
             pending.entry(key.clone()).or_default().clone()

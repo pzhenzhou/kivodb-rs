@@ -294,33 +294,10 @@ async fn m9_sparse_three_path_single_row_export() {
         let text = if id % 2 == 0 {json!(format!("x{id}"))} else {json!(id)};
         Some(json!({"a":{"a":{"a":{"dense":text}}},"b":{"b":{"b":{"mixed_val":id}}},"c":{"c":{"c":{"attr_000":text}}}}))
     }).collect::<Vec<_>>();
-    let before = f.table.checkpoint_sample();
     let batch = records(7680..8193, 0, &docs).project(&[0, 2]).unwrap();
     let rev = f.table.update(Update::new(batch)).await.unwrap();
     f.table.await_indexed(rev.commit_point()).await.unwrap();
     checkpoint(&f.table).await;
-
-    let after = f.table.checkpoint_sample();
-    assert_eq!(
-        after.prepare_columns_files - before.prepare_columns_files,
-        1
-    );
-    assert_eq!(
-        after.prepare_columns_blocks - before.prepare_columns_blocks,
-        2
-    );
-    assert_eq!(
-        after.prepare_columns_new_rows - before.prepare_columns_new_rows,
-        docs.len() as u64
-    );
-    assert_eq!(
-        after.prepare_columns_carried_rows,
-        before.prepare_columns_carried_rows
-    );
-    assert_eq!(
-        after.prepare_columns_rejected_files,
-        before.prepare_columns_rejected_files
-    );
 
     let sql = "SELECT try_variant_get(value,'$.a.a.a.dense','VARCHAR'),
                 try_variant_get(value,'$.b.b.b.mixed_val','BIGINT'),

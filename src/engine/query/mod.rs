@@ -36,7 +36,6 @@ pub(crate) use self::cache::{Metadata, ReadCache, SelectionLoad};
 pub(crate) use self::dynamic::probe as path_probe;
 pub use self::exec::QueryCursor;
 pub(crate) use self::exec::RESULT_QUEUE;
-use self::exec::cpu_slots::QueryCpuSlots;
 #[cfg(test)]
 pub(crate) use self::exec::tail::{
     reset_test_counters as reset_tail_counters, test_counters as tail_counters,
@@ -104,7 +103,6 @@ pub(crate) struct QueryService {
     schemas: Arc<SchemaInference>,
     tail_cache: Arc<TailCache>,
     increments: Arc<IncrementCache>,
-    cpu_slots: Arc<QueryCpuSlots>,
     spill: OnceLock<Spill>,
     #[cfg(test)]
     pub(crate) probe: Arc<crate::runtime::probe::Probe>,
@@ -118,14 +116,13 @@ impl QueryService {
         executors: &Executors,
         objects: QueryObjects,
     ) -> Result<Self, EngineError> {
-        let groups = config
+        let read_workers = config
             .threads
             .groups()
             .map_err(|e| EngineError::InvalidInput {
                 reason: e.to_string(),
-            })?;
-        let read_workers = groups.read;
-        let host = std::thread::available_parallelism().map_or(1, usize::from);
+            })?
+            .read;
         let cache = Arc::new(ReadCache::new(config, executors.read.clone()));
         #[cfg(test)]
         let hooks = tests::Hooks::default();
@@ -154,7 +151,6 @@ impl QueryService {
             schemas: Arc::default(),
             cache,
             increments: Arc::new(IncrementCache::default()),
-            cpu_slots: QueryCpuSlots::for_host(groups, host),
             #[cfg(test)]
             probe: executors.probe.clone(),
             #[cfg(test)]
@@ -628,7 +624,6 @@ impl QueryService {
                 schemas: self.schemas.clone(),
             },
             tail_cache: self.tail_cache.clone(),
-            cpu_slots: self.cpu_slots.clone(),
             _executor: executor,
             partitions: limits.threads.get(),
             #[cfg(test)]

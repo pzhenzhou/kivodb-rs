@@ -27,7 +27,6 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::description::ScanDescription;
-use super::cpu_slots::QueryCpuSlots;
 use super::tail;
 use super::tail_cache::TailCache;
 use crate::domain::error::EngineError;
@@ -44,7 +43,6 @@ pub(in crate::query) struct ScanContext {
     pub schema: SchemaRef,
     pub base: BaseScan,
     pub tail_cache: Arc<TailCache>,
-    pub cpu_slots: Arc<QueryCpuSlots>,
     /// Keeps the Vortex runtime alive while a plan exists.
     pub _executor: Arc<QueryExecutor>,
     /// Maximum number of scan partitions for this query.
@@ -200,8 +198,7 @@ async fn run(
         ScanTask::Base { file, rows } => {
             file.start(&context.base.reads);
             let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
-            let registration = context.base.reads.registration.clone();
-            let stream = context
+            context
                 .base
                 .range(
                     &file,
@@ -216,8 +213,7 @@ async fn run(
                     &tail_filter,
                     task_context,
                 )
-                .await?;
-            Ok(context.cpu_slots.gate_stream(stream, registration))
+                .await
         }
         ScanTask::Tail(pages) => {
             context.base.reads.registration.record_tail_task();
@@ -225,7 +221,6 @@ async fn run(
                 context.snapshot.clone(),
                 context.base.reads.registration.clone(),
                 context.tail_cache.clone(),
-                context.cpu_slots.clone(),
                 pages,
                 projection,
                 output,

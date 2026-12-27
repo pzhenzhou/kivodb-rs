@@ -198,17 +198,6 @@ impl WriteTotalsCounters {
 pub(in crate::write) struct CheckpointTimings {
     pub(in crate::write) cut_endpoint_us: AtomicU64,
     pub(in crate::write) prepare_columns_us: AtomicU64,
-    pub(in crate::write) prepare_columns_files: AtomicU64,
-    pub(in crate::write) prepare_columns_blocks: AtomicU64,
-    pub(in crate::write) prepare_columns_new_rows: AtomicU64,
-    pub(in crate::write) prepare_columns_carried_rows: AtomicU64,
-    pub(in crate::write) prepare_columns_read_decode_us: AtomicU64,
-    pub(in crate::write) prepare_columns_encode_us: AtomicU64,
-    pub(in crate::write) prepare_columns_jobs_wait_us: AtomicU64,
-    pub(in crate::write) prepare_columns_rejected_files: AtomicU64,
-    pub(in crate::write) prepare_columns_rejected_us: AtomicU64,
-    pub(in crate::write) prepare_columns_dense_rejections: AtomicU64,
-    pub(in crate::write) prepare_columns_density_rejections: AtomicU64,
     pub(in crate::write) sort_winners_us: AtomicU64,
     pub(in crate::write) data_encode_us: AtomicU64,
     pub(in crate::write) upload_files_us: AtomicU64,
@@ -273,26 +262,6 @@ impl CheckpointTimings {
         sample.cut_endpoint = Duration::from_micros(self.cut_endpoint_us.load(Ordering::Relaxed));
         sample.prepare_columns =
             Duration::from_micros(self.prepare_columns_us.load(Ordering::Relaxed));
-        sample.prepare_columns_files = self.prepare_columns_files.load(Ordering::Relaxed);
-        sample.prepare_columns_blocks = self.prepare_columns_blocks.load(Ordering::Relaxed);
-        sample.prepare_columns_new_rows = self.prepare_columns_new_rows.load(Ordering::Relaxed);
-        sample.prepare_columns_carried_rows =
-            self.prepare_columns_carried_rows.load(Ordering::Relaxed);
-        sample.prepare_columns_read_decode_us =
-            self.prepare_columns_read_decode_us.load(Ordering::Relaxed);
-        sample.prepare_columns_encode_us = self.prepare_columns_encode_us.load(Ordering::Relaxed);
-        sample.prepare_columns_jobs_wait_us =
-            self.prepare_columns_jobs_wait_us.load(Ordering::Relaxed);
-        sample.prepare_columns_rejected_files =
-            self.prepare_columns_rejected_files.load(Ordering::Relaxed);
-        sample.prepare_columns_rejected_us =
-            self.prepare_columns_rejected_us.load(Ordering::Relaxed);
-        sample.prepare_columns_dense_rejections = self
-            .prepare_columns_dense_rejections
-            .load(Ordering::Relaxed);
-        sample.prepare_columns_density_rejections = self
-            .prepare_columns_density_rejections
-            .load(Ordering::Relaxed);
         sample.sort_winners = Duration::from_micros(self.sort_winners_us.load(Ordering::Relaxed));
         sample.data_encode = Duration::from_micros(self.data_encode_us.load(Ordering::Relaxed));
         sample.upload_files = Duration::from_micros(self.upload_files_us.load(Ordering::Relaxed));

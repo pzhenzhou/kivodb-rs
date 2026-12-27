@@ -45,30 +45,11 @@ pub(super) enum ScanInput {
     DynamicPatch,
 }
 
-/// Work for a single successful virtual path evaluation. Reuse includes joined fills.
-#[derive(Default)]
-pub(in crate::query) struct TailDynamicWork {
-    pub raw_extract_rows: u64,
-    pub sealed_fill_rows: u64,
-    pub sealed_direct_rows: u64,
-    pub overlay_rows: u64,
-    pub sealed_hit_rows: u64,
-    pub sealed_requested_rows: u64,
-}
-
-impl TailDynamicWork {
-    pub(in crate::query) fn extracted(&self) -> u64 {
-        self.raw_extract_rows + self.sealed_fill_rows + self.sealed_direct_rows + self.overlay_rows
-    }
-}
-
 /// Recorders of one table. A query records once, when its registration ends.
 #[derive(Debug, Default)]
 pub(crate) struct QueryMetrics {
     pub(in crate::query) owner: ReadOwner,
     queries: AtomicU64,
-    cpu_turn_ns: AtomicU64,
-    cpu_slot_wait_ns: AtomicU64,
     scan_polls: AtomicU64,
     scan_service_ns: AtomicU64,
     scan_partition_max_ns: AtomicU64,
@@ -86,12 +67,7 @@ pub(crate) struct QueryMetrics {
     query_read_retry_attempts: AtomicU64,
     tail_chunks: AtomicU64,
     tail_stage1_survivor_rows: AtomicU64,
-    tail_dynamic_raw_extract_rows: AtomicU64,
-    tail_dynamic_sealed_fill_rows: AtomicU64,
-    tail_dynamic_sealed_direct_rows: AtomicU64,
-    tail_dynamic_overlay_rows: AtomicU64,
-    tail_dynamic_sealed_hit_rows: AtomicU64,
-    tail_dynamic_sealed_requested_rows: AtomicU64,
+    tail_dynamic_extract_rows: AtomicU64,
     tail_poll_max_us: AtomicU64,
     read_async_spawn_to_poll_us: AtomicU64,
     read_blocking_queue_us: AtomicU64,
@@ -114,17 +90,6 @@ impl QueryMetrics {
         self.scan_partition_max_ns
             .fetch_max(active, Ordering::Relaxed);
         self.scan_poll_max_ns.fetch_max(longest, Ordering::Relaxed);
-    }
-
-    pub(super) fn cpu_turns(&self, ns: u64) {
-        self.cpu_turn_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
-    pub(super) fn slot_wait(&self, wait: Duration) {
-        self.cpu_slot_wait_ns.fetch_add(
-            u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
     }
 
     pub(super) fn record_selected(&self, files: usize) {
@@ -181,31 +146,9 @@ impl QueryMetrics {
             .fetch_add(rows, Ordering::Relaxed);
     }
 
-    pub(super) fn tail_dynamic_extract(&self, work: &TailDynamicWork) {
-        if work.raw_extract_rows != 0 {
-            self.tail_dynamic_raw_extract_rows
-                .fetch_add(work.raw_extract_rows, Ordering::Relaxed);
-        }
-        if work.sealed_fill_rows != 0 {
-            self.tail_dynamic_sealed_fill_rows
-                .fetch_add(work.sealed_fill_rows, Ordering::Relaxed);
-        }
-        if work.sealed_direct_rows != 0 {
-            self.tail_dynamic_sealed_direct_rows
-                .fetch_add(work.sealed_direct_rows, Ordering::Relaxed);
-        }
-        if work.overlay_rows != 0 {
-            self.tail_dynamic_overlay_rows
-                .fetch_add(work.overlay_rows, Ordering::Relaxed);
-        }
-        if work.sealed_hit_rows != 0 {
-            self.tail_dynamic_sealed_hit_rows
-                .fetch_add(work.sealed_hit_rows, Ordering::Relaxed);
-        }
-        if work.sealed_requested_rows != 0 {
-            self.tail_dynamic_sealed_requested_rows
-                .fetch_add(work.sealed_requested_rows, Ordering::Relaxed);
-        }
+    pub(crate) fn tail_dynamic_extract(&self, rows: u64) {
+        self.tail_dynamic_extract_rows
+            .fetch_add(rows, Ordering::Relaxed);
     }
 
     pub(crate) fn tail_poll_us(&self, micros: u64) {
@@ -237,21 +180,9 @@ impl QueryMetrics {
     pub(crate) fn sample(&self) -> ReadSample {
         let errors: [u64; ErrorClass::COUNT] =
             array::from_fn(|class| self.errors[class].load(Ordering::Relaxed));
-        let dynamic = TailDynamicWork {
-            raw_extract_rows: self.tail_dynamic_raw_extract_rows.load(Ordering::Relaxed),
-            sealed_fill_rows: self.tail_dynamic_sealed_fill_rows.load(Ordering::Relaxed),
-            sealed_direct_rows: self.tail_dynamic_sealed_direct_rows.load(Ordering::Relaxed),
-            overlay_rows: self.tail_dynamic_overlay_rows.load(Ordering::Relaxed),
-            sealed_hit_rows: self.tail_dynamic_sealed_hit_rows.load(Ordering::Relaxed),
-            sealed_requested_rows: self
-                .tail_dynamic_sealed_requested_rows
-                .load(Ordering::Relaxed),
-        };
         let scan_base_opens = self.scan_base_opens.load(Ordering::Relaxed);
         let scan_patch_opens = self.scan_patch_opens.load(Ordering::Relaxed);
         ReadSample {
-            cpu_turn_ns: self.cpu_turn_ns.load(Ordering::Relaxed),
-            cpu_slot_wait_ns: self.cpu_slot_wait_ns.load(Ordering::Relaxed),
             scan_polls: self.scan_polls.load(Ordering::Relaxed),
             scan_service_ns: self.scan_service_ns.load(Ordering::Relaxed),
             scan_partition_max_ns: self.scan_partition_max_ns.load(Ordering::Relaxed),
@@ -271,13 +202,7 @@ impl QueryMetrics {
             scan_crc_bytes: crate::storage::segment_checksum::crc_bytes(),
             tail_chunks: self.tail_chunks.load(Ordering::Relaxed),
             tail_stage1_survivor_rows: self.tail_stage1_survivor_rows.load(Ordering::Relaxed),
-            tail_dynamic_extract_rows: dynamic.extracted(),
-            tail_dynamic_raw_extract_rows: dynamic.raw_extract_rows,
-            tail_dynamic_sealed_fill_rows: dynamic.sealed_fill_rows,
-            tail_dynamic_sealed_direct_rows: dynamic.sealed_direct_rows,
-            tail_dynamic_overlay_rows: dynamic.overlay_rows,
-            tail_dynamic_sealed_hit_rows: dynamic.sealed_hit_rows,
-            tail_dynamic_sealed_requested_rows: dynamic.sealed_requested_rows,
+            tail_dynamic_extract_rows: self.tail_dynamic_extract_rows.load(Ordering::Relaxed),
             tail_poll_max_us: self.tail_poll_max_us.load(Ordering::Relaxed),
             read_async_spawn_to_poll_us: self.read_async_spawn_to_poll_us.load(Ordering::Relaxed),
             read_blocking_queue_us: self.read_blocking_queue_us.load(Ordering::Relaxed),
@@ -298,10 +223,6 @@ impl QueryMetrics {
 /// Cumulative read metrics of one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadSample {
-    /// Cumulative LAS turn time, measured as elapsed synchronous work.
-    pub cpu_turn_ns: u64,
-    /// Cumulative time queued for CPU slots through wake or cancellation.
-    pub cpu_slot_wait_ns: u64,
     /// Synchronous scan partition polls.
     pub scan_polls: u64,
     /// Sum of scan partition poll time, excluding suspension.
@@ -341,14 +262,8 @@ pub struct ReadSample {
     pub tail_chunks: u64,
     /// Total rows surviving stage-1 filter in `tail::eval_chunk`.
     pub tail_stage1_survivor_rows: u64,
-    /// Total rows processed by virtual `Dynamic` extraction in `tail::eval_chunk`.
+    /// Rows extracted for virtual `Dynamic` paths, including fills and selected replacements.
     pub tail_dynamic_extract_rows: u64,
-    pub tail_dynamic_raw_extract_rows: u64,
-    pub tail_dynamic_sealed_fill_rows: u64,
-    pub tail_dynamic_sealed_direct_rows: u64,
-    pub tail_dynamic_overlay_rows: u64,
-    pub tail_dynamic_sealed_hit_rows: u64,
-    pub tail_dynamic_sealed_requested_rows: u64,
     /// Maximum single-chunk evaluation latency in microseconds in `tail::scan`.
     pub tail_poll_max_us: u64,
     /// Cumulative dispatch delay from `read.spawn` to first poll in microseconds.

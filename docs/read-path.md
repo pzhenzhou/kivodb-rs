@@ -171,11 +171,12 @@ checkpoints. Slow streaming queries retain pinned snapshot leases until their
 cursors drop; write backpressure accounts for those retained bytes without
 failing active queries.
 
-The engine bounds planning concurrency, reserves execution memory before
-scanning, and schedules file ranges and tail groups via a shared work queue so
-concurrency stays independent of file count. Poll-level Least-Attained-Service
-(LAS) CPU scheduling keeps short lookups and narrow filters ahead of heavy
-scans, and sorts/aggregates spill to bounded local disk.
+The engine bounds planning concurrency and reserves execution memory before
+scanning. DataFusion partitions pull file ranges and Tail groups from a shared
+queue. The query's partition limit bounds scan concurrency independently of
+file count. Scan and primary-key streams use DataFusion cooperative execution.
+Tail scans also yield between chunks. Sorts and aggregates spill to bounded
+local disk.
 
 Remote reads share a bounded retry budget against pinned object versions.
 Unrecoverable read or integrity errors fail the result stream rather than

@@ -14,7 +14,6 @@ use crate::query::dynamic::extract;
 use crate::query::dynamic::extract::VirtualDynamicColumn;
 use crate::query::exec::views::retained;
 use crate::query::registry::Registration;
-use crate::query::sample::TailDynamicWork;
 use crate::query::snapshot::QuerySnapshot;
 use crate::query::source::conform;
 
@@ -190,7 +189,7 @@ impl<'a> Window<'a> {
         spec: &VirtualDynamicColumn,
         reg: &Registration,
     ) -> Result<ArrayRef, EngineError> {
-        let (array, work) = match self.source {
+        let (array, extracted_rows) = match self.source {
             Source::Raw(chunk) => {
                 if self
                     .dynamic
@@ -220,28 +219,23 @@ impl<'a> Window<'a> {
                 } else {
                     self.mem.assemble(&parts)?
                 };
-                (
-                    array,
-                    TailDynamicWork {
-                        raw_extract_rows: self.rows.count() as u64,
-                        ..Default::default()
-                    },
-                )
+                (array, self.rows.count() as u64)
             }
             Source::Sealed(work, cache) => self
                 .sealed_read(work, cache, reg)
                 .virtual_column(spec, &self.rows)?,
         };
-        reg.record_tail_dynamic_extract(&work);
-        #[cfg(test)]
-        if work.extracted() > 0 {
-            let extracted_rows = work.extracted();
-            let mut map = super::counters_map().lock().unwrap();
-            let entry = map
-                .entry(self.snapshot.view().identity().clone())
-                .or_default();
-            entry.extract_calls += 1;
-            entry.extract_rows += extracted_rows;
+        if extracted_rows > 0 {
+            reg.record_tail_dynamic_extract(extracted_rows);
+            #[cfg(test)]
+            {
+                let mut map = super::counters_map().lock().unwrap();
+                let entry = map
+                    .entry(self.snapshot.view().identity().clone())
+                    .or_default();
+                entry.extract_calls += 1;
+                entry.extract_rows += extracted_rows;
+            }
         }
         Ok(array)
     }

@@ -192,8 +192,6 @@ pub fn metric_scopes() -> Value {
         "process_cumulative": ["scan_crc_bytes"],
         "inclusive_timers": {
             "checkpoint_sort_winners_us": ["checkpoint_cut_endpoint_us", "checkpoint_prepare_columns_us", "checkpoint_overlay_rebase_us"],
-            "checkpoint_prepare_columns_us": ["checkpoint_prepare_columns_read_decode_us", "checkpoint_prepare_columns_encode_us", "checkpoint_prepare_columns_rejected_us (can overlap)"],
-            "checkpoint_prepare_columns_encode_us": ["checkpoint_prepare_columns_jobs_wait_us"],
             "checkpoint_freeze_us": ["checkpoint_upload_files_us (can overlap)", "checkpoint_exact_prepare_us", "checkpoint_exact_shard_upload_us"]
         },
         "cache_delivery_bytes": ["ram", "shared", "disk", "origin"],
@@ -369,10 +367,6 @@ fn cumulative_column_work_exports_conversion_by_phase() {
     assert_eq!(work["fill_us"], json!([2, 3, 4]));
     assert_eq!(work["conversion_us"], json!([5, 7, 11]));
     assert_eq!(work["conversion_rows"], json!([13, 17, 19]));
-    assert_eq!(
-        metric_scopes()["inclusive_timers"]["checkpoint_prepare_columns_encode_us"],
-        json!(["checkpoint_prepare_columns_jobs_wait_us"])
-    );
 }
 
 /// Cumulative counters and gauges outside the measured window. The locked
@@ -395,8 +389,6 @@ pub fn diagnostics(
         "decoded_charged_bytes": cache.decoded_charged_bytes,
         "column_work": column_work(&sample),
         "scan_service": {
-            "cpu_turn_ns": read.cpu_turn_ns,
-            "cpu_slot_wait_ns": read.cpu_slot_wait_ns,
             "scan_polls": read.scan_polls,
             "scan_service_ns": read.scan_service_ns,
             "scan_partition_max_ns": read.scan_partition_max_ns,

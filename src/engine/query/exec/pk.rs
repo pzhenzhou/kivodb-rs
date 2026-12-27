@@ -21,7 +21,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{TryStreamExt, stream};
 
 pub(in crate::query) use super::pk_fetch::KeyHit;
 use super::pk_fetch::RowFetch;
@@ -259,23 +259,16 @@ impl ExecutionPlan for PkLookupExec {
                 output: &schema,
             }
             .fetch(hits, task_context, |_| ())
-            .await?
-            .map_ok(|(batch, _)| batch);
-            let stream = stream.map(move |batch| {
+            .await?;
+            Ok::<_, EngineError>(stream.map_ok(move |(batch, _)| {
                 let _owners = (&charge, &context, &keys);
                 batch
-            });
-            Ok::<SendableRecordBatchStream, EngineError>(Box::pin(RecordBatchStreamAdapter::new(
-                schema, stream,
-            )))
+            }))
         };
         let stream = RecordBatchStreamAdapter::new(
             self.schema.clone(),
             stream::once(batch).map_err(to_datafusion).try_flatten(),
         );
-        Ok(make_cooperative(self.context.cpu_slots.gate_stream(
-            Box::pin(stream),
-            self.context.base.reads.registration.clone(),
-        )))
+        Ok(make_cooperative(Box::pin(stream)))
     }
 }
