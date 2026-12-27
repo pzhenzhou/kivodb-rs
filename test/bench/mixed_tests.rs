@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+#[path = "mixed/dynamic_tests.rs"]
+mod dynamic_tests;
+#[path = "mixed/engine.rs"]
+mod engine;
 #[path = "mixed/metrics.rs"]
 mod metrics;
 #[path = "mixed/operation.rs"]
@@ -1288,4 +1292,342 @@ fn selected_profile_is_skipped_without_artifacts_off_linux() {
     );
     profile.finish();
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn query_quantiles_merge_samples_across_policies_only() {
+    let mut buckets = metrics::Metrics::new();
+    let mut expected = metrics::Distribution::default();
+    for (policy, n, us) in [("real_time", 95, 10), ("indexed", 5, 500)] {
+        let stats = buckets
+            .entry(format!("query/path/one/{policy}"))
+            .or_default();
+        stats.finished = n;
+        stats.completed_in_load = n - 1;
+        for _ in 0..n {
+            stats.latency.record(Duration::from_micros(us));
+            expected.record(Duration::from_micros(us));
+        }
+        stats.latency.record(Duration::MAX);
+        expected.record(Duration::MAX);
+    }
+    buckets.entry("write/insert".into()).or_default().finished = 7;
+    let merged = metrics::query_aggregates(&buckets).unwrap();
+    assert_eq!(merged.as_object().unwrap().len(), 1);
+    let query = &merged["path/one"];
+    assert_eq!(query["completed"], 100);
+    assert_eq!(query["completed_in_load"], 98);
+    assert_eq!(query["latency"], expected.json());
+    assert_eq!(query["latency"]["p90_us"], 10);
+    assert_eq!(query["latency"]["overflow"], 2);
+    assert_eq!(query["index_wait"]["samples"], 0);
+    assert!(query["index_wait"]["p95_us"].is_null());
+}
+
+#[test]
+fn checkpoint_other_excludes_two_children_and_rejects_split_samples() {
+    let mut end = json!({"checkpoint_sort_winners_us": 140, "checkpoint_cut_endpoint_us": 30,
+        "checkpoint_prepare_columns_us": 50, "checkpoint_overlay_rebase_us": 20});
+    let start = json!({"checkpoint_sort_winners_us": 50, "checkpoint_cut_endpoint_us": 10,
+        "checkpoint_prepare_columns_us": 10});
+    assert_eq!(metrics::checkpoint_sort_other_us(&start, &end), Some(30));
+    end["checkpoint_sort_winners_us"] = json!(90);
+    assert_eq!(metrics::checkpoint_sort_other_us(&start, &end), None);
+}
+
+#[test]
+fn engine_hash_keeps_configured_namespace_and_non_path_options() {
+    let mut config = json!({
+        "wal":{"dir": "tmp/a/wal"}, "s3":{"prefix":"bench/a/"},
+        "query":{"spill":{"dir":"spill"}, "cache":{"disk_io_threads":2,"disk_dir":"cache"}},
+        "checkpoint":{"directory":"tmp/a/checkpoints"}
+    });
+    let expected = "9903e22c53bb89c22e8cc5ddaa1c13733ad394c0455d4fd97cb3ef4420053569";
+    assert_eq!(
+        metrics::engine_config_sha256(&config, "a").unwrap(),
+        expected
+    );
+    config["s3"]["prefix"] = json!("bench/b/");
+    config["wal"]["dir"] = json!("tmp/b/wal");
+    assert_eq!(
+        metrics::engine_config_sha256(&config, "b").unwrap(),
+        expected
+    );
+    assert_ne!(
+        metrics::engine_config_sha256(&config, "a").unwrap(),
+        expected
+    );
+    config["query"]["cache"]["disk_io_threads"] = json!(null);
+    assert_ne!(
+        metrics::engine_config_sha256(&config, "b").unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn summary_separates_lifetime_highs_from_stage_deltas() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = json!({"rounds":[{
+        "round_id":1,
+        "start":{"tail_poll_max_us":100},
+        "end_of_load":{"tail_poll_max_us":100},
+        "after_drain":{"tail_poll_max_us":120}
+    }]});
+    metrics::persist(dir.path(), &report).unwrap();
+    let summary = std::fs::read_to_string(dir.path().join("summary.md")).unwrap();
+    assert!(summary.contains("| 1 | tail_poll_max_us | 100 | 100 | 120 | false | true |"));
+    assert!(!summary.contains("maxPoll"));
+    assert!(summary.contains("Samples | p50 µs | p90 µs | p95 µs | p99 µs"));
+}
+
+#[test]
+fn isolated_modes_plan_only_the_requested_lane() {
+    let parse = |args: Vec<&str>| Settings::load_from(lexopt::Parser::from_args(args));
+    assert!(json!(Settings::default()).get("mode").is_none());
+    for args in [
+        vec!["--mode", "cold-read"],
+        vec!["--mode", "cold-read", "--queries", "dense,whole"],
+        vec![
+            "--mode",
+            "cold-read",
+            "--queries",
+            "dense",
+            "--policies",
+            "real_time,indexed,wait_indexed",
+        ],
+        vec![
+            "--mode",
+            "cold-read",
+            "--queries",
+            "dense",
+            "--warmup-seconds",
+            "1",
+        ],
+        vec!["--mode", "warm-read"],
+        vec!["--mode", "write", "--warmup-seconds", "1"],
+        vec!["--mode", "write", "--write-batches-per-sec", "0"],
+    ] {
+        assert!(parse(args.clone()).is_err(), "{args:?}");
+    }
+    for (args, expected) in [
+        (
+            vec!["--mode", "cold-read", "--queries", "dense"],
+            vec![(1.0, 0.0)],
+        ),
+        (
+            vec!["--mode", "warm-read", "--warmup-seconds", "1"],
+            vec![(12.0, 0.0)],
+        ),
+        (
+            vec!["--mode", "write", "--steps", "1,2"],
+            vec![(0.0, 12.0), (0.0, 24.0)],
+        ),
+    ] {
+        let settings = parse(args).unwrap().unwrap();
+        let plans = schedule::round_plans(&settings);
+        assert_eq!(plans.len(), settings.planned_round_count());
+        assert_eq!(
+            plans
+                .iter()
+                .map(|p| (p.read_rate, p.write_rate))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn implicit_and_explicit_mixed_settings_are_equivalent() -> Result<()> {
+    let parse =
+        |args: Vec<&str>| Settings::load_from(lexopt::Parser::from_args(args)).map(Option::unwrap);
+    let defaults = parse(vec![])?;
+    assert_eq!(defaults.mode, settings::Mode::Mixed);
+    assert_eq!(json!(defaults), json!(Settings::default()));
+    assert_eq!(json!(defaults), json!(parse(vec!["--mode", "mixed"])?));
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("settings.toml");
+    let path = file.to_str().unwrap();
+    let config = "policies = ['indexed', 'real_time']\nduration = '12m'\nsteps = [0.5, 1.0]";
+    let cli = parse(vec![
+        "--policies",
+        "indexed,real_time",
+        "--duration",
+        "12m",
+        "--steps",
+        "0.5,1.0",
+    ])?;
+    for mode in ["", "mode = 'mixed'\n"] {
+        std::fs::write(&file, format!("{mode}{config}"))?;
+        let from_file = parse(vec!["--config", path])?;
+        assert_eq!(from_file.mode, settings::Mode::Mixed);
+        assert_eq!(json!(from_file), json!(cli));
+    }
+    let generator = Generator::load(&defaults.schema, &defaults.workload, 47, 70000, 16, &[])?;
+    assert!(!generator.workload.report_base_vortex_bytes);
+    assert!(
+        json!(generator.workload)
+            .get("report_base_vortex_bytes")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn dynamic_focus_query_contract() -> Result<()> {
+    let generator = Generator::load(
+        Path::new("test/bench/workloads/dynamic-focus.sql"),
+        Path::new("test/bench/workloads/dynamic-focus.toml"),
+        47,
+        70000,
+        16,
+        &[],
+    )?;
+    let workload = &generator.workload;
+    assert!(workload.report_base_vortex_bytes);
+    assert_eq!(workload.checks.len(), 9);
+    assert_eq!(workload.queries.len(), 7);
+    assert_eq!(workload.queries.iter().map(|q| q.weight).sum::<u32>(), 100);
+    for (query, (id, weight)) in workload.queries.iter().zip([
+        ("dense", 20),
+        ("sparse", 15),
+        ("missing", 10),
+        ("mixed", 15),
+        ("multi", 20),
+        ("dynamic-in", 15),
+        ("whole", 5),
+    ]) {
+        assert_eq!((query.id.as_str(), query.weight), (id, weight));
+        assert_eq!((query.window_hours, query.lookback_hours), (1, 24));
+        assert_eq!(json!(query.params), json!(["start", "end"]));
+        let sql = query.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            sql.contains(
+                r#"WHERE "timestamp" >= $1 AND "timestamp" < $2 AND event_name <> 'probe'"#
+            )
+        );
+        assert!(sql.ends_with("GROUP BY event_name ORDER BY event_name LIMIT 4"));
+        assert!(!sql.contains("{{"));
+        if id == "dynamic-in" {
+            assert!(sql.contains("try_variant_get(value, '$.category', 'VARCHAR') IN ( 'checkout', 'transfer', 'purchase', 'register' )"));
+        } else if id == "whole" {
+            assert!(sql.contains("sum(octet_length(variant_to_json(value)))"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dynamic_focus_payload_is_mixed_deterministic_and_bounded() {
+    use arrow_array::{BinaryArray, StructArray};
+    let load = |schema: &str| {
+        Generator::load(
+            Path::new(schema),
+            Path::new("test/bench/workloads/dynamic-focus.toml"),
+            47,
+            1024,
+            16,
+            &[],
+        )
+    };
+    assert!(
+        load("test/bench/workloads/behavior-wide.sql")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("MIXED")
+    );
+    let generator = load("test/bench/workloads/dynamic-focus.sql").unwrap();
+    assert_eq!(generator.physical_columns, 6);
+    assert_eq!(generator.workload.queries.len(), 7);
+    assert_eq!(generator.workload.update_columns, ["value"]);
+    let mut bytes = 0;
+    let mut text = 0;
+    for start in (0..65536).step_by(4096) {
+        let ids: Vec<i64> = (start..start + 4096).collect();
+        let batch = generator
+            .batch(&ids, Mutation::Insert, SchemaPhase::Initial)
+            .unwrap();
+        let value = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let [meta, data] = [0, 1].map(|i| {
+            value
+                .column(i)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+        });
+        if start == 0 {
+            assert_eq!(
+                batch,
+                generator
+                    .batch(&ids, Mutation::Insert, SchemaPhase::Initial)
+                    .unwrap()
+            );
+            let update = generator
+                .batch(&ids, Mutation::Update, SchemaPhase::Evolved)
+                .unwrap();
+            assert_eq!(update.num_columns(), 2);
+            assert_eq!(
+                batch.column_by_name("event_id"),
+                update.column_by_name("event_id")
+            );
+            assert_ne!(
+                batch.column_by_name("value"),
+                update.column_by_name("value")
+            );
+            let correct = generator
+                .batch(&ids, Mutation::Correct, SchemaPhase::Evolved)
+                .unwrap();
+            assert_eq!(generator.path_sample()["distinct_generated_paths"], 136);
+            for (op, records) in [
+                (Mutation::Insert, &batch),
+                (Mutation::Correct, &correct),
+                (Mutation::Update, &update),
+            ] {
+                let actual = records.get_array_memory_size();
+                let budget = generator.estimated_write_bytes(ids.len(), op);
+                println!(
+                    "{op:?} rows={} arrow_bytes={actual} budget={budget}",
+                    ids.len()
+                );
+                assert!(budget >= actual);
+            }
+        }
+        for (row, &id) in ids.iter().enumerate() {
+            bytes += meta.value_length(row) as usize + data.value_length(row) as usize;
+            let doc = parquet_variant::Variant::new(meta.value(row), data.value(row));
+            let obj = doc.as_object().unwrap();
+            assert_eq!(obj.get("dense").unwrap().as_string().unwrap().len(), 16);
+            for name in ["p0", "p1", "p2", "p3", "p4"] {
+                let field = obj.get(name).unwrap();
+                let sibling = field.as_string().unwrap();
+                assert_eq!(sibling.len(), 64);
+                assert_ne!(&sibling[..32], &sibling[32..]);
+            }
+            assert_eq!(obj.get("category").unwrap().as_string().unwrap().len(), 8);
+            let mixed = obj.get("mixed_val").unwrap();
+            if id % 5 == 0 {
+                assert!(mixed.as_string().unwrap().parse::<i64>().is_err());
+                text += 1;
+            } else {
+                assert_eq!(mixed.as_int64(), Some(10_000_000_000 + id));
+            }
+            assert_eq!(obj.get("attr_000").is_some(), id % 64 == 0);
+        }
+        let rows = start + 4096;
+        if matches!(rows, 16384 | 65536) {
+            assert_eq!(bytes, if rows == 16384 { 7_750_333 } else { 31_001_527 });
+            let ratio = bytes as f64 / (rows * 16) as f64;
+            println!(
+                "rows={rows} variant_bytes={bytes} target_bytes={} ratio={ratio:.4}",
+                rows * 16
+            );
+            assert!((10.0..=30.0).contains(&ratio));
+        }
+    }
+    assert_eq!(text, 13108);
 }

@@ -53,6 +53,7 @@ async fn siblings_have_separate_clients_and_global_budgets() {
         .unwrap();
     for (position, store) in stores.iter().enumerate() {
         for previous in &stores[..position] {
+            assert!(!Arc::ptr_eq(&store.metrics, &previous.metrics));
             assert!(
                 !Arc::ptr_eq(&store.http, &previous.http),
                 "each runtime needs its own HTTP client"

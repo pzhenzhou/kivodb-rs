@@ -2,11 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
 use kivodb::api::{
     Delete, EngineError, IndexTracker, OperationState, OperationTracker, Put, Reader, RecordCursor,
     Update, Visibility, Writer,
 };
 use kivodb::write::WriteTable;
+use tokio::sync::oneshot;
 use tokio::time::timeout_at;
 
 use crate::Result;
@@ -107,6 +109,7 @@ pub struct Completion {
 }
 
 pub struct ExecutionContext {
+    pub sample: Option<oneshot::Sender<Vec<RecordBatch>>>,
     pub table: WriteTable,
     pub generator: Arc<Generator>,
     pub deadline: Duration,
@@ -179,12 +182,21 @@ pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> C
                 let open_start = Instant::now();
                 let mut cursor = context.table.query(request).await?;
                 let opened = Instant::now();
+                let mut sample = context.sample.map(|send| (send, Vec::new()));
                 while let Some(batch) = cursor.next().await? {
                     output.first.get_or_insert_with(|| planned.elapsed());
                     output.rows += batch.num_rows() as u64;
                     output.bytes += batch.get_array_memory_size() as u64;
+                    if output.bytes > 65536 || output.rows > 4 {
+                        sample = None;
+                    } else if let Some((_, batches)) = &mut sample {
+                        batches.push(batch);
+                    }
                 }
                 let exhausted = Instant::now();
+                if let Some((send, batches)) = sample {
+                    let _ = send.send(batches);
+                }
                 let first = output.first.map(|elapsed| planned + elapsed);
                 output.engine_latency = Some(exhausted - submitted);
                 output.query = Some(RequestTrace {

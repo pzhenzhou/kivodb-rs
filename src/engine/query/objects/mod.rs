@@ -79,6 +79,9 @@ impl ReadRetry {
             if Instant::now() >= deadline {
                 return Err(read_error(ReadError::Deadline));
             }
+            if attempt > 1 {
+                registration.record_read_retry();
+            }
             let result = fetch().await;
             if registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
@@ -361,6 +364,7 @@ mod tests {
             })
             .await;
         assert_eq!((calls.load(Ordering::Relaxed), result.ok()), (1, Some(7)));
+        assert_eq!(registration.metrics_sample().query_read_retry_attempts, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -447,6 +451,7 @@ async fn checksum_and_transient_failures_share_attempts_and_deadline() {
         )
         .await;
     assert_eq!(result.unwrap(), 3);
+    assert_eq!(registration.metrics_sample().query_read_retry_attempts, 2);
     calls.set(0);
     let deadline = retry.deadline();
     let result = retry
@@ -469,4 +474,5 @@ async fn checksum_and_transient_failures_share_attempts_and_deadline() {
         Err(EngineError::Object(ObjectError::Transient(_)))
     ));
     assert_eq!(calls.get(), 1);
+    assert_eq!(registration.metrics_sample().query_read_retry_attempts, 2);
 }

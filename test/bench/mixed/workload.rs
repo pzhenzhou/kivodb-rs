@@ -13,6 +13,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use kivodb::api::QueryRequest;
 use kivodb::common::config::ArtifactCaps;
+use kivodb::common::schema::ValueMode;
 use kivodb::ddl::parse_create_table;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
@@ -110,6 +111,11 @@ pub struct Workload {
     pub attributes: Vec<Attribute>,
     #[serde(default)]
     pub extra_paths: usize,
+    /// Per-row queue budget for workloads with large variable-width fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_row_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_base_vortex_bytes: bool,
     #[serde(default)]
     pub checks: Vec<Check>,
     #[serde(default)]
@@ -148,7 +154,7 @@ fn extra_attr_kind(index: usize) -> &'static str {
 
 fn arrow_type_for_kind(kind: &str) -> Result<DataType> {
     match kind {
-        "BIGINT" => Ok(DataType::Int64),
+        "BIGINT" | "MIXED" => Ok(DataType::Int64),
         "VARCHAR" => Ok(DataType::Utf8),
         "DOUBLE" => Ok(DataType::Float64),
         "BOOLEAN" => Ok(DataType::Boolean),
@@ -227,6 +233,10 @@ impl Generator {
             return Err("invalid workload distribution or query identifiers".into());
         }
         let wide = source.contains("{{attributes}}");
+        let mixed = workload.attributes.iter().any(|a| a.kind == "MIXED");
+        if mixed && (wide || workload.columns.contains_key("value")) {
+            return Err("MIXED requires a generated Dynamic value".into());
+        }
         let mut declarations = Vec::with_capacity(workload.attributes.len() + workload.extra_paths);
         for attribute in &workload.attributes {
             if !attribute
@@ -235,12 +245,20 @@ impl Generator {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
                 || !matches!(
                     attribute.kind.as_str(),
-                    "BIGINT" | "VARCHAR" | "DOUBLE" | "BOOLEAN"
+                    "BIGINT" | "VARCHAR" | "DOUBLE" | "BOOLEAN" | "MIXED"
                 )
             {
                 return Err("invalid attribute name or type".into());
             }
-            declarations.push(format!("{} {}", attribute.name, attribute.kind));
+            declarations.push(format!(
+                "{} {}",
+                attribute.name,
+                if attribute.kind == "MIXED" {
+                    "BIGINT"
+                } else {
+                    &attribute.kind
+                }
+            ));
         }
         declarations.extend(
             (0..workload.extra_paths)
@@ -248,6 +266,9 @@ impl Generator {
         );
         let ddl = source.replace("{{attributes}}", &declarations.join(", "));
         let spec = parse_create_table(&ddl)?.spec;
+        if mixed && spec.value.mode != ValueMode::Dynamic {
+            return Err("MIXED requires a Dynamic value".into());
+        }
         for name in workload.columns.keys() {
             if name != "value" && !spec.columns.contains_key(name) {
                 return Err(format!("undeclared generator column {name}").into());
@@ -365,7 +386,9 @@ impl Generator {
         } else {
             self.physical_columns * 16 + self.workload.attributes.len() * 24 + 64
         };
-        batch_rows.saturating_mul(per_row).max(64)
+        batch_rows
+            .saturating_mul(per_row.max(self.workload.estimated_row_bytes.unwrap_or_default()))
+            .max(64)
     }
 
     pub fn path_sample(&self) -> Value {
@@ -533,7 +556,12 @@ impl Generator {
             } else {
                 format!(
                     "try_variant_get(value, '$.{}', '{}')",
-                    attribute.name, attribute.kind
+                    attribute.name,
+                    if attribute.kind == "MIXED" {
+                        "BIGINT"
+                    } else {
+                        &attribute.kind
+                    }
                 )
             };
             sql = sql.replace(&format!("{{{{{}}}}}", attribute.name), &expr);
@@ -728,6 +756,9 @@ impl Generator {
                 }
                 let scalar = ScalarValue::try_from_array(&array, row)?;
                 let value = match scalar {
+                    ScalarValue::Int64(Some(val)) if attribute.kind == "MIXED" && val % 5 == 0 => {
+                        Value::from(format!("text{val}"))
+                    }
                     ScalarValue::Int64(Some(val)) => Value::from(val),
                     ScalarValue::Utf8(Some(val)) => Value::from(val),
                     ScalarValue::Boolean(Some(val)) => Value::from(val),

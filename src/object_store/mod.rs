@@ -12,7 +12,7 @@ pub(crate) use retry_quota::RETRY_QUOTA_TOKENS;
 pub use retry_quota::RetryQuota;
 #[cfg(test)]
 pub(crate) use s3::version_tag_bound;
-pub use s3::{S3Credentials, S3Store};
+pub use s3::{S3Credentials, S3Store, TransportSample};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

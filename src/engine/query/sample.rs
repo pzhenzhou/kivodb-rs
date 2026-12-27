@@ -66,6 +66,7 @@ pub(crate) struct QueryMetrics {
     scan_base_opens: AtomicU64,
     scan_patch_opens: AtomicU64,
     scan_segment_requests: AtomicU64,
+    query_read_retry_attempts: AtomicU64,
     tail_chunks: AtomicU64,
     tail_stage1_survivor_rows: AtomicU64,
     tail_dynamic_extract_rows: AtomicU64,
@@ -140,6 +141,11 @@ impl QueryMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn read_retry(&self) {
+        self.query_read_retry_attempts
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn scan_segment_request(&self) {
         self.scan_segment_requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -206,6 +212,7 @@ impl QueryMetrics {
             scan_opens: scan_base_opens.wrapping_add(scan_patch_opens),
             scan_base_opens,
             scan_patch_opens,
+            query_read_retry_attempts: self.query_read_retry_attempts.load(Ordering::Relaxed),
             scan_segment_requests: self.scan_segment_requests.load(Ordering::Relaxed),
             scan_crc_bytes: crate::storage::segment_checksum::crc_bytes(),
             tail_chunks: self.tail_chunks.load(Ordering::Relaxed),
@@ -266,6 +273,8 @@ pub struct ReadSample {
     pub scan_patch_opens: u64,
     /// Number of segment requests processed by `FileSegments::request`.
     pub scan_segment_requests: u64,
+    /// Repeated SQL read fetches, including verification rereads after corruption.
+    pub query_read_retry_attempts: u64,
     /// Process-wide segment bytes verified by `VerifyingSource` CRC32C checks.
     pub scan_crc_bytes: u64,
     /// Number of tail row chunks evaluated in `tail::eval_chunk`.

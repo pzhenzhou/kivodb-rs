@@ -8,6 +8,26 @@ use crate::Result;
 
 const MAX_TOTAL_DURATION_SECS: u64 = 7 * 86_400;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    #[default]
+    Mixed,
+    ColdRead,
+    WarmRead,
+    Write,
+}
+
+impl Mode {
+    pub fn is_mixed(&self) -> bool {
+        *self == Self::Mixed
+    }
+
+    pub fn read_only(self) -> bool {
+        matches!(self, Self::ColdRead | Self::WarmRead)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunKind {
@@ -50,6 +70,8 @@ pub struct Settings {
     pub output: PathBuf,
     pub local_root: PathBuf,
     pub run_kind: RunKind,
+    #[serde(skip_serializing_if = "Mode::is_mixed")]
+    pub mode: Mode,
     pub seed: u64,
     pub preload_rows: usize,
     pub row_steps: Vec<usize>,
@@ -105,6 +127,7 @@ impl Default for Settings {
             output: "tmp/kivodb-bench".into(),
             local_root: std::env::temp_dir(),
             run_kind: RunKind::Smoke,
+            mode: Mode::Mixed,
             seed: 47,
             preload_rows: 1024,
             row_steps: Vec::new(),
@@ -167,10 +190,12 @@ impl Settings {
     }
 
     pub fn planned_round_count(&self) -> usize {
-        if !self.row_steps.is_empty() {
+        if self.mode.read_only() {
+            1
+        } else if !self.row_steps.is_empty() {
             self.row_steps.len() * self.steps.len()
         } else {
-            self.steps.len() + usize::from(self.read_qps > 0.0)
+            self.steps.len() + usize::from(self.mode.is_mixed() && self.read_qps > 0.0)
         }
     }
 
@@ -188,7 +213,7 @@ impl Settings {
                 lexopt::Arg::Long("bench") => {}
                 lexopt::Arg::Long("help") | lexopt::Arg::Short('h') => {
                     println!(
-                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --perf-round N --perf-seconds S (Linux CPU profile; default 60s)\n  --warmup-seconds N --duration 20m|1h | --round-seconds N\n  --preload-rows N | --row-steps 1000000,2000000,3000000\n  --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2\n  --queries id1,id2 --hot-window-percent 70 --pk-lookup-batch 16\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --analytical-query-threads N --read-concurrency N --write-concurrency N --steps 0.5,1,2\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE"
+                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --mode mixed|cold-read|warm-read|write (cold-read requires one query, warm-read requires warmup)\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --perf-round N --perf-seconds S (Linux CPU profile; default 60s)\n  --warmup-seconds N --duration 20m|1h | --round-seconds N\n  --preload-rows N | --row-steps 1000000,2000000,3000000\n  --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2\n  --queries id1,id2 --hot-window-percent 70 --pk-lookup-batch 16\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --analytical-query-threads N --read-concurrency N --write-concurrency N --steps 0.5,1,2\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE"
                     );
                     return Ok(None);
                 }
@@ -217,18 +242,20 @@ impl Settings {
         }
         let mut builder =
             config::Config::builder().add_source(config::Config::try_from(&Self::default())?);
+        let mut explicit_policies = overrides.iter().any(|(key, _)| key == "policies");
         if let Some(path) = config_file {
-            if !cli_has_duration && !cli_has_round_seconds {
-                let file_only = config::Config::builder()
-                    .add_source(config::File::from(path.as_path()))
-                    .build()?;
-                if file_only.get_string("duration").is_ok()
-                    && file_only.get::<u64>("round_seconds").is_ok()
-                {
-                    return Err("config cannot specify both duration and round_seconds".into());
-                }
+            let file_only = config::Config::builder()
+                .add_source(config::File::from(path))
+                .build()?;
+            if !cli_has_duration
+                && !cli_has_round_seconds
+                && file_only.get_string("duration").is_ok()
+                && file_only.get::<u64>("round_seconds").is_ok()
+            {
+                return Err("config cannot specify both duration and round_seconds".into());
             }
-            builder = builder.add_source(config::File::from(path));
+            explicit_policies |= file_only.get_array("policies").is_ok();
+            builder = builder.add_source(file_only);
         }
         if cli_has_round_seconds {
             builder = builder.set_override("duration", Option::<String>::None)?;
@@ -265,12 +292,50 @@ impl Settings {
                 builder.set_override(key, value)?
             };
         }
-        let settings: Self = builder.build()?.try_deserialize()?;
+        let config = builder.build()?;
+        let mut settings: Self = config.try_deserialize()?;
+        match settings.mode {
+            Mode::Mixed => {}
+            Mode::ColdRead => {
+                if !explicit_policies {
+                    settings.policies = vec![Policy::RealTime];
+                }
+                settings.write_batches_per_sec = 0.0;
+                settings.read_qps = 1.0;
+            }
+            Mode::WarmRead => settings.write_batches_per_sec = 0.0,
+            Mode::Write => settings.read_qps = 0.0,
+        }
         settings.validate()?;
         Ok(Some(settings))
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.mode.read_only()
+            && (!self.row_steps.is_empty() || self.steps != [1.0] || !self.read_steps.is_empty())
+        {
+            return Err("isolated reads use one round at --preload-rows and --read-qps".into());
+        }
+        match self.mode {
+            Mode::ColdRead
+                if self.queries.len() != 1
+                    || self.policies.len() != 1
+                    || self.warmup_seconds != 0 =>
+            {
+                return Err("cold-read needs one --queries ID, one policy and no warmup".into());
+            }
+            Mode::WarmRead if self.warmup_seconds == 0 => {
+                return Err("warm-read requires --warmup-seconds".into());
+            }
+            Mode::Write
+                if self.warmup_seconds != 0
+                    || !self.read_steps.is_empty()
+                    || self.steps.contains(&0.0) =>
+            {
+                return Err("write requires positive steps and no warmup or read steps".into());
+            }
+            _ => {}
+        }
         if self.perf_round == Some(0) {
             return Err("--perf-round must be at least 1".into());
         }

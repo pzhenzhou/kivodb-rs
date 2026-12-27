@@ -424,6 +424,10 @@ impl Registration {
         self.metrics.scan_open(input);
     }
 
+    pub(super) fn record_read_retry(&self) {
+        self.metrics.read_retry();
+    }
+
     pub(crate) fn record_scan_segment_request(&self) {
         self.metrics.scan_segment_request();
     }

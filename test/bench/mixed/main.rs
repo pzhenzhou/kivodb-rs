@@ -1,4 +1,5 @@
 //! In-process, open-loop KivoDB benchmark. See BENCHMARK.md.
+mod engine;
 mod metrics;
 mod operation;
 mod profile;
@@ -9,7 +10,6 @@ mod settings;
 mod workload;
 
 use std::fs::{self, File};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,10 +20,10 @@ use kivodb::api::{
     Writer,
 };
 use kivodb::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec};
-use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig, S3Config};
+use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig};
 use kivodb::database::Database;
 use kivodb::ddl::parse_create_table;
-use kivodb::object_store::{S3Credentials, S3Store};
+use kivodb::object_store::S3Store;
 use kivodb::write::WriteTable;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::operation::Mutation;
 use crate::round::Run;
-use crate::settings::{Policy, RunKind, Settings};
+use crate::settings::{Mode, Policy, RunKind, Settings};
 use crate::workload::{Generator, SchemaPhase};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -53,66 +53,13 @@ fn main() -> Result<()> {
         .block_on(run(settings))
 }
 
-fn build_engine(
-    settings: &Settings,
-    local: &Path,
-    run_id: &str,
-) -> Result<(KivoConfig, Arc<S3Store>)> {
-    let mut config = if let Some(path) = &settings.engine_config {
-        KivoConfig::load(Some(path))?
-    } else {
-        KivoConfig::default()
-    };
-    let mut credentials = None;
-    if settings.run_kind == RunKind::Smoke && settings.engine_config.is_none() {
-        let addr = std::env::var("KIVODB_E2E_S3_ADDR").unwrap_or_else(|_| "127.0.0.1:18334".into());
-        if !addr.parse::<SocketAddr>()?.ip().is_loopback() {
-            return Err("fixture requires a loopback S3 endpoint".into());
-        }
-        config.s3 = S3Config {
-            bucket: "kivodb-rs-tests".into(),
-            region: "us-east-1".into(),
-            prefix: "bench".into(),
-            endpoint: format!("http://{addr}"),
-            force_path_style: true,
-        };
-        credentials = Some(S3Credentials {
-            access_key: "kivodb-rs-dev".into(),
-            secret_key: "local-test-only".into(),
-            token: None,
-        });
-        config.threads.total = 5;
-        config.compaction.enabled = true;
-        config.backlog.enabled = true;
-        config.write.index_workspace_bytes = 256 << 20;
-        config.checkpoint.memory_bytes = 128 << 20;
-        config.write.maintenance_bytes = 768 << 20;
-        config.analytics_write.shred_max_fields = 16;
-        config.analytics_write.shred_min_percent = 5;
+async fn close_database(db: &Database<S3Store>, settings: &Settings) -> Result<()> {
+    let closed =
+        tokio::time::timeout(Duration::from_secs(settings.drain_seconds), db.close()).await??;
+    if closed.unresolved_operation.is_some() {
+        return Err("unresolved close".into());
     }
-    if settings.run_kind == RunKind::Performance
-        && (!config.s3.endpoint.is_empty()
-            || !config.compaction.enabled
-            || !config.backlog.enabled
-            || !config.checkpoint.publish)
-    {
-        return Err(
-            "performance needs AWS S3 and enabled publication, backlog and compaction".into(),
-        );
-    }
-    config.s3.prefix = format!(
-        "{}{run_id}/",
-        if config.s3.prefix.trim_matches('/').is_empty() {
-            String::new()
-        } else {
-            format!("{}/", config.s3.prefix.trim_matches('/'))
-        }
-    );
-    config.wal.dir = local.join("wal").display().to_string();
-    config.checkpoint.directory = local.join("checkpoints").display().to_string();
-    config.validate()?;
-    let store = S3Store::new(&config.s3, config.objects.clone(), credentials)?;
-    Ok((config, Arc::new(store)))
+    Ok(())
 }
 
 async fn run(settings: Settings) -> Result<()> {
@@ -131,7 +78,7 @@ async fn run(settings: Settings) -> Result<()> {
         settings.pk_lookup_batch,
         &settings.queries,
     )?);
-    let (config, store) = build_engine(&settings, local.path(), &run_id)?;
+    let (config, store) = engine::build(&settings, local.path(), &run_id)?;
     let intervals = File::create(report_dir.join("intervals.jsonl"))?;
     let mut report = json!({
         "schema_version": 1,
@@ -162,8 +109,7 @@ async fn run(settings: Settings) -> Result<()> {
         "cache_state": "first read after preload and checkpoint",
         "unavailable_metrics": [
             "resident_cache_bytes",
-            "shredded_path_count",
-            "object_store_transport_retries"
+            "shredded_path_count"
         ],
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
@@ -171,6 +117,12 @@ async fn run(settings: Settings) -> Result<()> {
         "histogram": {"unit": "us", "max": 86_400_000_000_u64, "significant_digits": 3},
         "rounds": [],
     });
+    report["git_rev"] = json!(option_env!("BENCH_KIVODB_GIT_REV"));
+    report["engine_config_sha256"] = json!(metrics::engine_config_sha256(
+        &report["engine_config"],
+        &run_id
+    )?);
+    report["metric_scopes"] = metrics::metric_scopes();
     if settings.run_kind == RunKind::Performance {
         let mut binary = File::open(std::env::current_exe()?)?;
         let mut hash = Sha256::new();
@@ -183,7 +135,7 @@ async fn run(settings: Settings) -> Result<()> {
     let slow_queries = metrics::SlowQueries::new(&report_dir, start)?;
     let mut profile = profile::Profile::new(&report_dir);
     let outcome = async {
-        let db = Database::initialize(store, config, run_id.clone()).await?;
+        let mut db = Database::initialize(store, config.clone(), run_id.clone()).await?;
         let initialized = start.elapsed();
         let work = async {
             let mut plan = parse_create_table(&generator.ddl)?;
@@ -210,7 +162,7 @@ async fn run(settings: Settings) -> Result<()> {
                 cfg: &settings,
                 generator: generator.clone(),
                 table,
-                db: &db,
+                db: &mut db,
                 keys: schedule::Keys::new(&settings),
                 intervals,
                 slow_queries,
@@ -220,14 +172,11 @@ async fn run(settings: Settings) -> Result<()> {
                 id: &run_id,
                 local: local.path(),
             };
-            run.sequence(initialized, &report_dir, &mut report).await
+            run.sequence(config, initialized, &report_dir, &mut report)
+                .await
         }
         .await;
-        let closed =
-            tokio::time::timeout(Duration::from_secs(settings.drain_seconds), db.close()).await??;
-        if closed.unresolved_operation.is_some() {
-            return Err("unresolved close".into());
-        }
+        close_database(&db, &settings).await?;
         work
     }
     .await;
@@ -243,7 +192,7 @@ async fn run(settings: Settings) -> Result<()> {
             }
         });
     }
-    if settings.run_kind == RunKind::Performance {
+    if settings.run_kind == RunKind::Performance && settings.mode != Mode::ColdRead {
         report["capacity_verdict"] = json!(if outcome.is_ok() {
             "highest_tested_passed"
         } else {
@@ -326,8 +275,42 @@ impl Run<'_> {
         Ok(load_start.elapsed().as_secs_f64())
     }
 
+    async fn reopen(&mut self, mut config: KivoConfig) -> Result<Value> {
+        let installed = self.table.watermarks()?.checkpointed();
+        let manifest = self
+            .table
+            .read_view()?
+            .base_manifest()
+            .cloned()
+            .ok_or("missing preload manifest")?;
+        close_database(self.db, self.cfg).await?;
+        // Checkpoint upload warmed the old cache. Reuse the authority and WAL,
+        // but never its disk entries, RAM cache or HTTP pools.
+        config.query.cache.disk_dir = format!("read-cache-{}", self.id);
+        if Path::new(&config.wal.dir)
+            .join(&config.query.cache.disk_dir)
+            .try_exists()?
+        {
+            return Err("read cache directory already exists".into());
+        }
+        let store = engine::store(self.cfg, &config)?;
+        *self.db = Database::open(store, config, self.id.to_owned()).await?;
+        self.table = self.db.writer(&installed.history)?;
+        let recovered = self.table.watermarks()?;
+        if self.table.identity() != &installed.history
+            || self.table.read_view()?.base_manifest() != Some(&manifest)
+            || recovered.checkpointed() != installed
+            || recovered.indexed() != installed
+            || recovered.committed() != installed
+        {
+            return Err("reopened table does not match the drained revision".into());
+        }
+        round::boundary(&self.table, self.db)
+    }
+
     async fn sequence(
         &mut self,
+        config: KivoConfig,
         initialized: Duration,
         dir: &Path,
         report: &mut Value,
@@ -340,6 +323,7 @@ impl Run<'_> {
             .await?;
         let drain_start = Instant::now();
         round::drain(&self.table, Duration::from_secs(settings.drain_seconds)).await?;
+        let drain_s = drain_start.elapsed().as_secs_f64();
         report["preload"] = json!({
             "round_id": 0,
             "initialize_s": initialized.as_secs_f64(),
@@ -347,10 +331,18 @@ impl Run<'_> {
             "generated_attributes": generator.path_sample(),
             "confirmed_rows": initial_rows,
             "confirmed_rows_per_s": initial_rows as f64 / load_seconds,
-            "drain_s": drain_start.elapsed().as_secs_f64(),
+            "drain_s": drain_s,
             "end": round::boundary(&self.table, self.db)?,
         });
+        if generator.workload.report_base_vortex_bytes {
+            report["preload"]["base_vortex_bytes"] = json!(engine::base_vortex_bytes(&self.table)?);
+        }
+        if settings.mode.read_only() {
+            report["post_recovery"] = self.reopen(config).await?;
+            report["cache_state"] = json!("first SQL read after recovery with a fresh cache");
+        }
         let plans = schedule::round_plans(settings);
+        let last_round = plans.len();
         if settings.warmup_seconds > 0 && settings.read_qps > 0.0 {
             let warmup_rate = plans
                 .first()
@@ -361,8 +353,13 @@ impl Run<'_> {
                 .warmup(warmup_rate, Duration::from_secs(settings.warmup_seconds))
                 .await?;
             report["warmup"] = warmup;
+            let source = if settings.mode.read_only() {
+                "recovery with a fresh cache"
+            } else {
+                "preload and checkpoint"
+            };
             report["cache_state"] = json!(format!(
-                "warmed for {}s read-only after preload and checkpoint",
+                "warmed for {}s read-only after {source}",
                 settings.warmup_seconds
             ));
             metrics::persist(dir, report)?;
@@ -422,9 +419,10 @@ impl Run<'_> {
             if !topup_info.is_null() {
                 measured["topup"] = topup_info;
             }
-            // Run correctness probes after the first mixed round drains so probe traffic
-            // cannot race with the round barrier or contaminate timed scan/cache counters.
-            if activates_paths && has_checks {
+            // Probes write rows. Isolated runs must finish all measured rounds first.
+            let verify_now =
+                activates_paths || (!settings.mode.is_mixed() && plan.round_id == last_round);
+            if verify_now && has_checks {
                 let probe_outcome = tokio::time::timeout(
                     Duration::from_secs(settings.drain_seconds),
                     verify(&self.table, &generator, &settings.policies),
@@ -470,7 +468,9 @@ impl Run<'_> {
                 return Err(format!("round {} failed; see report findings", plan.round_id).into());
             }
             report["first_failing_round"] = Value::Null;
-            if plan.is_mixed && settings.run_kind == RunKind::Performance {
+            if settings.run_kind == RunKind::Performance
+                && (plan.is_mixed || matches!(settings.mode, Mode::WarmRead | Mode::Write))
+            {
                 report["highest_passing_round"] = json!(plan.round_id);
             }
             metrics::persist(dir, report)?;

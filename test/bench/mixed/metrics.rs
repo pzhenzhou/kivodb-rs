@@ -8,6 +8,7 @@ use hdrhistogram::Histogram;
 use kivodb::api::IndexTracker;
 use kivodb::write::CompactionSample;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::Result;
 use crate::operation::Completion;
@@ -68,6 +69,7 @@ impl Distribution {
                 .map_or(0, |histogram| histogram.distinct_values() * size_of::<u64>()),
             "overflow": self.overflow,
             "p50_us": quantile(0.50),
+            "p90_us": quantile(0.90),
             "p95_us": quantile(0.95),
             "p99_us": quantile(0.99),
         })
@@ -138,6 +140,118 @@ pub fn snapshot(metrics: &Metrics) -> Value {
             .map(|(name, counts)| (name.clone(), counts.json()))
             .collect(),
     )
+}
+
+// This hashes the resolved engine configuration. Only the generated suffix
+// of the S3 namespace varies between otherwise identical benchmark runs.
+pub fn engine_config_sha256(config: &Value, run_id: &str) -> Result<String> {
+    let mut normalized = config.clone();
+    for (parent, key) in [
+        ("/wal", "dir"),
+        ("/checkpoint", "directory"),
+        ("/query/cache", "disk_dir"),
+        ("/query/spill", "dir"),
+    ] {
+        if let Some(object) = normalized
+            .pointer_mut(parent)
+            .and_then(Value::as_object_mut)
+        {
+            object.remove(key);
+        }
+    }
+    if let Some(prefix) = normalized.pointer_mut("/s3/prefix")
+        && let Some(text) = prefix.as_str()
+        && let Some(stem) = text.trim_end_matches('/').strip_suffix(run_id)
+        && (stem.is_empty() || stem.ends_with('/'))
+    {
+        *prefix = json!(stem);
+    }
+    normalized.sort_all_objects();
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&normalized)?)
+    ))
+}
+
+const BOUNDARY_MAXIMA: [&str; 3] = [
+    "tail_poll_max_us",
+    "checkpoint_exact_shard_max_upload_us",
+    "checkpoint_exact_shard_max_bytes",
+];
+
+pub fn metric_scopes() -> Value {
+    json!({
+        "table_lifetime_max": {
+            "boundary": BOUNDARY_MAXIMA,
+            "diagnostics": ["scan_service.scan_partition_max_ns", "scan_service.scan_poll_max_ns",
+                "advancing_index_pause_max_us", "priority_delta_revisions_max"],
+            "compaction": ["index_pause_lifetime_max_us"]
+        },
+        "process_lifetime_max": ["end_lifetime_peak_rss_bytes"],
+        "round_sampled_max_through_drain": ["peak_rss_bytes", "peak_disk_bytes", "max_host_cpu_percent"],
+        "process_cumulative": ["scan_crc_bytes"],
+        "inclusive_timers": {
+            "checkpoint_sort_winners_us": ["checkpoint_cut_endpoint_us", "checkpoint_prepare_columns_us", "checkpoint_overlay_rebase_us"],
+            "checkpoint_freeze_us": ["checkpoint_upload_files_us (can overlap)", "checkpoint_exact_prepare_us", "checkpoint_exact_shard_upload_us"]
+        },
+        "cache_delivery_bytes": ["ram", "shared", "disk", "origin"],
+        "cache_crc_bytes": ["sql", "mutation", "background"],
+        "s3_transport": "Cumulative per HTTP pool. GET body bytes consumed, PUT bytes attempted and acknowledged. 429 is part of 4xx. SDK retries disabled.",
+        "query_read_retry_attempts": "Repeated SQL fetches including verification rereads, counted independently of HTTP dispatch."
+    })
+}
+
+// Timers publish on drop. A child can finish in one sample and its parent
+// in the next. Only subtract the two direct children, never overlay rebase.
+pub fn checkpoint_sort_other_us(start: &Value, end: &Value) -> Option<u64> {
+    let delta = |key: &str| end[key].as_u64()?.checked_sub(start[key].as_u64()?);
+    delta("checkpoint_sort_winners_us")?
+        .checked_sub(delta("checkpoint_cut_endpoint_us")?)?
+        .checked_sub(delta("checkpoint_prepare_columns_us")?)
+}
+
+// Merge one distribution at a time after drain. Policy buckets remain the
+// sole source of verdicts, and each distribution has its own sample count.
+pub fn query_aggregates(metrics: &Metrics) -> Result<Value> {
+    let mut groups = BTreeMap::<&str, Vec<&Counts>>::new();
+    for (name, counts) in metrics {
+        if let Some((id, _)) = name
+            .strip_prefix("query/")
+            .and_then(|op| op.rsplit_once('/'))
+        {
+            groups.entry(id).or_default().push(counts);
+        }
+    }
+    let mut queries = serde_json::Map::new();
+    for (id, buckets) in groups {
+        let merge = |select: fn(&Counts) -> &Distribution| -> Result<Value> {
+            let mut merged = Distribution::default();
+            for source in buckets.iter().map(|bucket| select(bucket)) {
+                merged.overflow += source.overflow;
+                if let Some(hist) = &source.hist {
+                    if let Some(dest) = &mut merged.hist {
+                        dest.add(hist)?;
+                    } else {
+                        merged.hist = Some(hist.clone());
+                    }
+                }
+            }
+            Ok(merged.json())
+        };
+        queries.insert(
+            id.to_owned(),
+            json!({
+                "completed": buckets.iter().map(|b| b.finished).sum::<u64>(),
+                "completed_in_load": buckets.iter().map(|b| b.completed_in_load).sum::<u64>(),
+                "latency": merge(|b| &b.latency)?,
+                "engine_latency": merge(|b| &b.engine_latency)?,
+                "scheduling": merge(|b| &b.scheduling)?,
+                "first_batch": merge(|b| &b.first)?,
+                "index_wait": merge(|b| &b.index_wait)?,
+            }),
+        );
+    }
+    Ok(Value::Object(queries))
 }
 
 fn group_seconds(value: &Value) -> String {
@@ -297,6 +411,104 @@ pub fn diagnostics(
     }))
 }
 
+fn write_round_details(summary: &mut File, rounds: &[Value]) -> Result<()> {
+    writeln!(
+        summary,
+        "\n### Query latency across policies (µs)\n\n| Round | Query | Samples | p50 | p90 | p95 | p99 | Engine p99 |\n|---|---|---:|---:|---:|---:|---:|---:|"
+    )?;
+    for round in rounds {
+        if let Some(queries) = round["query_aggregates"].as_object() {
+            for (id, stats) in queries {
+                let dist = &stats["latency"];
+                writeln!(
+                    summary,
+                    "| {} | {id} | {} | {} | {} | {} | {} | {} |",
+                    round["round_id"],
+                    dist["samples"],
+                    dist["p50_us"],
+                    dist["p90_us"],
+                    dist["p95_us"],
+                    dist["p99_us"],
+                    stats["engine_latency"]["p99_us"]
+                )?;
+            }
+        }
+    }
+    writeln!(
+        summary,
+        "\n### Table lifetime maxima\n\nAn unchanged high leaves the round maximum unknown.\n\n| Round | Metric | Start | Load end | After drain | New high during load | New high during drain |\n|---|---|---:|---:|---:|---|---|"
+    )?;
+    for round in rounds {
+        for key in BOUNDARY_MAXIMA {
+            let [Some(start), Some(load), Some(end)] =
+                ["start", "end_of_load", "after_drain"].map(|edge| round[edge][key].as_u64())
+            else {
+                continue;
+            };
+            writeln!(
+                summary,
+                "| {} | {key} | {start} | {load} | {end} | {} | {} |",
+                round["round_id"],
+                load > start,
+                end > load
+            )?;
+        }
+    }
+    writeln!(
+        summary,
+        "\n### S3 transport through drain\n\nGET bytes count object payload consumed. HTTP 429 is part of 4xx. SDK retries are disabled.\n\n| Round | Pool | GET / PUT / HEAD / DELETE / LIST / other | GET bytes | PUT bytes attempted / successful | 4xx / 429 / 5xx | Transport / body errors |\n|---|---|---:|---:|---:|---:|---:|"
+    )?;
+    for round in rounds {
+        let start = &round["start"];
+        let end = &round["after_drain"];
+        if let Some(pools) = end["s3_transport"].as_object() {
+            for (pool, sample) in pools {
+                let delta = |key: &str| {
+                    let before = &start["s3_transport"][pool];
+                    sample[key]
+                        .as_u64()
+                        .zip(before[key].as_u64())
+                        .and_then(|(a, b)| a.checked_sub(b))
+                        .map_or_else(|| "-".to_owned(), |n| n.to_string())
+                };
+                writeln!(
+                    summary,
+                    "| {} | {pool} | {} / {} / {} / {} / {} / {} | {} | {} / {} | {} / {} / {} | {} / {} |",
+                    round["round_id"],
+                    delta("get"),
+                    delta("put"),
+                    delta("head"),
+                    delta("delete"),
+                    delta("list"),
+                    delta("other"),
+                    delta("get_body_bytes"),
+                    delta("put_attempt_bytes"),
+                    delta("put_success_bytes"),
+                    delta("http_4xx"),
+                    delta("http_429"),
+                    delta("http_5xx"),
+                    delta("transport_errors"),
+                    delta("body_errors")
+                )?;
+            }
+        }
+    }
+    for round in rounds {
+        let retries = |edge: &str| round[edge]["query_read_retry_attempts"].as_u64();
+        if let Some(count) = retries("after_drain")
+            .zip(retries("start"))
+            .and_then(|(a, b)| a.checked_sub(b))
+        {
+            writeln!(
+                summary,
+                "\nRound {} had {count} logical SQL read retries through drain.",
+                round["round_id"]
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     let temp_file = dir.join("report.json.tmp");
     serde_json::to_writer_pretty(File::create(&temp_file)?, report)?;
@@ -363,14 +575,14 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     }
     writeln!(
         summary,
-        "| Round | Query / write | Submitted | Completed | Unsent | Errors | Timeouts | p50 µs | p95 µs | p99 µs |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "| Round | Query / write | Submitted | Completed | Unsent | Errors | Timeouts | Samples | p50 µs | p90 µs | p95 µs | p99 µs |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     )?;
     for round in report["rounds"].as_array().into_iter().flatten() {
         if let Some(operations) = round["operations"].as_object() {
             for (operation_name, stats) in operations {
                 writeln!(
                     summary,
-                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                     round["round_id"],
                     operation_name,
                     stats["submitted"],
@@ -378,7 +590,9 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
                     stats["unsent"],
                     stats["errors"],
                     stats["timeouts"],
+                    stats["latency"]["samples"],
                     stats["latency"]["p50_us"],
+                    stats["latency"]["p90_us"],
                     stats["latency"]["p95_us"],
                     stats["latency"]["p99_us"]
                 )?;
@@ -406,11 +620,14 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
             round["findings"]
         )?;
     }
+    if let Some(rounds) = report["rounds"].as_array() {
+        write_round_details(&mut summary, rounds)?;
+    }
     let rounds = report["rounds"].as_array().into_iter().flatten();
     if rounds.clone().next().is_some() {
         writeln!(
             summary,
-            "\n### Stage & thread CPU probe (load window deltas)\n\n| Round | Thread CPU (s) | Runnable delay by group (load s) | Put prepQ / commitQ (ms/req) | Mut prep / lookup / merge (ms) | Mut relookups | Mut base files / rows | WAL append / sync (ms) | Exact wait / prep / shardUp / install (ms) | Overlay rebase (ms) |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|"
+            "\n### Stage & thread CPU probe (stage deltas during load, thread CPU through drain)\n\n| Round | Thread CPU (s) | Runnable delay by group (load s) | Put prepQ / commitQ (ms/req) | Mut prep / lookup / merge (ms) | Mut relookups | Mut base files / rows | WAL append / sync (ms) | Exact wait / prep / shardUp / install (ms) | Overlay rebase inside cut (ms) |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|"
         )?;
         for round in rounds {
             let delta = |key: &str| -> u64 {
@@ -459,7 +676,7 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
         }
         writeln!(
             summary,
-            "\n### Read & checkpoint breakdown probe (load window deltas)\n\n| Round | Scan files / opens / segReqs | Scan CRC (MB) | Tail chunks / stage1 / dynRows / maxPoll (ms) | Read async / blocking Q (ms) | Ckpt sort / encode / upload / freeze (ms) | PK shards / maxUp (ms) |\n|---|---:|---:|---:|---:|---:|---:|"
+            "\n### Read & checkpoint breakdown (load window deltas)\n\nInclusive sort covers dispatch, cut endpoint, optional column preparation, cut construction (including overlay rebase) or winner sorting, and join. Other excludes endpoint and column preparation. A dash indicates an inconsistent timer boundary. Freeze can include upload and exact-directory work.\n\n| Round | Scan files / opens / segReqs | Process scan CRC (MiB) | Tail chunks / stage1 / dynRows | Read async / blocking Q (ms) | Inclusive sort / endpoint / columns / other (µs) | Encode / upload / freeze (ms) | PK shards |\n|---|---:|---:|---:|---:|---:|---:|---:|"
         )?;
         for round in report["rounds"].as_array().into_iter().flatten() {
             let delta = |key: &str| -> u64 {
@@ -474,24 +691,17 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
             let tail_chunks = delta("tail_chunks");
             let tail_stage1 = delta("tail_stage1_survivor_rows");
             let tail_dyn = delta("tail_dynamic_extract_rows");
-            let tail_max_ms = round["end_of_load"]["tail_poll_max_us"]
-                .as_u64()
-                .unwrap_or(0) as f64
-                / 1000.0;
             let read_async_ms = delta("read_async_spawn_to_poll_us") as f64 / 1000.0;
             let read_blk_ms = delta("read_blocking_queue_us") as f64 / 1000.0;
-            let sort_ms = delta("checkpoint_sort_winners_us") as f64 / 1000.0;
+            let other = checkpoint_sort_other_us(&round["start"], &round["end_of_load"])
+                .map_or_else(|| "-".to_owned(), |us| us.to_string());
             let enc_ms = delta("checkpoint_data_encode_us") as f64 / 1000.0;
             let up_ms = delta("checkpoint_upload_files_us") as f64 / 1000.0;
             let freeze_ms = delta("checkpoint_freeze_us") as f64 / 1000.0;
             let pk_shards = delta("checkpoint_exact_shards_rewritten");
-            let pk_max_ms = round["end_of_load"]["checkpoint_exact_shard_max_upload_us"]
-                .as_u64()
-                .unwrap_or(0) as f64
-                / 1000.0;
             writeln!(
                 summary,
-                "| {} | {} / {} / {} | {:.1} | {} / {} / {} / {:.2} | {:.1} / {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | {} / {:.1} |",
+                "| {} | {} / {} / {} | {:.1} | {} / {} / {} | {:.1} / {:.1} | {} / {} / {} / {other} | {:.1} / {:.1} / {:.1} | {} |",
                 round["round_id"],
                 scan_files,
                 scan_opens,
@@ -500,15 +710,15 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
                 tail_chunks,
                 tail_stage1,
                 tail_dyn,
-                tail_max_ms,
                 read_async_ms,
                 read_blk_ms,
-                sort_ms,
+                delta("checkpoint_sort_winners_us"),
+                delta("checkpoint_cut_endpoint_us"),
+                delta("checkpoint_prepare_columns_us"),
                 enc_ms,
                 up_ms,
                 freeze_ms,
                 pk_shards,
-                pk_max_ms,
             )?;
         }
     }
