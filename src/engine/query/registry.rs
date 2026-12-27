@@ -440,8 +440,8 @@ impl Registration {
         self.metrics.tail_stage1_survivors(rows);
     }
 
-    pub(crate) fn record_tail_dynamic_extract(&self, rows: u64) {
-        self.metrics.tail_dynamic_extract(rows);
+    pub(super) fn record_tail_dynamic_extract(&self, work: &super::sample::TailDynamicWork) {
+        self.metrics.tail_dynamic_extract(work);
     }
 
     pub(crate) fn record_tail_poll_us(&self, micros: u64) {

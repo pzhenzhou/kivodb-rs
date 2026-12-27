@@ -188,11 +188,12 @@ and local disk. KivoDB isolates them so heavy scans or compaction cannot starve
 checkpoints, and write bursts cannot exhaust query memory.
 
 - **CPU isolation**: Five dedicated async runtimes (`read`, `write`, `index`,
-  `checkpoint`, `maintenance`) each bound their blocking pools. On Linux,
-  `checkpoint` runs at slightly lower OS priority and `maintenance` at much
-  lower priority, while `read`, `write`, and `index` keep default priority.
-  Foreground queries and `Q` progress stay ahead under contention without
-  starving `C` progress.
+  `checkpoint`, `maintenance`) each bound their blocking pools. Read, write,
+  index and checkpoint workers inherit the host's default priority.
+  On Linux, maintenance workers run at lower priority. SQL scans share
+  Least-Attained-Service (LAS) slots. The limit leaves room for checkpoint
+  workers within the host's logical parallelism, with at least one SQL slot
+  and at most the configured read worker count. The OS schedules all workers.
 - **Static memory and disk partitioning**: When operators set
   `resources.memory_limit` or `resources.local_disk_space`, startup derives
   five static memory partitions (maintenance, write buffer, wait queue, query

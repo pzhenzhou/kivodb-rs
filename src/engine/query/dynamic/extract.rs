@@ -6,6 +6,7 @@
 //! `try_variant_get(value, '<path>', '<type>')` extractions into virtual typed table
 //! columns lets complete-shredded Vortex files return native typed arrays directly,
 //! avoiding `unshred_variant` re-encoding and repeated binary `variant_get` parsing.
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -24,9 +25,10 @@ use parquet_variant_compute::{self as variant_compute, GetOptions};
 use vortex::expr::{self, Expression};
 
 use super::statistics::{self as path_statistics, Path as StatsPath};
-use crate::common::schema::TableDef;
+use crate::common::schema::{FieldId, TableDef};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::index::{Container, UpdateSegment};
 use crate::query::dynamic;
 use crate::query::snapshot::FileVisibility;
 use crate::storage::shredding::{self, statistics};
@@ -683,6 +685,29 @@ pub(in crate::query) fn extract_from_unshredded(
         return shredding::decode_leaf(value.as_struct().column(0), leaf).map_err(failure::corrupt);
     }
     extract_variant_path(value, spec.variant_path(), &spec.target_type, &spec.name)
+}
+
+/// Apply runtime replacements to a clean typed path in selected ordinal order.
+pub(in crate::query) fn overlay_virtual(
+    updates: &UpdateSegment,
+    field: FieldId,
+    container: &Container,
+    clean: ArrayRef,
+    ordinals: impl Iterator<Item = u64>,
+    spec: &VirtualDynamicColumn,
+) -> Result<(ArrayRef, usize), EngineError> {
+    let rows = Cell::new(0);
+    let output = updates.overlay_with(
+        field,
+        container,
+        clean,
+        ordinals,
+        Some(&|values| {
+            rows.set(rows.get() + values.len());
+            extract_from_unshredded(values, spec)
+        }),
+    )?;
+    Ok((output, rows.get()))
 }
 
 /// Extract a typed column from a single shredded scalar leaf `{value, typed_value}`

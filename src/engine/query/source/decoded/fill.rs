@@ -30,34 +30,6 @@ use crate::query::memory;
 type Elected = (usize, ColumnFill, FieldRead);
 type Filled = (usize, BorrowedColumn);
 
-/// Buffer headers, alignment, validity and view descriptors can dominate an
-/// encoded zero-length payload. Struct children have the same row domain.
-/// A variable-cardinality child needs its own certified length.
-fn conversion_space(dtype: &DataType, rows: usize) -> Option<usize> {
-    let header = 2048usize.saturating_add(rows.div_ceil(8));
-    match dtype {
-        DataType::Struct(fields) => fields.iter().try_fold(header, |size, field| {
-            Some(size.saturating_add(conversion_space(field.data_type(), rows)?))
-        }),
-        DataType::Utf8 | DataType::Utf8View | DataType::Binary | DataType::BinaryView => {
-            Some(header.saturating_add(rows.saturating_mul(16)))
-        }
-        DataType::Boolean => Some(header.saturating_add(rows.div_ceil(8))),
-        _ => dtype
-            .primitive_width()
-            .map(|w| header.saturating_add(rows.saturating_mul(w))),
-    }
-}
-
-// Only variable-width sizing inspects offsets, masks and dictionary codes.
-fn metadata_space(target: &DataType, rows: usize) -> usize {
-    if target.primitive_width().is_some() || target == &DataType::Boolean {
-        1024
-    } else {
-        rows * 96 + 1024
-    }
-}
-
 impl BaseScan {
     pub(super) async fn fill_elected(
         &self,
@@ -227,7 +199,10 @@ impl BaseScan {
                 let read = &fields[group[0]].2;
                 let target = read.field.data_type();
                 let export = (|| -> Result<Option<ArrayRef>, EngineError> {
-                    if work.try_grow(metadata_space(target, count)).is_err() {
+                    if work
+                        .try_grow(sizing::metadata_space(target, count))
+                        .is_err()
+                    {
                         return Ok(None);
                     }
                     let Some(bytes) = sizing::payload(input, target, &mut ctx)? else {
@@ -237,7 +212,7 @@ impl BaseScan {
                     if crate::query::dynamic::probe::unknown_exact_size(_history) {
                         return Ok(None);
                     }
-                    let Some(headers) = conversion_space(target, count) else {
+                    let Some(headers) = sizing::conversion_space(target, count) else {
                         return Ok(None);
                     };
                     if group.iter().all(|&i| {
@@ -379,7 +354,7 @@ impl BaseScan {
             {
                 let stage = work.new_empty();
                 stage
-                    .try_grow(metadata_space(read.field.data_type(), count))
+                    .try_grow(sizing::metadata_space(read.field.data_type(), count))
                     .map_err(from_datafusion)?;
                 let bytes = sizing::exact_payload(input, read.field.data_type(), &mut ctx)?.ok_or(
                     EngineError::ResourceExhausted {
@@ -423,9 +398,9 @@ impl BaseScan {
             return Ok(chunks.pop().unwrap());
         }
         let charge = work.new_empty();
-        let bytes = chunks.iter().fold(4096usize, |n, a| {
-            n.saturating_add(a.get_array_memory_size())
-        });
+        let bytes = chunks
+            .iter()
+            .fold(0usize, |n, a| n.saturating_add(a.get_array_memory_size()));
         charge
             .try_grow(bytes.saturating_mul(2))
             .map_err(from_datafusion)?;
@@ -438,5 +413,7 @@ impl BaseScan {
 #[cfg(test)]
 #[test]
 fn fill_reserves_view_descriptors_even_for_an_empty_string_payload() {
-    assert!(conversion_space(&DataType::Utf8, WINDOW).unwrap() >= WINDOW * 16);
+    for target in [DataType::Utf8, DataType::Utf8View] {
+        assert!(sizing::conversion_space(&target, WINDOW).unwrap() >= WINDOW * size_of::<u128>());
+    }
 }

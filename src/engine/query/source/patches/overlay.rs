@@ -52,13 +52,15 @@ impl FileVisibility {
                 self.updates
                     .overlay(self.schema.fields()[*i].id, &self.container, array, rows)
             }
-            ProjectionSlot::Virtual(v) => self.updates.overlay_with(
+            ProjectionSlot::Virtual(v) => dynamic_extract::overlay_virtual(
+                &self.updates,
                 self.schema.fields()[v.source_index].id,
                 &self.container,
                 array,
                 rows,
-                Some(&|values| dynamic_extract::extract_from_unshredded(values, v)),
-            ),
+                v,
+            )
+            .map(|(array, _)| array),
         }
     }
 

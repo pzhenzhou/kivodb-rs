@@ -21,6 +21,7 @@ use futures_util::Stream;
 use tokio::sync::oneshot;
 
 use super::super::error::to_datafusion;
+use crate::common::config::ThreadGroups;
 use crate::domain::error::EngineError;
 use crate::query::registry::Registration;
 
@@ -105,9 +106,17 @@ impl Drop for CpuTurn {
 }
 
 impl QueryCpuSlots {
+    pub(in crate::query) fn for_host(groups: ThreadGroups, host: usize) -> Arc<Self> {
+        Self::new(
+            groups
+                .read
+                .min(host.saturating_sub(groups.checkpoint).max(1)),
+        )
+    }
+
     pub(in crate::query) fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
-            capacity: capacity.max(1),
+            capacity,
             state: Mutex::new(SlotState {
                 active: 0,
                 next_sequence: 0,
@@ -289,6 +298,55 @@ impl RecordBatchStream for LasGatedStream {
 mod tests {
     use super::*;
     use crate::query::tests as query_tests;
+
+    #[tokio::test]
+    async fn host_budget_bounds_active_sql_turns() {
+        use crate::common::config::ThreadConfig;
+
+        let groups = ThreadConfig {
+            total: 9,
+            read_ratio: 0.67,
+        }
+        .groups()
+        .unwrap();
+        for (host, expected) in [(4, 3), (1, 1), (8, 4)] {
+            let slots = QueryCpuSlots::for_host(groups, host);
+            let query = query_tests::registration();
+            let mut active = Vec::new();
+            for _ in 0..expected {
+                let mut turn = Box::pin(slots.acquire(&query));
+                let Poll::Ready(Ok(turn)) = futures_util::poll!(&mut turn) else {
+                    panic!("host budget underfilled");
+                };
+                active.push(turn);
+            }
+            let mut next = Box::pin(slots.acquire(&query));
+            assert!(futures_util::poll!(&mut next).is_pending());
+            drop(active.pop());
+            assert!(matches!(futures_util::poll!(&mut next), Poll::Ready(Ok(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_poll_releases_turn_and_records_wait() {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use futures_util::StreamExt;
+
+        let slots = QueryCpuSlots::new(1);
+        let holder = query_tests::registration();
+        let query = query_tests::registration();
+        let first = slots.acquire(&holder).await.unwrap();
+        let pending = RecordBatchStreamAdapter::new(
+            Arc::new(arrow_schema::Schema::empty()),
+            futures_util::stream::pending(),
+        );
+        let mut stream = slots.gate_stream(Box::pin(pending), query.clone());
+        assert!(futures_util::poll!(stream.next()).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(stream.next()).is_pending());
+        assert!(query.metrics_sample().cpu_slot_wait_ns > 0);
+        assert!(slots.try_acquire_now(&holder).unwrap().is_some());
+    }
 
     #[tokio::test]
     async fn las_wakes_smallest_attained_cpu_query_first() {

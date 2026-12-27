@@ -21,11 +21,6 @@ use crate::common::config::{
     CHECKPOINT_BLOCKING_THREADS, INDEX_BLOCKING_THREADS, KivoConfig, MAINTENANCE_BLOCKING_THREADS,
 };
 
-/// Linux nice value for checkpoint threads (CFS weight 655 vs 1024 at nice 0).
-/// Keeps foreground queries ahead under contention while guaranteeing >= 0.55 core
-/// on a 4-vCPU host so checkpoint progress does not diverge at 10k rows/s.
-const CHECKPOINT_NICE: i32 = 2;
-
 /// Linux nice value for background maintenance / compaction threads (CFS weight 110).
 const MAINTENANCE_NICE: i32 = 10;
 
@@ -169,7 +164,7 @@ impl RuntimeSet {
                             "kivodb-checkpoint",
                             groups.checkpoint,
                             Some(CHECKPOINT_BLOCKING_THREADS),
-                            Some(CHECKPOINT_NICE),
+                            None,
                         ),
                         (
                             "kivodb-maintenance",

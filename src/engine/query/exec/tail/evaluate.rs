@@ -14,6 +14,7 @@ use crate::query::dynamic::extract;
 use crate::query::dynamic::extract::VirtualDynamicColumn;
 use crate::query::exec::views::retained;
 use crate::query::registry::Registration;
+use crate::query::sample::TailDynamicWork;
 use crate::query::snapshot::QuerySnapshot;
 use crate::query::source::conform;
 
@@ -175,7 +176,7 @@ impl<'a> Window<'a> {
                     }
                     return self.mem.detach(&result);
                 }
-                self.assemble(&parts)
+                self.mem.assemble(&parts)
             }
             Source::Sealed(work, cache) => self
                 .sealed_read(work, cache, reg)
@@ -184,27 +185,12 @@ impl<'a> Window<'a> {
         }
     }
 
-    fn assemble(&self, parts: &[ArrayRef]) -> Result<ArrayRef, EngineError> {
-        let bytes = parts.iter().try_fold(0usize, |sum, a| {
-            memory::value_bytes(a).map(|n| sum.saturating_add(n))
-        })?;
-        let owner = self.mem.reserve(memory::allocation(bytes, &parts[0]))?;
-        let result = memory::concat(parts)?;
-        if memory::copies_values(result.data_type()) {
-            self.mem.own(result, owner)
-        } else {
-            // Nested concat or byte views may share several record or staging owners.
-            // Detach this escaping field before releasing those input reservations.
-            self.mem.detach(&result)
-        }
-    }
-
     fn virtual_column(
         &mut self,
         spec: &VirtualDynamicColumn,
         reg: &Registration,
     ) -> Result<ArrayRef, EngineError> {
-        let (array, extracted_rows) = match self.source {
+        let (array, work) = match self.source {
             Source::Raw(chunk) => {
                 if self
                     .dynamic
@@ -232,27 +218,30 @@ impl<'a> Window<'a> {
                         self.mem.own(one.clone(), owner)?
                     }
                 } else {
-                    self.assemble(&parts)?
+                    self.mem.assemble(&parts)?
                 };
-                (array, self.rows.count() as u64)
+                (
+                    array,
+                    TailDynamicWork {
+                        raw_extract_rows: self.rows.count() as u64,
+                        ..Default::default()
+                    },
+                )
             }
-            Source::Sealed(work, cache) => self.sealed_read(work, cache, reg).virtual_column(
-                spec,
-                &self.rows,
-                self.rows.count(),
-            )?,
+            Source::Sealed(work, cache) => self
+                .sealed_read(work, cache, reg)
+                .virtual_column(spec, &self.rows)?,
         };
-        if extracted_rows > 0 {
-            reg.record_tail_dynamic_extract(extracted_rows);
-            #[cfg(test)]
-            {
-                let mut map = super::counters_map().lock().unwrap();
-                let entry = map
-                    .entry(self.snapshot.view().identity().clone())
-                    .or_default();
-                entry.extract_calls += 1;
-                entry.extract_rows += extracted_rows;
-            }
+        reg.record_tail_dynamic_extract(&work);
+        #[cfg(test)]
+        if work.extracted() > 0 {
+            let extracted_rows = work.extracted();
+            let mut map = super::counters_map().lock().unwrap();
+            let entry = map
+                .entry(self.snapshot.view().identity().clone())
+                .or_default();
+            entry.extract_calls += 1;
+            entry.extract_rows += extracted_rows;
         }
         Ok(array)
     }

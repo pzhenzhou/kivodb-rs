@@ -245,20 +245,14 @@ impl ExecutionPlan for PkLookupExec {
                 MemoryLimit::Finite(bytes) => bytes as u64,
                 MemoryLimit::Infinite | MemoryLimit::Unknown => u64::MAX,
             };
-            let hits = {
-                let _turn = context
-                    .cpu_slots
-                    .acquire(&context.base.reads.registration)
-                    .await?;
-                KeyLookup::new(
-                    &context.snapshot,
-                    output_bytes,
-                    context.base.reads.registration.clone(),
-                    charge.clone(),
-                )
-                .lookup(&keys.keys)
-                .await?
-            };
+            let hits = KeyLookup::new(
+                &context.snapshot,
+                output_bytes,
+                context.base.reads.registration.clone(),
+                charge.clone(),
+            )
+            .lookup(&keys.keys)
+            .await?;
             let stream = RowFetch {
                 context: &context,
                 projection: &projection,
@@ -267,10 +261,6 @@ impl ExecutionPlan for PkLookupExec {
             .fetch(hits, task_context, |_| ())
             .await?
             .map_ok(|(batch, _)| batch);
-            let stream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), stream));
-            let stream = context
-                .cpu_slots
-                .gate_stream(stream, context.base.reads.registration.clone());
             let stream = stream.map(move |batch| {
                 let _owners = (&charge, &context, &keys);
                 batch
@@ -279,9 +269,13 @@ impl ExecutionPlan for PkLookupExec {
                 schema, stream,
             )))
         };
-        Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
+        let stream = RecordBatchStreamAdapter::new(
             self.schema.clone(),
             stream::once(batch).map_err(to_datafusion).try_flatten(),
-        ))))
+        );
+        Ok(make_cooperative(self.context.cpu_slots.gate_stream(
+            Box::pin(stream),
+            self.context.base.reads.registration.clone(),
+        )))
     }
 }

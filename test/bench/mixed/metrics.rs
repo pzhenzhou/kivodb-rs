@@ -192,6 +192,8 @@ pub fn metric_scopes() -> Value {
         "process_cumulative": ["scan_crc_bytes"],
         "inclusive_timers": {
             "checkpoint_sort_winners_us": ["checkpoint_cut_endpoint_us", "checkpoint_prepare_columns_us", "checkpoint_overlay_rebase_us"],
+            "checkpoint_prepare_columns_us": ["checkpoint_prepare_columns_read_decode_us", "checkpoint_prepare_columns_encode_us", "checkpoint_prepare_columns_rejected_us (can overlap)"],
+            "checkpoint_prepare_columns_encode_us": ["checkpoint_prepare_columns_jobs_wait_us"],
             "checkpoint_freeze_us": ["checkpoint_upload_files_us (can overlap)", "checkpoint_exact_prepare_us", "checkpoint_exact_shard_upload_us"]
         },
         "cache_delivery_bytes": ["ram", "shared", "disk", "origin"],
@@ -337,13 +339,50 @@ pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value 
     })
 }
 
+fn column_work(sample: &kivodb::database::CacheSample) -> Value {
+    let cache = &sample.work;
+    json!({
+        "predicate_acquisitions": cache.predicate_acquisitions,
+        "skipped_blocks": cache.skipped_blocks,
+        "block_regroups": cache.block_regroups,
+        "packed_scans": cache.packed_scans,
+        "packed_rows": cache.packed_rows,
+        "column_fills": cache.column_fills,
+        "physical_column_fills": cache.physical_column_fills,
+        "resolved_column_fills": cache.resolved_column_fills,
+        "column_joins": cache.column_joins,
+        "fill_rows": cache.fill_rows,
+        "fill_us": cache.fill_us,
+        "conversion_us": cache.conversion_us,
+        "conversion_rows": cache.conversion_rows,
+        "wait_us": cache.wait_us
+    })
+}
+
+#[test]
+fn cumulative_column_work_exports_conversion_by_phase() {
+    let mut sample = kivodb::database::CacheSample::default();
+    sample.work.fill_us = [2, 3, 4];
+    sample.work.conversion_us = [5, 7, 11];
+    sample.work.conversion_rows = [13, 17, 19];
+    let work = column_work(&sample);
+    assert_eq!(work["fill_us"], json!([2, 3, 4]));
+    assert_eq!(work["conversion_us"], json!([5, 7, 11]));
+    assert_eq!(work["conversion_rows"], json!([13, 17, 19]));
+    assert_eq!(
+        metric_scopes()["inclusive_timers"]["checkpoint_prepare_columns_encode_us"],
+        json!(["checkpoint_prepare_columns_jobs_wait_us"])
+    );
+}
+
 /// Cumulative counters and gauges outside the measured window. The locked
 /// interval stream supplies I, Q and C at each sample.
 pub fn diagnostics(
     table: &kivodb::write::WriteTable,
     db: &kivodb::database::Database<kivodb::object_store::S3Store>,
 ) -> Result<Value> {
-    let cache = db.cache_sample().work;
+    let sample = db.cache_sample();
+    let cache = &sample.work;
     let read = table.read_sample();
     let checkpoint = table.checkpoint_sample();
     let progress = table.watermarks()?;
@@ -354,20 +393,7 @@ pub fn diagnostics(
     Ok(json!({
         "resident_cache_bytes": cache.resident_charged_bytes,
         "decoded_charged_bytes": cache.decoded_charged_bytes,
-        "column_work": {
-            "predicate_acquisitions": cache.predicate_acquisitions,
-            "skipped_blocks": cache.skipped_blocks,
-            "block_regroups": cache.block_regroups,
-            "packed_scans": cache.packed_scans,
-            "packed_rows": cache.packed_rows,
-            "column_fills": cache.column_fills,
-            "physical_column_fills": cache.physical_column_fills,
-            "resolved_column_fills": cache.resolved_column_fills,
-            "column_joins": cache.column_joins,
-            "fill_rows": cache.fill_rows,
-            "fill_us": cache.fill_us,
-            "wait_us": cache.wait_us
-        },
+        "column_work": column_work(&sample),
         "scan_service": {
             "cpu_turn_ns": read.cpu_turn_ns,
             "cpu_slot_wait_ns": read.cpu_slot_wait_ns,

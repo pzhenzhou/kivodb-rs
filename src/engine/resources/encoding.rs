@@ -1,5 +1,6 @@
 //! FIFO admission for encoding under the service ledger's slot and byte limits.
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -16,6 +17,7 @@ pub(crate) const JOBS: &str = "file encoding jobs";
 pub(crate) struct EncodingRound {
     deadline: Mutex<Instant>,
     mode: Mode,
+    jobs_wait_us: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -30,6 +32,7 @@ impl EncodingRound {
     pub fn new(deadline: Instant) -> Arc<Self> {
         Arc::new(Self {
             deadline: Mutex::new(deadline),
+            jobs_wait_us: AtomicU64::default(),
             mode: Mode::Checkpoint,
         })
     }
@@ -37,6 +40,7 @@ impl EncodingRound {
     pub fn compaction(job: Arc<super::pressure::Job>) -> Arc<Self> {
         Arc::new(Self {
             deadline: Mutex::new(job.deadline()),
+            jobs_wait_us: AtomicU64::default(),
             mode: Mode::Compaction(job),
         })
     }
@@ -44,6 +48,7 @@ impl EncodingRound {
     pub fn publication(deadline: Instant, lane: Option<Arc<super::pressure::Job>>) -> Arc<Self> {
         Arc::new(Self {
             deadline: Mutex::new(deadline),
+            jobs_wait_us: AtomicU64::default(),
             mode: Mode::Publication(lane),
         })
     }
@@ -51,8 +56,13 @@ impl EncodingRound {
     pub(crate) fn gc(deadline: Instant) -> Arc<Self> {
         Arc::new(Self {
             deadline: Mutex::new(deadline),
+            jobs_wait_us: AtomicU64::default(),
             mode: Mode::Gc,
         })
+    }
+
+    pub(crate) fn jobs_wait_us(&self) -> u64 {
+        self.jobs_wait_us.load(Ordering::Relaxed)
     }
 
     pub fn optional(&self) -> bool {
@@ -264,6 +274,7 @@ pub(crate) fn admit(
     Ok(Admission::Queued(Waiting {
         ledger: ledger.clone(),
         waiter,
+        queued: now,
         claims,
         phase,
     }))
@@ -371,6 +382,7 @@ impl Admission {
 pub(crate) struct Waiting {
     ledger: Arc<Ledger>,
     waiter: Arc<Waiter>,
+    queued: Instant,
     claims: Vec<Claim>,
     phase: &'static str,
 }
@@ -402,6 +414,11 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
+        let elapsed = Instant::now().min(self.waiter.deadline) - self.queued;
+        self.waiter
+            .round
+            .jobs_wait_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
         self.ledger.lock().remove_encoding(&self.waiter);
     }
 }
@@ -520,11 +537,17 @@ mod tests {
             matches!(admit_fn(None, 1), Err(EngineError::ReservationRejected(e)) if e.dimension == JOBS)
         );
         assert!(futures_util::poll!(&mut two).is_pending());
+        time::advance(Duration::from_micros(37)).await;
         let mut held = one.acquire().await.unwrap();
+        assert_eq!(first.jobs_wait_us(), 37);
+        assert_eq!(second.jobs_wait_us(), 0);
         let retained = held.take("file scratch");
         assert!(futures_util::poll!(&mut two).is_pending());
         drop(held);
+        time::advance(Duration::from_micros(13)).await;
         let last = two.await.unwrap();
+        assert_eq!(second.jobs_wait_us(), 50);
+        assert_eq!(first.jobs_wait_us(), 37);
         drop(last);
         assert!(
             matches!(admit_fn(Some(&second), 64), Err(EngineError::ReservationRejected(e)) if e.dimension == "file scratch" && e.available == 48)

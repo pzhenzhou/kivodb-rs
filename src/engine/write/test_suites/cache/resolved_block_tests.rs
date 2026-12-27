@@ -20,6 +20,16 @@ impl Fixture {
     }
 
     async fn with_docs(rows: i64, cache: u64, file_rows: usize, doc: fn(i64) -> Value) -> Self {
+        Self::with_shred_limit(rows, cache, file_rows, doc, 8).await
+    }
+
+    async fn with_shred_limit(
+        rows: i64,
+        cache: u64,
+        file_rows: usize,
+        doc: fn(i64) -> Value,
+        limit: usize,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::write::publication_tests::configured(&dir);
         cfg.compaction.enabled = false;
@@ -36,7 +46,7 @@ impl Fixture {
         cfg.checkpoint.memory_bytes = 128 << 20;
         cfg.checkpoint.temp_bytes = 256 << 20;
         cfg.write.maintenance_bytes = 1 << 30;
-        cfg.analytics_write.shred_max_fields = 8;
+        cfg.analytics_write.shred_max_fields = limit;
         cfg.query.cache.disk_bytes = 0;
         cfg.query.cache.memory_bytes = cache.max(32 << 20);
         cfg.query.cache.plan_memory_bytes = Some(0);
@@ -271,6 +281,58 @@ async fn m9_resolved_clean_reuse_and_clipped_sibling() {
     assert!(projections.is_empty());
     assert_eq!(patch, [1]);
     assert_eq!(rows() - before, 17);
+    f.repeat(sql).await;
+    f.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_sparse_three_path_single_row_export() {
+    let f =
+        Fixture::with_shred_limit(8448, 128 << 20, 16384, |i| json!({"a":i,"b":"old"}), 12).await;
+    // A one-row projection from a larger shredded pack can retain backing buffers.
+    let docs = (7680..=8192).map(|id| {
+        let text = if id % 2 == 0 {json!(format!("x{id}"))} else {json!(id)};
+        Some(json!({"a":{"a":{"a":{"dense":text}}},"b":{"b":{"b":{"mixed_val":id}}},"c":{"c":{"c":{"attr_000":text}}}}))
+    }).collect::<Vec<_>>();
+    let before = f.table.checkpoint_sample();
+    let batch = records(7680..8193, 0, &docs).project(&[0, 2]).unwrap();
+    let rev = f.table.update(Update::new(batch)).await.unwrap();
+    f.table.await_indexed(rev.commit_point()).await.unwrap();
+    checkpoint(&f.table).await;
+
+    let after = f.table.checkpoint_sample();
+    assert_eq!(
+        after.prepare_columns_files - before.prepare_columns_files,
+        1
+    );
+    assert_eq!(
+        after.prepare_columns_blocks - before.prepare_columns_blocks,
+        2
+    );
+    assert_eq!(
+        after.prepare_columns_new_rows - before.prepare_columns_new_rows,
+        docs.len() as u64
+    );
+    assert_eq!(
+        after.prepare_columns_carried_rows,
+        before.prepare_columns_carried_rows
+    );
+    assert_eq!(
+        after.prepare_columns_rejected_files,
+        before.prepare_columns_rejected_files
+    );
+
+    let sql = "SELECT try_variant_get(value,'$.a.a.a.dense','VARCHAR'),
+                try_variant_get(value,'$.b.b.b.mixed_val','BIGINT'),
+                try_variant_get(value,'$.c.c.c.attr_000','VARCHAR') FROM samples WHERE id=8192";
+    let result = run(&f.table, sql).await.unwrap();
+    assert_eq!(f.trace.column_work().0, [1]);
+    for (column, expected) in ["x8192", "8192", "x8192"].iter().enumerate() {
+        assert_eq!(cells(&result, column)[0].to_string(), *expected);
+    }
+    f.trace.reference(true);
+    assert_eq!(run(&f.table, sql).await.unwrap(), result);
+    f.trace.reference(false);
     f.repeat(sql).await;
     f.db.close().await.unwrap();
 }

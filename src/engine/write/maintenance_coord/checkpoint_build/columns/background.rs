@@ -55,6 +55,7 @@ pub(in crate::write::checkpoint_build) async fn maintain<S: DataObjects>(
         .and_then(|d| d.files.as_ref())
         .ok_or_else(|| corrupt("ordinal file directory"))?;
     let builder = Builder {
+        timings: None,
         view,
         writer,
         reader: Reader {

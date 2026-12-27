@@ -389,6 +389,38 @@ fn context(service: &QueryService, snapshot: QuerySnapshot) -> Arc<ScanContext> 
     )
 }
 
+/// The fixture has one blocking thread. Keep the exact lookup queued until
+/// another query can run, even though the PK stream is still alive.
+pub(crate) async fn blocked_lookup(service: &QueryService, snapshot: QuerySnapshot) {
+    use futures_util::StreamExt;
+    use tokio::sync::oneshot;
+
+    assert!(snapshot.view().directories().unwrap().exact.is_some());
+    let mut context = context(service, snapshot);
+    let slots = super::cpu_slots::QueryCpuSlots::new(1);
+    Arc::get_mut(&mut context).unwrap().cpu_slots = slots.clone();
+    let mut stream = super::session::plan(context, "SELECT id FROM pk_blocked WHERE id=2")
+        .await
+        .unwrap();
+    let (release, wait) = oneshot::channel::<()>();
+    let (ready, entered) = oneshot::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        ready.send(()).unwrap();
+        wait.blocking_recv()
+    });
+    entered.await.unwrap();
+    let mut row = Box::pin(stream.next());
+    assert!(futures_util::poll!(&mut row).is_pending());
+    let other = crate::query::tests::registration();
+    let mut turn = Box::pin(slots.acquire(&other));
+    let result = futures_util::poll!(&mut turn);
+    release.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+    assert!(matches!(result, std::task::Poll::Ready(Ok(_))));
+    drop(result);
+    assert_eq!(row.await.unwrap().unwrap().num_rows(), 1);
+}
+
 /// Force only this history's queries through the scan path while the guard lives.
 #[cfg(test)]
 #[must_use]

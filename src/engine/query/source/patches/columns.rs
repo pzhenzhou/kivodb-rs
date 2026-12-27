@@ -24,7 +24,7 @@ use crate::query::error::from_vortex;
 use crate::query::sample::ScanInput;
 use crate::query::source::{
     BaseScan, FileScan, OutputBuild, SendableRecordBatchStream, VirtualDynamicColumn,
-    dynamic_extract, from_datafusion, to_datafusion,
+    dynamic_extract, from_datafusion, sizing, to_datafusion,
 };
 use crate::storage::analytics::columns::{SparseValues, fixed_schema, sparse_schema};
 use crate::storage::shredding;
@@ -176,40 +176,35 @@ impl BaseScan {
             let chunk = chunk.map_err(crate::storage::analytics::columns::scan_error)?;
             let mut ctx = session.create_execution_ctx();
             let scratch = charge.new_empty();
+            let dtype = target.data_type();
             scratch
-                .try_grow(chunk.len().saturating_mul(96).saturating_add(1024))
+                .try_grow(sizing::metadata_space(dtype, chunk.len()))
                 .map_err(from_datafusion)?;
-            let bytes =
-                crate::query::source::sizing::payload(&chunk, target.data_type(), &mut ctx)?
-                    .ok_or(EngineError::ResourceExhausted {
-                        resource: "sparse projection",
-                    })?;
-            let bound = bytes
-                .saturating_mul(4)
-                .saturating_add(chunk.len().saturating_mul(128))
-                .saturating_add(4096);
-            charge.try_grow(bound).map_err(from_datafusion)?;
+            let estimate = sizing::payload(&chunk, dtype, &mut ctx)?
+                .and_then(|bytes| bytes.checked_add(sizing::conversion_space(dtype, chunk.len())?))
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "sparse projection",
+                })?;
+            charge.try_grow(estimate).map_err(from_datafusion)?;
             let a = chunk
                 .execute_arrow(Some(&target), &mut ctx)
                 .map_err(crate::storage::analytics::columns::scan_error)?;
             #[cfg(test)]
             self.cache.observations().decoded(&a);
-            let size = a.get_array_memory_size();
-            crate::domain::failure::bound("sparse export", size as u64, bound as u64)?;
-            charge.shrink(bound - size);
-            retained = retained.saturating_add(size);
-            crate::domain::failure::bound(
-                "sparse projection",
-                retained as u64,
-                crate::common::config::ANALYTICS_DATA_MAX_BYTES,
-            )?;
+            retained = retained
+                .checked_add(a.get_array_memory_size())
+                .filter(|&size| size as u64 <= crate::common::config::ANALYTICS_DATA_MAX_BYTES)
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "sparse projection",
+                })?;
+            charge.try_resize(retained).map_err(from_datafusion)?;
             chunks.push(RecordBatch::from(a.as_struct()));
         }
         let batch = if chunks.len() == 1 {
             chunks.pop().unwrap()
         } else {
             charge
-                .try_grow(retained.saturating_mul(2).saturating_add(4096))
+                .try_grow(retained.saturating_mul(2))
                 .map_err(from_datafusion)?;
             let batch = arrow_select::concat::concat_batches(&Arc::new(schema), &chunks)
                 .map_err(failure::corrupt)?;

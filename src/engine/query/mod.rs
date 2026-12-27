@@ -118,13 +118,14 @@ impl QueryService {
         executors: &Executors,
         objects: QueryObjects,
     ) -> Result<Self, EngineError> {
-        let read_workers = config
+        let groups = config
             .threads
             .groups()
             .map_err(|e| EngineError::InvalidInput {
                 reason: e.to_string(),
-            })?
-            .read;
+            })?;
+        let read_workers = groups.read;
+        let host = std::thread::available_parallelism().map_or(1, usize::from);
         let cache = Arc::new(ReadCache::new(config, executors.read.clone()));
         #[cfg(test)]
         let hooks = tests::Hooks::default();
@@ -153,7 +154,7 @@ impl QueryService {
             schemas: Arc::default(),
             cache,
             increments: Arc::new(IncrementCache::default()),
-            cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
+            cpu_slots: QueryCpuSlots::for_host(groups, host),
             #[cfg(test)]
             probe: executors.probe.clone(),
             #[cfg(test)]

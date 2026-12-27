@@ -337,6 +337,28 @@ async fn nested_view_aliases_reserve_expanded_payload() {
     assert_eq!(pool.reserved(), before);
 }
 
+#[test]
+fn selected_reservation_resizes_or_reports_query_memory() {
+    use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool};
+
+    let input: ArrayRef = Arc::new(UInt32Array::from(vec![1, 2, 3]));
+    let bytes = input.get_array_memory_size();
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(bytes));
+    let charge = MemoryConsumer::new("selected output").register(&pool);
+    let owner = charge.new_empty();
+    owner.try_grow(bytes - 1).unwrap();
+    let output = super::super::selection::own(input.clone(), owner, None).unwrap();
+    assert_eq!(pool.reserved(), bytes);
+    assert!(matches!(
+        super::super::selection::own(input, charge.new_empty(), None),
+        Err(EngineError::ResourceExhausted {
+            resource: "query memory"
+        })
+    ));
+    drop(output);
+    assert_eq!(pool.reserved(), 0);
+}
+
 #[tokio::test]
 async fn rejected_gather_does_not_allocate_selected_payload() {
     use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool};

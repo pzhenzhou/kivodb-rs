@@ -715,14 +715,175 @@ async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
     assert!(after_sample.tail_chunks > before_sample.tail_chunks);
     assert!(after_sample.tail_stage1_survivor_rows > before_sample.tail_stage1_survivor_rows);
     assert!(after_sample.tail_dynamic_extract_rows > before_sample.tail_dynamic_extract_rows);
+    assert_eq!(
+        after_sample.tail_dynamic_extract_rows,
+        after_sample.tail_dynamic_raw_extract_rows
+            + after_sample.tail_dynamic_sealed_fill_rows
+            + after_sample.tail_dynamic_sealed_direct_rows
+            + after_sample.tail_dynamic_overlay_rows
+    );
 
+    db.close().await.unwrap();
+}
+
+fn encode_variant(jsons: Vec<Option<String>>) -> ArrayRef {
+    use arrow_array::BinaryArray;
+    let field = crate::storage::variant_field("value", true);
+    let DataType::Struct(variant_fields) = field.data_type() else {
+        unreachable!()
+    };
+    let json_arr = StringArray::from(jsons);
+    let encoded =
+        parquet_variant_compute::json_to_variant(&(Arc::new(json_arr) as ArrayRef)).unwrap();
+    let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
+        .into_iter()
+        .map(|child| {
+            let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
+            let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
+            Arc::new(BinaryArray::new(
+                binary.offsets().clone(),
+                binary.values().clone(),
+                None,
+            )) as ArrayRef
+        })
+        .collect();
+    Arc::new(StructArray::new(
+        variant_fields.clone(),
+        children,
+        encoded.nulls().cloned(),
+    )) as ArrayRef
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_tail_virtual_paths_overlay_only_replacements() {
+    use serde_json::json;
+
+    use crate::api::{Delete, Update};
+    use crate::storage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "paths").await;
+    let records = |ids: Vec<i64>, docs: Vec<Option<serde_json::Value>>| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                storage::variant_field("value", true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                encode_variant(
+                    docs.into_iter()
+                        .map(|doc| doc.map(|v| v.to_string()))
+                        .collect(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    for i in 0..64 {
+        let keys = (i * 4..i * 4 + 4).collect::<Vec<_>>();
+        let docs = keys
+            .iter()
+            .map(|id| Some(json!({"a":id,"b":"old","c":1})))
+            .collect();
+        put(&table, Put::new(records(keys, docs))).await;
+    }
+    let sql = "SELECT id, try_variant_get(value,'$.a','BIGINT') AS a,
+        try_variant_get(value,'$.b','VARCHAR') AS b, try_variant_get(value,'$.c','BIGINT') AS c
+        FROM paths WHERE id <> 5 ORDER BY id";
+    let before = table.read_sample();
+    read(&table, indexed(sql)).await;
+    assert_eq!(
+        table.read_sample().tail_dynamic_extract_rows - before.tail_dynamic_extract_rows,
+        3 * 256
+    );
+
+    // 5 and 6 share a revision. Only 6 survives the predicate.
+    for patch in [
+        records(
+            vec![5, 6],
+            vec![
+                Some(json!({"a":55})),
+                Some(json!({"a":66,"b":"intermediate"})),
+            ],
+        ),
+        records(vec![6], vec![Some(json!({"a":600,"c":9}))]),
+    ] {
+        let token = table.update(Update::new(patch)).await.unwrap();
+        table.await_indexed(token.commit_point()).await.unwrap();
+    }
+    let keys = records(vec![4], vec![None]).project(&[0]).unwrap();
+    let token = table.delete(Delete::new(keys)).await.unwrap();
+    table.await_indexed(token.commit_point()).await.unwrap();
+    let reference = read(
+        &table,
+        indexed(&sql.replace("try_variant_get", "variant_get")),
+    )
+    .await;
+    let actual = read(&table, indexed(sql)).await;
+    assert_eq!(actual, reference);
+    assert_eq!(
+        ids(&actual),
+        (0..256).filter(|i| ![4, 5].contains(i)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        actual[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(4),
+        600
+    );
+    assert!(actual[0].column(2).is_null(4));
+    assert_eq!(
+        actual[0]
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(4),
+        9
+    );
+
+    let before = table.read_sample();
+    assert_eq!(read(&table, QueryRequest::new(sql)).await, reference);
+    let after = table.read_sample();
+    assert_eq!(
+        after.tail_dynamic_extract_rows - before.tail_dynamic_extract_rows,
+        3
+    );
+    assert_eq!(
+        after.tail_dynamic_overlay_rows - before.tail_dynamic_overlay_rows,
+        3
+    );
+    assert_eq!(
+        after.tail_dynamic_sealed_fill_rows,
+        before.tail_dynamic_sealed_fill_rows
+    );
+    assert_eq!(
+        after.tail_dynamic_sealed_direct_rows,
+        before.tail_dynamic_sealed_direct_rows
+    );
+    assert_eq!(
+        after.tail_dynamic_raw_extract_rows,
+        before.tail_dynamic_raw_extract_rows
+    );
+    assert_eq!(
+        after.tail_dynamic_sealed_hit_rows - before.tail_dynamic_sealed_hit_rows,
+        3 * 254
+    );
+    assert_eq!(
+        after.tail_dynamic_sealed_requested_rows - before.tail_dynamic_sealed_requested_rows,
+        3 * 254
+    );
     db.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_deletes() {
-    use arrow_array::{BinaryArray, BooleanArray};
-    use arrow_schema::Fields;
+    use arrow_array::BooleanArray;
 
     use crate::ddl::parse_create_table;
 
@@ -749,16 +910,6 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
         .unwrap();
     let table = db.writer(&created.identity).unwrap();
 
-    let variant_fields: Fields = ["metadata", "value"]
-        .into_iter()
-        .map(|name| Field::new(name, DataType::Binary, false))
-        .collect();
-    let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
-        .with_metadata([
-            ("ARROW:extension:name", "arrow.parquet.variant"),
-            ("ARROW:extension:metadata", ""),
-            ("kivodb.variant_encoding", "parquet.variant/1"),
-        ]);
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_id", DataType::Int64, false),
         Field::new(
@@ -767,31 +918,8 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
             false,
         ),
         Field::new("is_fault", DataType::Boolean, false),
-        variant_field,
+        crate::storage::variant_field("value", true),
     ]));
-
-    let encode_variant = |jsons: Vec<Option<String>>| -> ArrayRef {
-        let json_arr = StringArray::from(jsons);
-        let encoded =
-            parquet_variant_compute::json_to_variant(&(Arc::new(json_arr) as ArrayRef)).unwrap();
-        let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
-            .into_iter()
-            .map(|child| {
-                let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
-                let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
-                Arc::new(BinaryArray::new(
-                    binary.offsets().clone(),
-                    binary.values().clone(),
-                    None,
-                )) as ArrayRef
-            })
-            .collect();
-        Arc::new(StructArray::new(
-            variant_fields.clone(),
-            children,
-            encoded.nulls().cloned(),
-        )) as ArrayRef
-    };
 
     let base_us: i64 = 1_735_689_600_000_000;
     // Insert 140 microbatches of 10 rows each: revisions 1..=128 form 2 sealed 64-revision

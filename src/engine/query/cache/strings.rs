@@ -46,14 +46,18 @@ pub(in crate::query) fn canonical(
         .sum::<usize>();
     let owner = charge.new_empty();
     owner
-        .try_grow(bytes.saturating_add((view.len() + 1) * 5 + 192))
+        .try_grow(
+            bytes
+                .saturating_add(size_of::<arrow_array::StringArray>())
+                .saturating_add(arrow_buffer::bit_util::round_upto_multiple_of_64(
+                    (view.len() + 1) * size_of::<i32>(),
+                ))
+                .saturating_add(view.len().div_ceil(8)),
+        )
         .map_err(error::from_datafusion)?;
     let compact = arrow_cast::cast(array.as_ref(), &DataType::Utf8).map_err(failure::corrupt)?;
     let actual = compact.get_array_memory_size();
-    if actual > owner.size() {
-        return Err(failure::corrupt("canonical output exceeded reservation"));
-    }
-    owner.shrink(owner.size() - actual);
+    owner.try_resize(actual).map_err(error::from_datafusion)?;
     let owner = Arc::new(AssertUnwindSafe(owner));
     let data = if let Some(provenance) = provenance {
         provenance

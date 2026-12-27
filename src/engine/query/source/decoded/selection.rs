@@ -218,12 +218,7 @@ fn own_bytes(
     provenance: Option<&Arc<Provenance>>,
     owns: impl Fn(&Buffer) -> bool,
 ) -> Result<ArrayRef, EngineError> {
-    if actual > owner.size() {
-        return Err(failure::corrupt(
-            "selected conversion exceeded reserved bound",
-        ));
-    }
-    owner.shrink(owner.size() - actual);
+    owner.try_resize(actual).map_err(from_datafusion)?;
     let owner = Arc::new(AssertUnwindSafe(owner));
     let data = if let Some(provenance) = provenance {
         provenance

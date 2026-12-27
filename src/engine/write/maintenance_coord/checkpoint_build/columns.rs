@@ -1,6 +1,7 @@
 //! A cut decides placement once per original file, before emitting PK changes.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
@@ -12,6 +13,7 @@ use crate::checkpoint::analytics::{format_error, metadata};
 use crate::checkpoint::compaction::catalog::FileChange;
 use crate::checkpoint::corrupt;
 use crate::common::config::CheckpointConfig;
+use crate::common::metrics::ElapsedMicros;
 use crate::common::schema::LogicalType;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
@@ -21,7 +23,7 @@ use crate::index::Container;
 use crate::storage::analytics::{ceiling, columns};
 use crate::visibility::ReadView;
 use crate::write::readers::{ObjectReader, Reader};
-use crate::write::table_core::Table;
+use crate::write::table_core::{CheckpointTimings, Table};
 
 pub(super) type Changes = BTreeMap<FileKey, Replacement>;
 use crate::format::{MAX_PATCH_OBJECTS, PATCH_ROWS, PatchPack};
@@ -168,6 +170,7 @@ use crate::checkpoint::compaction::ordinal::prefer_dense;
 
 struct Builder<'a, S: DataObjects> {
     view: &'a ReadView,
+    timings: Option<&'a CheckpointTimings>,
     writer: &'a Arc<FileWriter<S>>,
     reader: Arc<ObjectReader<S>>,
     budget: u64,
@@ -196,7 +199,9 @@ pub(super) async fn prepare<S: DataObjects>(
     let Some(files) = view.directories().and_then(|d| d.files.as_ref()) else {
         return Ok(result);
     };
+    let timings = &table.checkpoint_timings;
     let builder = Builder {
+        timings: Some(timings),
         view,
         writer,
         reader: Reader {
@@ -225,6 +230,10 @@ pub(super) async fn prepare<S: DataObjects>(
             .shard
             .entry(&files.layout, pos.row, usize::MAX)
             .map_err(format_error)?;
+        timings
+            .prepare_columns_files
+            .fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
         match builder.file(c, &entry).await {
             Ok(Some(change)) => {
                 result.insert(key.clone(), change);
@@ -243,7 +252,14 @@ pub(super) async fn prepare<S: DataObjects>(
             | Err(EngineError::CheckpointCapacity {
                 resource: "override projection" | "analytics range",
                 ..
-            }) => continue,
+            }) => {
+                timings
+                    .prepare_columns_rejected_files
+                    .fetch_add(1, Ordering::Relaxed);
+                timings
+                    .prepare_columns_rejected_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -251,7 +267,15 @@ pub(super) async fn prepare<S: DataObjects>(
 }
 
 impl<S: DataObjects> Builder<'_, S> {
+    fn read_timer(&self) -> Option<ElapsedMicros<'_>> {
+        self.timings
+            .map(|t| ElapsedMicros::start(&t.prepare_columns_read_decode_us))
+    }
+
     async fn encode(&self, batch: RecordBatch) -> Result<Option<Arc<EncodedFile>>, EngineError> {
+        let _timer = self
+            .timings
+            .map(|t| ElapsedMicros::start(&t.prepare_columns_encode_us));
         if batch.get_array_memory_size() as u64 > self.budget {
             return Ok(None);
         }
@@ -423,7 +447,9 @@ impl<S: DataObjects> Builder<'_, S> {
             return Err(corrupt("patch domain"));
         };
         let mut changes = ChangesByBlock::default();
+        let mut legacy_values = None;
         if dynamic && let Some(object) = prior.legacy(crate::format::LegacyPatch::Dynamic) {
+            let timer = self.read_timer();
             let saved = readers::project_columns(
                 &self.reader,
                 object,
@@ -435,6 +461,8 @@ impl<S: DataObjects> Builder<'_, S> {
             )
             .await?;
             let old = columns::SparseValues::decode(&saved, rows)?;
+            drop(timer);
+            legacy_values = Some(saved.column(1).clone());
             for (ord, a, i) in old.assignments() {
                 changes.insert(ord, a, i, remaining)?;
             }
@@ -445,6 +473,10 @@ impl<S: DataObjects> Builder<'_, S> {
         }
         let mut outputs = BTreeMap::<bool, BTreeMap<u32, RecordBatch>>::new();
         for (block, mut edits) in changes.blocks {
+            if let Some(t) = self.timings {
+                t.prepare_columns_blocks.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut carried_values = None;
             let origin = u64::from(block) * PATCH_ROWS;
             let end = rows.min(origin + PATCH_ROWS);
             if origin >= end {
@@ -454,6 +486,7 @@ impl<S: DataObjects> Builder<'_, S> {
             let mut dense = prior.fields().contains(&id);
             let mut source = None;
             if let Some((pack, _)) = old {
+                let timer = self.read_timer();
                 let batch = readers::project_block(
                     &self.reader,
                     pack,
@@ -467,6 +500,8 @@ impl<S: DataObjects> Builder<'_, S> {
                     source = Some(batch.column(0).clone());
                 } else {
                     let previous = columns::block_values(&batch, u64::from(block), rows, false)?;
+                    drop(timer);
+                    carried_values = Some(batch.column(1).clone());
                     for (ord, a, i) in previous.assignments() {
                         if let std::collections::btree_map::Entry::Vacant(slot) =
                             edits.entry((ord - origin) as u16)
@@ -477,8 +512,30 @@ impl<S: DataObjects> Builder<'_, S> {
                     }
                 }
             }
-            edits
-                .retain(|&offset, _| !self.view.roots().hidden_at(key, origin + u64::from(offset)));
+            // The edit map keeps Arc clones of each source. Count winners after
+            // both update precedence and visibility, without tagging every edit.
+            let mut carried = 0;
+            edits.retain(|&offset, (array, _)| {
+                if self.view.roots().hidden_at(key, origin + u64::from(offset)) {
+                    return false;
+                }
+                if carried_values
+                    .as_ref()
+                    .is_some_and(|v| Arc::ptr_eq(v, array))
+                    || legacy_values
+                        .as_ref()
+                        .is_some_and(|v| Arc::ptr_eq(v, array))
+                {
+                    carried += 1;
+                }
+                true
+            });
+            if let Some(t) = self.timings {
+                t.prepare_columns_carried_rows
+                    .fetch_add(carried, Ordering::Relaxed);
+                t.prepare_columns_new_rows
+                    .fetch_add(edits.len() as u64 - carried, Ordering::Relaxed);
+            }
             if edits.is_empty() {
                 continue;
             }
@@ -501,6 +558,10 @@ impl<S: DataObjects> Builder<'_, S> {
             dense |=
                 complete || ((dynamic || !self.defer) && prefer_dense(&values, width, f.nullable));
             if dense && dynamic {
+                if let Some(t) = self.timings {
+                    t.prepare_columns_dense_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(false);
             }
             let def = self.view.schema();
@@ -517,6 +578,7 @@ impl<S: DataObjects> Builder<'_, S> {
                     } else {
                         entry.file.data()
                     };
+                    let _timer = self.read_timer();
                     let batch = readers::project_columns(
                         &self.reader,
                         object,
@@ -575,6 +637,10 @@ impl<S: DataObjects> Builder<'_, S> {
                 .map(|b| b.num_rows() as u64)
                 .sum::<u64>();
             if kept + new > rows / 8 {
+                if let Some(t) = self.timings {
+                    t.prepare_columns_density_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(false);
             }
         }
@@ -641,6 +707,7 @@ impl<S: DataObjects> Builder<'_, S> {
                     .entry((p.field(), p.dense()))
                     .or_default();
                 for (block, _, _) in p.spans() {
+                    let timer = self.read_timer();
                     let batch = readers::project_block(
                         &self.reader,
                         &p,
@@ -649,6 +716,13 @@ impl<S: DataObjects> Builder<'_, S> {
                         self.deadline,
                     )
                     .await?;
+                    drop(timer);
+                    if !p.dense()
+                        && let Some(t) = self.timings
+                    {
+                        t.prepare_columns_carried_rows
+                            .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+                    }
                     debit(remaining, batch.get_array_memory_size() as u64)?;
                     if blocks.insert(block, batch).is_some() {
                         return Err(corrupt("duplicate retained patch block"));

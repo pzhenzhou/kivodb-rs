@@ -19,6 +19,62 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::error::from_vortex;
 
+/// Estimate the Arrow nodes separately from the encoded payload. Struct children
+/// share a row count. List payload statistics cover variable child lengths,
+/// so only charge their fixed headers here.
+pub(in crate::query::source) fn conversion_space(target: &DataType, rows: usize) -> Option<usize> {
+    use arrow_array::{BinaryArray, BooleanArray, StringArray, StructArray};
+    use arrow_buffer::bit_util::round_upto_multiple_of_64;
+
+    let validity = round_upto_multiple_of_64(rows.div_ceil(8));
+    let buffer = |count: usize, width| {
+        let bytes = count.checked_mul(width)?;
+        bytes.checked_next_multiple_of(round_upto_multiple_of_64(1))
+    };
+    let storage = match target {
+        DataType::Struct(fields) => fields
+            .iter()
+            .try_fold(size_of::<StructArray>(), |size, field| {
+                size.checked_add(conversion_space(field.data_type(), rows)?)
+            })?,
+        DataType::Utf8 | DataType::Binary => {
+            let header = if *target == DataType::Utf8 {
+                size_of::<StringArray>()
+            } else {
+                size_of::<BinaryArray>()
+            };
+            // A Vortex byte view can coexist with the Arrow offsets during export.
+            header
+                .checked_add(buffer(rows.checked_add(1)?, size_of::<i32>())?)?
+                .checked_add(buffer(rows, size_of::<u128>())?)?
+        }
+        DataType::Utf8View | DataType::BinaryView => {
+            let header = if *target == DataType::Utf8View {
+                size_of::<StringViewArray>()
+            } else {
+                size_of::<BinaryViewArray>()
+            };
+            header.checked_add(buffer(rows, size_of::<u128>())?)?
+        }
+        DataType::List(child) => size_of::<arrow_array::ListArray>()
+            .checked_add(buffer(rows.checked_add(1)?, size_of::<i32>())?)?
+            .checked_add(conversion_space(child.data_type(), 0)?)?,
+        DataType::Boolean => size_of::<BooleanArray>().checked_add(validity)?,
+        // PrimitiveArray stores a ScalarBuffer regardless of scalar width.
+        _ => size_of::<UInt64Array>().checked_add(buffer(rows, target.primitive_width()?)?)?,
+    };
+    storage.checked_add(validity)
+}
+
+// Only variable-width sizing inspects offsets, masks and dictionary codes.
+pub(in crate::query::source) fn metadata_space(target: &DataType, rows: usize) -> usize {
+    if target.primitive_width().is_some() || target == &DataType::Boolean {
+        1024
+    } else {
+        rows * 96 + 1024
+    }
+}
+
 pub(in crate::query::source) fn payload(
     array: &Encoded,
     target: &DataType,

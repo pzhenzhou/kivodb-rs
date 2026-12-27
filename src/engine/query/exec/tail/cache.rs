@@ -20,13 +20,15 @@ use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::CommitBody;
+use crate::index::Container;
 use crate::query::cache::columns::{BorrowedColumn, PhysicalColumn};
 use crate::query::cache::store::{CacheKey as Key, CacheValue as Value, Store};
 use crate::query::cache::strings;
 use crate::query::cache::tail_block::{BorrowedTail, RevisionSpan, TailField};
 pub(in crate::query) use crate::query::cache::tail_block::{SealedTailBlock, TailBlockKey};
-use crate::query::dynamic::extract::VirtualDynamicColumn;
+use crate::query::dynamic::extract::{self, VirtualDynamicColumn};
 use crate::query::error;
+use crate::query::sample::TailDynamicWork;
 use crate::query::snapshot::QuerySnapshot;
 use crate::query::source::filter::ScanFilter;
 use crate::storage::runs::TailBounds;
@@ -125,7 +127,7 @@ impl SealedRead<'_> {
         )
     }
 
-    pub(super) fn column(&self, index: usize) -> Result<SealedColumn, EngineError> {
+    fn clean_column(&self, index: usize) -> Result<SealedColumn, EngineError> {
         let tail = self.snapshot.view().tail();
         let array = |span: &RevisionSpan| {
             let raw = tail
@@ -152,26 +154,19 @@ impl SealedRead<'_> {
             .ok_or_else(|| failure::corrupt("empty sealed Tail"))?;
         let target = array(first)?.data_type().clone();
         let slot = self.slot(index, Vec::new(), target);
-        let physical = self.cache.field(slot, self.pool, || {
+        self.cache.field(slot, self.pool, || {
             let parts = self
                 .block
                 .spans
                 .iter()
                 .map(array)
                 .collect::<Result<Vec<_>, _>>()?;
-            let bytes = parts.iter().try_fold(0usize, |sum, a| {
-                stage_memory::value_bytes(a).map(|n| sum.saturating_add(n))
-            })?;
-            let owner = self
-                .mem
-                .reserve(stage_memory::allocation(bytes, &parts[0]))?;
-            let combined = stage_memory::concat(&parts)?;
-            if parts.len() > 1 && stage_memory::copies_values(combined.data_type()) {
-                self.mem.own(combined, owner)
-            } else {
-                self.mem.detach(&combined)
-            }
-        })?;
+            self.mem.assemble(&parts)
+        })
+    }
+
+    pub(super) fn column(&self, index: usize) -> Result<SealedColumn, EngineError> {
+        let physical = self.clean_column(index)?;
         let view = self.snapshot.view();
         let updates = view.roots().updates();
         let field = view.schema().fields()[index].id;
@@ -185,59 +180,114 @@ impl SealedRead<'_> {
                 .slice(span.start_row as usize, span.len as usize);
             parts.push(updates.overlay_range(
                 field,
-                &crate::index::Container::Tail(span.csn),
+                &Container::Tail(span.csn),
                 part,
                 span.source_start..span.source_start + u64::from(span.len),
             )?);
         }
-        Ok(SealedColumn::Owned(
-            self.mem.detach(&stage_memory::concat(&parts)?)?,
-        ))
+        Ok(SealedColumn::Owned(self.mem.assemble(&parts)?))
     }
 
     fn patched(&self, index: usize) -> bool {
         let view = self.snapshot.view();
-        self.block.spans.iter().any(|s| {
-            view.roots().updates().touches(
-                &crate::index::Container::Tail(s.csn),
-                view.schema().fields()[index].id,
-            )
-        })
+        let updates = view.roots().updates();
+        let field = view.schema().fields()[index].id;
+        self.block
+            .spans
+            .iter()
+            .any(|s| updates.touches(&Container::Tail(s.csn), field))
     }
 
     pub(super) fn virtual_column(
         &self,
         spec: &VirtualDynamicColumn,
         rows: &Rows,
-        needed: usize,
-    ) -> Result<(ArrayRef, u64), EngineError> {
+    ) -> Result<(ArrayRef, TailDynamicWork), EngineError> {
+        let needed = rows.count();
+        let mut work = TailDynamicWork {
+            sealed_requested_rows: needed as u64,
+            ..Default::default()
+        };
         let slot = self.slot(
             spec.source_index,
             spec.field_names.clone(),
             spec.target_type.clone(),
         );
-        if self.patched(spec.source_index) {
-            let source = self.column(spec.source_index)?;
-            let input = rows.gather(source.part(), false)?;
-            return Ok((self.mem.extract(&input, spec)?, needed as u64));
-        }
-        if let Some(hit) = self.cache.hit(&slot, self.pool)? {
-            return Ok((rows.cached(&hit, self.mem, true)?, 0));
-        }
-        if needed < CACHE_FILL_MIN_ROWS && needed.saturating_mul(4) < self.block.rows {
-            let source = self.column(spec.source_index)?;
+        let full = if let Some(hit) = self.cache.hit(&slot, self.pool)? {
+            SealedColumn::Cached(hit)
+        } else if needed < CACHE_FILL_MIN_ROWS
+            && needed.saturating_mul(4) < self.block.rows
+            && !self.patched(spec.source_index)
+        {
+            let source = self.clean_column(spec.source_index)?;
             let _space = self.mem.reserve(rows.gather_bound(source.part())?)?;
             let input = rows.gather(source.part(), false)?;
-            return Ok((self.mem.extract(&input, spec)?, needed as u64));
+            work.sealed_direct_rows = needed as u64;
+            return Ok((self.mem.extract(&input, spec)?, work));
+        } else {
+            self.cache.field(slot, self.pool, || {
+                let source = self.clean_column(spec.source_index)?;
+                work.sealed_fill_rows = self.block.rows as u64;
+                self.mem.extract(source.part(), spec)
+            })?
+        };
+        if work.sealed_fill_rows == 0 {
+            work.sealed_hit_rows = needed as u64;
         }
-        let mut decoded = 0;
-        let full = self.cache.field(slot, self.pool, || {
-            let source = self.column(spec.source_index)?;
-            let input = source.part();
-            decoded = self.block.rows as u64;
-            self.mem.extract(input, spec)
-        })?;
-        Ok((full.select(rows, self.mem, true)?, decoded))
+        let view = self.snapshot.view();
+        let updates = view.roots().updates();
+        let field = view.schema().fields()[spec.source_index].id;
+        let selected = |span: &RevisionSpan| rows.slice(span.start_row as usize, span.len as usize);
+        if !self.block.spans.iter().any(|span| {
+            updates.touches(&Container::Tail(span.csn), field) && selected(span).count() != 0
+        }) {
+            return Ok((full.select(rows, self.mem, true)?, work));
+        }
+
+        let staging = self.mem.window();
+        let mut parts = Vec::with_capacity(self.block.spans.len());
+        for span in &self.block.spans {
+            let span_rows = selected(span);
+            if span_rows.count() == 0 {
+                continue;
+            }
+            let clean = full
+                .part()
+                .slice(span.start_row as usize, span.len as usize);
+            staging.scratch(span_rows.predicate_bound() + span_rows.gather_bound(&clean)?)?;
+            let part = span_rows.gather(&clean, false)?;
+            let container = Container::Tail(span.csn);
+            if !updates.touches(&container, field) {
+                parts.push(part);
+                continue;
+            }
+            // Charge the typed scatter and the replacement take before either runs.
+            let bytes = updates
+                .patched_rows(field, &container)
+                .filter(|(row, _, _)| {
+                    (span.source_start..span.source_start + u64::from(span.len)).contains(row)
+                        && span_rows.contains((*row - span.source_start) as usize)
+                })
+                .fold(stage_memory::value_bytes(&part)?, |size, (_, values, i)| {
+                    size.saturating_add(crate::storage::analytics::ceiling::contribution(
+                        values,
+                        i,
+                        i + 1,
+                    ) as usize)
+                });
+            staging.scratch(stage_memory::allocation(bytes, &part))?;
+            let (result, count) = extract::overlay_virtual(
+                &updates,
+                field,
+                &container,
+                part,
+                span_rows.ordinals(span.source_start),
+                spec,
+            )?;
+            work.overlay_rows += count as u64;
+            parts.push(result);
+        }
+        Ok((self.mem.assemble(&parts)?, work))
     }
 }
 
@@ -414,12 +464,7 @@ impl TailCache {
             // A refused fill can escape directly. Its new descriptors and arenas
             // keep this reservation. GC can reuse validity and inline descriptors.
             let actual = compact.get_array_memory_size();
-            if actual > reserve.size() {
-                return Err(failure::corrupt(
-                    "Tail private views exceeded reserved bound",
-                ));
-            }
-            reserve.shrink(reserve.size() - actual);
+            reserve.try_resize(actual).map_err(error::from_datafusion)?;
             let owner = Arc::new(std::panic::AssertUnwindSafe(reserve));
             crate::storage::pin_data(compact.into_data(), &mut |_| Ok(owner.clone()))
                 .map(arrow_array::make_array)

@@ -66,6 +66,28 @@ async fn explain(table: &WriteTable, sql: &str) {
     assert!(text.contains("PkLookupExec"), "{text}");
 }
 
+#[test]
+fn pk_blocking_lookup_releases_single_cpu_slot() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = database(&dir).await;
+            let table = maintenance_tests::create(&db, "pk_blocked").await;
+            indexed_rows(&table, vec![1, 2, 3]).await;
+            maintenance_tests::checkpoint(&table).await;
+            pk_tests::blocked_lookup(
+                &table.inner.service.queries,
+                table.capture(Visibility::Indexed).unwrap(),
+            )
+            .await;
+            db.close().await.unwrap();
+        });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pk_sql_reads_tail_base_and_parameters() {
     let dir = tempfile::tempdir().unwrap();

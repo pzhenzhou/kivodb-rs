@@ -136,10 +136,7 @@ impl TailMemory {
         actual: usize,
         owns: impl Fn(&arrow_buffer::Buffer) -> bool,
     ) -> Result<ArrayRef, EngineError> {
-        if actual > owner.size() {
-            return Err(failure::corrupt("Tail output exceeded reserved bound"));
-        }
-        owner.shrink(owner.size() - actual);
+        owner.try_resize(actual).map_err(error::from_datafusion)?;
         let owner = Arc::new(AssertUnwindSafe(owner));
         self.provenance
             .pin(
@@ -151,6 +148,25 @@ impl TailMemory {
             )
             .map(arrow_array::make_array)
             .map_err(error::from_datafusion)
+    }
+
+    /// A single part may alias a borrowed clean block. Multi-part byte views
+    /// can also share input arenas. Detach either before dropping the inputs.
+    pub(super) fn assemble(&self, parts: &[ArrayRef]) -> Result<ArrayRef, EngineError> {
+        if let [only] = parts {
+            return self.detach(only);
+        }
+        let bytes = parts.iter().try_fold(0usize, |sum, a| {
+            value_bytes(a).map(|n| sum.saturating_add(n))
+        })?;
+        let owner = self.reserve(allocation(bytes, &parts[0]))?;
+        let arrays = parts.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let result = arrow_select::concat::concat(&arrays).map_err(failure::corrupt)?;
+        if copies_values(result.data_type()) {
+            self.own(result, owner)
+        } else {
+            self.detach(&result)
+        }
     }
 
     pub(super) fn extract(
@@ -215,14 +231,6 @@ pub(super) fn extract_bound(input: &ArrayRef) -> Result<usize, EngineError> {
         .saturating_add(slots(&input.to_data()).saturating_mul(32))
         .saturating_add(1024)
         .saturating_mul(8))
-}
-
-pub(super) fn concat(parts: &[ArrayRef]) -> Result<ArrayRef, EngineError> {
-    if let [only] = parts {
-        return Ok(only.clone());
-    }
-    let arrays = parts.iter().map(Arc::as_ref).collect::<Vec<_>>();
-    arrow_select::concat::concat(&arrays).map_err(failure::corrupt)
 }
 
 /// Multi-array Arrow concat copies ordinary values and offsets for these types.

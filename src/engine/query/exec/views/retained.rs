@@ -127,10 +127,7 @@ pub(in crate::query::exec) fn detach(
     };
     let compact = arrow_array::make_array(compact(selected)?);
     let actual = compact.get_array_memory_size();
-    if actual > owner.size() {
-        return Err(failure::corrupt("output detachment exceeded reservation"));
-    }
-    owner.shrink(owner.size() - actual);
+    owner.try_resize(actual).map_err(from_datafusion)?;
     let owner = Arc::new(AssertUnwindSafe(owner));
     let data = storage::pin_data(compact.to_data(), &mut |_| Ok(owner.clone()))
         .map_err(failure::corrupt)?;
