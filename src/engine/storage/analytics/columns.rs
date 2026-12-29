@@ -193,20 +193,31 @@ pub(crate) fn block_values(
 ) -> Result<SparseValues, EngineError> {
     let start = block * crate::format::PATCH_ROWS;
     let size = rows.saturating_sub(start).min(crate::format::PATCH_ROWS);
-    let ordinals = if dense {
-        if batch.num_rows() as u64 != size {
-            return Err(corrupt("dense patch length"));
-        }
-        UInt64Array::from_iter_values(start..start + size)
-    } else {
-        let pos = sparse_positions(batch, size)?;
-        UInt64Array::from_iter_values(pos.iter().map(|p| start + u64::from(*p)))
-    };
+    if !dense {
+        return sparse_column(batch, block, rows, batch.column(1).clone());
+    }
+    if batch.num_rows() as u64 != size {
+        return Err(corrupt("dense patch length"));
+    }
     Ok(SparseValues {
-        ordinals,
-        values: batch.column(usize::from(!dense)).clone(),
+        ordinals: UInt64Array::from_iter_values(start..start + size),
+        values: batch.column(0).clone(),
     })
 }
+
+pub(super) fn sparse_column(
+    batch: &RecordBatch,
+    block: u64,
+    rows: u64,
+    values: ArrayRef,
+) -> Result<SparseValues, EngineError> {
+    let start = block * crate::format::PATCH_ROWS;
+    let size = rows.saturating_sub(start).min(crate::format::PATCH_ROWS);
+    let pos = sparse_positions(batch, size)?;
+    let ordinals = UInt64Array::from_iter_values(pos.iter().map(|p| start + u64::from(*p)));
+    Ok(SparseValues { ordinals, values })
+}
+
 pub(crate) struct SparseValues {
     ordinals: UInt64Array,
     values: ArrayRef,

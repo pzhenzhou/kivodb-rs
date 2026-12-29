@@ -407,3 +407,189 @@ async fn m9_mixed_slot_pressure_reserves_fixed() {
     }
     db.close().await.unwrap();
 }
+
+async fn publish_deletes(w: &WriteTable, store: &Memory, keys: &[i64]) -> usize {
+    use crate::format::SelectionMode;
+    let before = file(w);
+    w.delete(Delete {
+        keys: RecordBatch::try_from_iter([("id", ids(keys.iter().copied()))]).unwrap(),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    w.await_indexed(w.watermarks().unwrap().committed())
+        .await
+        .unwrap();
+    w.request_checkpoint().unwrap().wait().await.unwrap();
+    store.reads.lock().unwrap().clear();
+    w.publish_checkpoint().unwrap().wait().await.unwrap();
+    let reads = store
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| match before.deleted().mode() {
+            SelectionMode::Flat(object) => key.as_str() == object.key(),
+            SelectionMode::None => key.as_str().contains("/selection-"),
+            SelectionMode::All => panic!("no live rows"),
+        })
+        .count();
+    w.discard_local_checkpoint().await.unwrap();
+    eprintln!(
+        "M9 selection GETs={reads} prior cardinality={}",
+        before.deleted().cardinality()
+    );
+    reads
+}
+
+async fn check_selection_pin(w: &WriteTable, store: &Arc<Memory>) {
+    use crate::api::EngineError;
+    use crate::object_store::ObjectBytes;
+    let current = file(w);
+    let crate::format::SelectionMode::Flat(object) = current.deleted().mode() else {
+        panic!("expected Flat selection");
+    };
+    let view = w.read_view().unwrap();
+    let reader = crate::write::readers::Reader {
+        objects: store.clone(),
+        schema: view.schema().clone(),
+        format: view.directories().unwrap().format.clone(),
+        selection_cache: None,
+    }
+    .object_reader();
+    let key = ObjectKey::new(object.key()).unwrap();
+    let (_, bounds) = w
+        .inner
+        .checkpoint
+        .lock()
+        .unwrap()
+        .recovery_head_and_bounds()
+        .unwrap();
+    let deadline = bounds.deadline();
+    assert!(matches!(
+        reader.object(object, object.length() - 1, deadline).await,
+        Err(EngineError::CheckpointCapacity { resource: "analytics object", required, limit }) if required == object.length() && limit == required - 1
+    ));
+    let original = store.objects.lock().unwrap().remove(&key).unwrap();
+    assert!(matches!(
+        reader.object(object, object.length(), deadline).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    let mut damaged = original.clone();
+    let mut bytes = original.bytes.as_slice().to_vec();
+    bytes[0] ^= 1;
+    damaged.bytes = ObjectBytes::new(bytes, original.bytes.len()).unwrap();
+    store.objects.lock().unwrap().insert(key.clone(), damaged);
+    assert!(matches!(
+        reader.object(object, object.length(), deadline).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    store.objects.lock().unwrap().insert(key, original);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_flat_selection_single_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.checkpoint.rows_per_file = 9 * 8192;
+    cfg.gc.enabled = true;
+    cfg.write.maintenance_bytes += 2 * cfg.gc.scan_bytes;
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), cfg, "db".into())
+        .await
+        .unwrap();
+    let w = create(&db).await;
+    seed(&w, 9).await;
+    w.update(flags(vec![1, 65537])).await.unwrap();
+    checkpoint(&w).await;
+    let base = file(&w);
+    assert_eq!(base.data().row_count(), 9 * 8192);
+    assert_eq!(base.patches().objects().count(), 1);
+    let patch = ObjectKey::new(base.patches().objects().next().unwrap().key()).unwrap();
+    assert_eq!(publish_deletes(&w, &store, &[1, 65539]).await, 0);
+    assert_eq!(file(&w).deleted().cardinality(), 2);
+    check_selection_pin(&w, &store).await;
+    // Both pages change. Trim must see that the first Patch row was already hidden.
+    assert_eq!(publish_deletes(&w, &store, &[3, 65540]).await, 1);
+    assert_eq!(file(&w).deleted().cardinality(), 4);
+    assert_eq!(file(&w).patches(), base.patches());
+    let pinned = w.read_view().unwrap();
+    let mut query = w
+        .query(QueryRequest::new(
+            "SELECT id FROM mixed WHERE flag OR id IN (1,3,65539,65540) ORDER BY id",
+        ))
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    while let Some(batch) = query.next().await.unwrap() {
+        found.extend_from_slice(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+        );
+    }
+    assert_eq!(found, [65537]);
+    drop(query);
+    assert_eq!(publish_deletes(&w, &store, &[65537]).await, 1);
+    assert_eq!(file(&w).deleted().cardinality(), 5);
+    assert_eq!(file(&w).patches().objects().count(), 0);
+    w.collect_garbage(store.clone(), Arc::new(Graph))
+        .await
+        .unwrap();
+    assert!(store.objects.lock().unwrap().contains_key(&patch));
+    drop(pinned);
+    for _ in 0..8 {
+        w.collect_garbage(store.clone(), Arc::new(Graph))
+            .await
+            .unwrap();
+        if !store.objects.lock().unwrap().contains_key(&patch) {
+            break;
+        }
+    }
+    assert!(!store.objects.lock().unwrap().contains_key(&patch));
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_freeze_manifest_equivalence() {
+    let mut expected = None;
+    for width in [1, 2, 4] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&dir);
+        cfg.checkpoint.upload_concurrency = width;
+        cfg.checkpoint.rows_per_file = 2048;
+        let store = Arc::new(Memory::default());
+        let db = Database::initialize(store, cfg, "db".into()).await.unwrap();
+        let w = create(&db).await;
+        seed(&w, 1).await;
+        w.update(flags(vec![2, 2049, 4097, 6145])).await.unwrap();
+        checkpoint(&w).await;
+        let view = w.read_view().unwrap();
+        let dirs = view.directories().unwrap();
+        let mut shape = dirs
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                (
+                    f.data().row_count(),
+                    f.deleted().cardinality(),
+                    f.patches().objects().count(),
+                )
+            })
+            .collect::<Vec<_>>();
+        shape.sort();
+        assert_eq!(shape.iter().map(|v| v.0).sum::<u64>(), 8192);
+        assert!(dirs.operations.is_some() && dirs.revisions.is_some());
+        let result = (shape, view.checkpoint_csn());
+        assert_eq!(&result, expected.get_or_insert(result.clone()));
+        drop(view);
+        db.close().await.unwrap();
+    }
+}

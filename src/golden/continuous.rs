@@ -174,6 +174,13 @@ async fn main_phase(
             progress.advances >= 2,
         );
         let (window, end) = t.finish_install_window();
+        if !progress.satisfied(latest_checks) {
+            let sample = t.maintenance_sample();
+            report.line(&format!(
+                "missed automatic rewrite active={} compaction={:?}",
+                sample.compaction_active, sample.compaction
+            ));
+        }
         report.line(&format!(
             "automatic rewrite history={:?} start={:?} end={end:?} start_checks={} end_checks={} installs={} merges={} sampled_decreases={} witnesses={:?}",
             t.identity(),

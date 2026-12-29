@@ -20,8 +20,8 @@ impl CommitRecord {
     pub(crate) fn is_patch(&self) -> bool {
         matches!(
             &self.body,
-            CommitBody::Data { mutations, .. }
-                if mutations.first().is_some_and(|m| m.kind == MutationKind::Patch)
+            CommitBody::Data { mutations, path_effect, .. }
+                if path_effect.is_some() || mutations.first().is_some_and(|m| m.kind == MutationKind::Patch)
         )
     }
 }
@@ -31,6 +31,8 @@ impl CommitRecord {
 pub enum CommitBody {
     /// An original operation result, with optional data changes.
     Data {
+        /// Path operation identity survives a zero-match decision.
+        path_effect: Option<std::sync::Arc<super::path::PathEffect>>,
         /// Nonempty identity used by the caller to resolve retries.
         operation_id: String,
         /// Original request digest. WAL does not recompute it from metadata.

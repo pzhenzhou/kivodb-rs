@@ -7,6 +7,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::Schema;
 use tokio::time::Instant;
 
+use super::attachments::SelectionPages;
 use super::{DataObjects, EncodedFile, FileWriter, FreezeState, Ready, RetirementCandidates};
 use crate::checkpoint::analytics::{format_error, metadata};
 use crate::checkpoint::compaction::catalog::FileChange;
@@ -18,6 +19,7 @@ use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::format::{FilePatches, ObjectRef, zonemap};
 use crate::index::Container;
+use crate::storage::analytics::file_write::EncodePurpose;
 use crate::storage::analytics::{ceiling, columns};
 use crate::visibility::ReadView;
 use crate::write::readers::{ObjectReader, Reader};
@@ -29,10 +31,12 @@ use crate::write::readers;
 
 type Blocks = BTreeMap<u32, RecordBatch>;
 type Fields = BTreeMap<(u64, bool), Blocks>;
+mod members;
 mod packing;
 use packing::{Domain, Outputs};
 
 struct Binding {
+    stream: crate::format::Stream,
     dense: bool,
     field: u64,
     rows: u32,
@@ -57,19 +61,21 @@ impl PendingPack {
                 self.extent,
                 b.spans.clone(),
             )
+            .with_stream(b.stream.clone())
         })
     }
 
     fn index_bytes(&self) -> usize {
         self.bindings
             .iter()
-            .map(|b| std::mem::size_of::<PatchPack>() + b.spans.len() * 36)
+            .map(|b| std::mem::size_of::<PatchPack>() + b.spans.len() * 48)
             .sum()
     }
 }
 
 pub(super) struct Replacement {
     prior: FilePatches,
+    proof: Arc<crate::format::PatchProof>,
     widths: BTreeMap<(u64, u32), bool>,
     kept: Vec<PatchPack>,
     pending: Vec<PendingPack>,
@@ -92,6 +98,7 @@ pub(super) fn ordinal_fixture(view: &ReadView) -> Changes {
         Replacement {
             kept: entry.patches.packs().cloned().collect(),
             widths: BTreeMap::new(),
+            proof: entry.patches.proof().clone(),
             prior: entry.patches,
             pending: Vec::new(),
             migrated: false,
@@ -251,11 +258,15 @@ pub(super) async fn prepare<S: DataObjects>(
 }
 
 impl<S: DataObjects> Builder<'_, S> {
-    async fn encode(&self, batch: RecordBatch) -> Result<Option<Arc<EncodedFile>>, EngineError> {
+    async fn encode(
+        &self,
+        batch: RecordBatch,
+        purpose: EncodePurpose,
+    ) -> Result<Option<Arc<EncodedFile>>, EngineError> {
         if batch.get_array_memory_size() as u64 > self.budget {
             return Ok(None);
         }
-        let files = self.writer.encode(batch)?.wait().await?;
+        let files = self.writer.encode_patch(batch, purpose)?.wait().await?;
         Ok(match files.as_slice() {
             [file] => Some(file.clone()),
             _ => None,
@@ -276,6 +287,7 @@ impl<S: DataObjects> Builder<'_, S> {
         let mut plan = Replacement {
             widths: BTreeMap::new(),
             prior: entry.patches.clone(),
+            proof: entry.patches.proof().clone(),
             kept: Vec::new(),
             pending: Vec::new(),
             statistics: entry.statistics.clone(),
@@ -283,11 +295,32 @@ impl<S: DataObjects> Builder<'_, S> {
             migrated: false,
             _lease: None,
         };
+        let dynamic = def
+            .fields()
+            .iter()
+            .any(|f| f.logical_type == LogicalType::Dynamic && updates.touches(c, f.id));
         let mut remaining = self.budget;
         let mut outputs = Outputs::new();
         let mut touched = BTreeSet::new();
+        if dynamic {
+            let Some(updated) = self.members(c, entry, plan, &mut remaining).await? else {
+                return Ok(None);
+            };
+            plan = updated;
+        } else {
+            plan.kept.extend(
+                entry
+                    .patches
+                    .packs()
+                    .filter(|p| p.stream().selector != crate::format::Selector::Fixed)
+                    .cloned(),
+            );
+        }
         for f in def.fields().iter().filter(|f| updates.touches(c, f.id)) {
             touched.insert(f.id);
+            if f.logical_type == LogicalType::Dynamic {
+                continue;
+            }
             if !self
                 .field(c, entry, f, &mut plan, &mut remaining, &mut outputs)
                 .await?
@@ -341,7 +374,8 @@ impl<S: DataObjects> Builder<'_, S> {
             remaining,
         )?;
 
-        let slots = MAX_PATCH_OBJECTS - legacy - PatchPack::groups(&plan.kept).count();
+        let slots =
+            MAX_PATCH_OBJECTS - legacy - plan.pending.len() - PatchPack::groups(&plan.kept).count();
         let slots = if preventive {
             slots.saturating_sub(2)
         } else {
@@ -353,7 +387,20 @@ impl<S: DataObjects> Builder<'_, S> {
                 packed.num_rows() as u32,
                 bindings.iter().map(|b| b.spans.len() as u32).sum(),
             );
-            let Some(file) = self.encode(packed).await? else {
+            let purpose = if bindings.iter().all(|b| {
+                !b.dense
+                    && self
+                        .view
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|f| f.id == b.field && Domain::of(f) == Domain::Dynamic)
+            }) {
+                EncodePurpose::SparseDynamic(bindings.len())
+            } else {
+                EncodePurpose::Standard
+            };
+            let Some(file) = self.encode(packed, purpose).await? else {
                 return Ok(None);
             };
             plan.pending.push(PendingPack {
@@ -441,6 +488,14 @@ impl<S: DataObjects> Builder<'_, S> {
             plan.migrated = true;
         }
         for (ord, a, i) in updates.patched_rows(id, c) {
+            if dynamic {
+                let shape = Arc::make_mut(&mut plan.proof)
+                    .fields
+                    .get_mut(&id)
+                    .ok_or_else(|| corrupt("missing Dynamic shape"))?;
+                let (s, w) = crate::storage::members::stored_shape(a, i)?;
+                shape.root = (shape.root.0.join(s), shape.root.1.max(w));
+            }
             changes.insert(ord, a, i, remaining)?;
         }
         let mut outputs = BTreeMap::<bool, BTreeMap<u32, RecordBatch>>::new();
@@ -597,6 +652,10 @@ impl<S: DataObjects> Builder<'_, S> {
         remaining: &mut u64,
         preventive: bool,
     ) -> Result<(), EngineError> {
+        // The Dynamic planner owns all its previous bindings, including
+        // partially retained objects. Reserve those slots before Fixed packing.
+        let occupied = plan.pending.len() + PatchPack::groups(&plan.kept).count();
+        let legacy = legacy + occupied;
         let mut groups = Vec::new();
         for group in plan.prior.groups() {
             let domain = Domain::of(
@@ -607,6 +666,9 @@ impl<S: DataObjects> Builder<'_, S> {
                     .find(|f| f.id == group[0].field())
                     .ok_or_else(|| corrupt("patch field"))?,
             );
+            if !preventive && domain == Domain::Dynamic {
+                continue;
+            }
             let mut retained = Vec::new();
             for p in group {
                 let replacements = |block: u32| {
@@ -634,6 +696,11 @@ impl<S: DataObjects> Builder<'_, S> {
             packing::victim(&groups, outputs, legacy)
         } {
             let (domain, retained) = groups.remove(index);
+            if domain == Domain::Dynamic {
+                return Err(EngineError::ResourceExhausted {
+                    resource: "column patch workspace",
+                });
+            }
             for p in retained {
                 let blocks = outputs
                     .entry(domain)
@@ -670,14 +737,16 @@ fn visible(mask: &crate::index::snapshot::FileOverlay, n: u64) -> bool {
 impl<S: DataObjects> Ready<S> {
     /// Remove sparse values for the positions hidden by this cut, including
     /// rows relocated by the bounded full-row path.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn trim_sparse(
         &self,
-        state: &mut FreezeState,
+        state: Option<&mut FreezeState>,
+        deadline: Instant,
         file: &crate::format::FileState,
         overlay: &crate::index::snapshot::FileOverlay,
-        previous: &Arc<DirectorySnapshot>,
+        deletions: &SelectionPages,
         staged: Option<&Changes>,
-        retired: &mut RetirementCandidates,
+        retired: &mut Vec<Arc<ObjectRef>>,
     ) -> Result<Option<zonemap::Entry>, EngineError> {
         let patches = file.patches();
         if patches
@@ -717,9 +786,9 @@ impl<S: DataObjects> Ready<S> {
         let limit = self.config.analytics_materialize_bytes() / 2;
         let Some(object) = patches.legacy(crate::format::LegacyPatch::Dynamic) else {
             // A shared object can outlive some of its rows across multiple cuts.
-            // Check both masks, keeping at most one prior selection page pinned.
-            let deadline = state.deadline.ok_or_else(|| corrupt("patch deadline"))?;
-            let mut prior = None;
+            // Each block fits within one page of the merged selection.
+            const { assert!((crate::format::SELECTION_PAGE_ROWS as u64).is_multiple_of(PATCH_ROWS)) };
+
             let mut kept = Vec::new();
             let mut removed = false;
             for group in patches.groups() {
@@ -733,8 +802,12 @@ impl<S: DataObjects> Ready<S> {
                         let positions = if pack.dense() {
                             None
                         } else {
-                            let schema =
-                                columns::block_schema(self.view.schema(), pack.field(), false)?;
+                            let schema = if pack.stream().selector == crate::format::Selector::Fixed
+                            {
+                                columns::block_schema(self.view.schema(), pack.field(), false)?
+                            } else {
+                                pack.member_schema()
+                            };
                             let (source, rows) = pack.source();
                             let start = u64::from(start);
                             saved = readers::project_columns(
@@ -752,29 +825,12 @@ impl<S: DataObjects> Ready<S> {
                                 (file.data().row_count() - origin).min(PATCH_ROWS),
                             )?)
                         };
+                        let rows = crate::format::SELECTION_PAGE_ROWS as u64;
+                        let deleted = deletions.page_mask(origin / rows);
                         for i in 0..usize::from(len) {
                             let n = origin
                                 + positions.map_or(i as u64, |offsets| u64::from(offsets[i]));
-                            if !visible(overlay, n) {
-                                continue;
-                            }
-                            let page = n / crate::format::SELECTION_PAGE_ROWS as u64;
-                            if prior.as_ref().is_none_or(|(number, _)| *number != page) {
-                                drop(prior.take());
-                                let mask =
-                                    self.prior_deletions(previous, file, page, deadline).await?;
-                                if !mask.belongs_to(overlay.domain()) {
-                                    return Err(corrupt("patch deletion domain"));
-                                }
-                                prior = Some((page, mask));
-                            }
-                            if !prior
-                                .as_ref()
-                                .unwrap()
-                                .1
-                                .contains(n)
-                                .map_err(format_error)?
-                            {
+                            if !deleted(n % rows) {
                                 live = true;
                                 break;
                             }
@@ -790,7 +846,7 @@ impl<S: DataObjects> Ready<S> {
                 if live {
                     kept.extend_from_slice(group);
                 } else {
-                    retired.push(&self.writer, group[0].source().0)?;
+                    retired.push(group[0].source().0.clone());
                     removed = true;
                 }
             }
@@ -803,6 +859,8 @@ impl<S: DataObjects> Ready<S> {
                 .map_err(format_error)?;
             return Ok(Some(entry));
         };
+        // Legacy Dynamic rewriting uses only this cut's overlay.
+        let state = state.ok_or_else(|| corrupt("legacy trim owner"))?;
         let dynamic = self
             .view
             .schema()
@@ -865,7 +923,7 @@ impl<S: DataObjects> Ready<S> {
                     .await?,
             )
         };
-        retired.push(&self.writer, object)?;
+        retired.push(object.clone());
         let prior = &entry.patches;
         entry.patches = FilePatches::new(
             prior.legacy(crate::format::LegacyPatch::Fixed).cloned(),
@@ -960,18 +1018,11 @@ impl<S: DataObjects> Ready<S> {
                     retired.push(&self.writer, &object)?;
                 }
             }
-            let dynamic = if change.migrated {
-                None
-            } else {
-                old.legacy(crate::format::LegacyPatch::Dynamic).cloned()
-            };
-            entry.patches = FilePatches::new(
-                old.legacy(crate::format::LegacyPatch::Fixed).cloned(),
-                old.fields().into(),
-                dynamic,
-            )
-            .and_then(|v| v.bind(packs, entry.file.row_count()))
-            .map_err(format_error)?;
+            entry.patches = old
+                .clone()
+                .with_proof(change.proof.clone())
+                .bind(packs, entry.file.row_count())
+                .map_err(format_error)?;
             for object in old.objects() {
                 if !entry.patches.objects().any(|p| p == object) {
                     retired.push(&self.writer, object)?;

@@ -79,7 +79,7 @@ pub(super) fn selected(
     measure_column(shape, array, row, 1, is_dynamic)
 }
 
-fn measure_column(
+pub(super) fn measure_column(
     shape: &mut WriteShape,
     array: &ArrayRef,
     start: usize,

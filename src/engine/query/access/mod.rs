@@ -334,6 +334,21 @@ pub(super) enum ProjectionSlot {
     Virtual(VirtualDynamicColumn),
 }
 
+impl ProjectionSlot {
+    pub(super) fn member_path(&self) -> Option<crate::domain::path::CanonicalPath> {
+        match self {
+            Self::Virtual(spec) => spec.member_path(),
+            Self::Real(_) => None,
+        }
+    }
+
+    pub(super) fn matches_member(&self, path: &crate::domain::path::CanonicalPath) -> bool {
+        matches!(self, Self::Virtual(spec)
+            if !spec.declared_path && !spec.json_root()
+                && path.segments().eq(spec.field_names.iter().map(String::as_str)))
+    }
+}
+
 /// The columns that a base or Tail task reads.
 #[derive(Clone, Debug)]
 pub(super) struct FileProjection {

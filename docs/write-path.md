@@ -44,8 +44,11 @@ The commit owner prepares a `CommitRecord` before WAL append. Its `CommitBody`
 contains data and the original decision, or a schema definition. WAL v4
 encodes a sparse Patch batch with stable field IDs, encoded keys and a
 separate logical effect digest. The wire discriminant remains `assign`. Matching occurrences reference their
-own rows in request order. A zero-hit decision has no payload. Legacy
-envelopes remain readable. Recovery verifies the envelope and effect at
+own rows in request order. A zero-hit decision has no payload.
+WAL v5 stores path effects in a `KPE1` body. It records the stable field ID,
+sorted literal paths, actions, matched keys and their input ordinals.
+Only Set actions need Arrow values. A nonempty decision carries one 56-byte
+upper bound for replay. The logical digest excludes this physical bound. Recovery verifies the envelope and effect at
 append. Private indexing verifies every predecessor before reducing winners.
 
 The indexer orders mutations by `MutationStamp`. It compares the CSN first
@@ -54,6 +57,22 @@ Put establishes the row and Delete clears it. Both hide a Base predecessor.
 Patch requires a live row and replaces only supplied values, including a
 whole Dynamic document. It preserves the establishing address. `UpdateSegment`
 groups replacement arrays by field, container and 8,192-row window.
+
+`UpdatePaths` takes primary keys and up to 64 disjoint paths in one Dynamic
+field. Each segment is a literal UTF-8 object key. Set creates missing object
+ancestors and replaces incompatible ancestors. Arrays are atomic. Use an
+explicit Variant null to set a null member. Set rejects outer SQL NULL.
+Unset removes a reachable key and keeps empty parents. Unset leaves
+unreachable paths and SQL NULL roots unchanged. Duplicate keys apply in
+input order. Missing keys have no effect.
+
+Admission checks local presence and resident size bounds before I. It reads
+no Base values. Combine the Base and root maxima with one maximum per
+independent path and a residual bound. Repeated overwrites of one member
+do not accumulate its size. Reject uncertain capacity before WAL.
+A path tile retains the final action stamp and the last Set stamp. The
+latter preserves creation of empty ancestors after Unset. A newer root
+replacement supersedes both stamps.
 
 **Why publication is atomic**: The indexer publishes new keys, live rows, and
 hidden base positions together in one immutable view. Publishing a replacement
@@ -110,29 +129,20 @@ refreshes still pause `Q`. Ordinal maintenance preserves Base row positions
 and leaves indexing active.
 
 Patch consolidation combines winning patches with each establishing Tail
-row. In `analytics-zonemap-shard/4`, `FilePatches` maps each changed field and
-8,192-row block to a row range in an immutable Vortex data object. The final
-block can be shorter. The directory stores the object list and a 36-byte
-little-endian record for each live span. It identifies the field, object
-slot, representation, packed row count, Base block, packed start, length
-and original field block count. The last two UInt32 values give the physical
-object row count and its original block count across fields. The GC graph
-includes each active object once.
-Readers accept shard versions 1 through 3 and retain their file-wide
-bindings on metadata-only updates.
+row. In `analytics-zonemap-shard/5`, each Base file has a `KPB5` directory.
+Its header binds the shape summaries, up to 16 independent member paths,
+an optional 256-bit residual filter and 48-byte stream spans. Each span
+identifies a field, selector, object, stream and Base block. The GC graph
+includes each referenced object once. A sparse stream uses strictly
+increasing local UInt16 positions. An omitted position retains the earlier
+value. Deletion trimming reads positions only.
 
-Consolidate the winning changes for a block with its previous replacements.
-Sparse blocks store strictly increasing local UInt16 positions and nullable
-values. An omitted position retains its Base value.
-
-A Dynamic assignment replaces the entire logical document. Checkpoint and
-compaction encode its sparse values with the same file-local Variant
-writer as Base. Each occurrence has one authoritative
-payload in a typed leaf or residual. Each file selects its own paths within
-the layout and workspace budgets. Readers use its footer to distinguish
-shredded values from older binary Variant values. Consolidation, rebase
-and absorption reconstruct logical documents. Deletion trimming reads only
-positions. A Dynamic assignment invalidates file-wide path pruning bounds.
+Dynamic streams store root replacements, individual members or residual
+edits. Stamps order overlapping edits. A stream of Sets omits the action
+and redundant Set stamp. Homogeneous strings, booleans and Int64 values
+can use native children. A cut merges affected spans and retains untouched
+objects unless it must repack or materialize rows. The file can contain at
+most eight Patch objects. Reserve one slot for Fixed data.
 
 For Fixed values, compare the estimated uncompressed
 buffers including validity and positions. For a block of `n` rows with

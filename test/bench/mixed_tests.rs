@@ -1631,3 +1631,179 @@ fn dynamic_focus_payload_is_mixed_deterministic_and_bounded() {
     }
     assert_eq!(text, 13108);
 }
+
+#[test]
+fn m9_bench_path_contract() -> Result<()> {
+    use kivodb::api::PathEdit;
+    use sha2::{Digest, Sha256};
+    use workload::WriteBatch;
+
+    let base = Path::new("test/bench/workloads");
+    let control = base.join("dynamic-focus.toml");
+    let candidate = base.join("dynamic-focus-path.toml");
+    let load =
+        |path: &Path| Generator::load(&base.join("dynamic-focus.sql"), path, 47, 70000, 16, &[]);
+    let hash = |path: &Path| -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(std::fs::read(path)?)))
+    };
+    assert_eq!(
+        hash(&control)?,
+        "38a586ef5d155c9696f3af24ad7c3c9969f246b2ecfbe4c17631b199dbf17b13"
+    );
+    assert_eq!(
+        hash(&candidate)?,
+        "6043d541052e34d5d7ba3a70e23ba5aff6ef4f15f8c2ea2752b5e2fe1822ed0f"
+    );
+    let root = load(&control)?;
+    let path = load(&candidate)?;
+    assert_eq!(root.ddl, path.ddl);
+    assert_eq!(root.workload.update_columns, ["value"]);
+    assert!(root.workload.update_path.is_none());
+    assert!(path.workload.update_columns.is_empty());
+    assert_eq!(
+        json!(path.workload.update_path),
+        json!({"column":"value","segments":["dense"],"attribute":"dense"})
+    );
+    assert_eq!(
+        json!(&root.workload.queries[..6]),
+        json!(&path.workload.queries[..6])
+    );
+    let whole = &path.workload.queries[6];
+    assert_eq!((whole.id.as_str(), whole.weight), ("whole", 5));
+    let sql = whole.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(sql.contains("variant_to_json(value)") && sql.contains("event_name = 'error'"));
+    assert!(sql.ends_with(r#"ORDER BY "timestamp" DESC LIMIT 100"#));
+
+    let settings = Settings {
+        batch_rows: 100,
+        ..Default::default()
+    };
+    let phase = SchemaPhase::Evolved;
+    let Job::Write {
+        op: Mutation::Update,
+        ids,
+        ..
+    } = Keys::new(&settings).job(&settings, u64::from(settings.insert_weight), phase)?
+    else {
+        panic!("expected update")
+    };
+    let WriteBatch::Update(control) = root.prepare(&ids, Mutation::Update, phase)? else {
+        panic!("expected root update")
+    };
+    let WriteBatch::Paths(edit) = path.prepare(&ids, Mutation::Update, phase)? else {
+        panic!("expected member update")
+    };
+    assert_eq!(edit.field, "value");
+    assert_eq!(edit.keys.num_columns(), 1);
+    assert_eq!(edit.keys, control.project(&[0])?);
+    let [
+        PathEdit::SetPath {
+            path: segments,
+            values,
+        },
+    ] = edit.edits.as_slice()
+    else {
+        panic!("expected one Set")
+    };
+    assert_eq!(segments.as_slice(), ["dense"]);
+    let dense = values.as_any().downcast_ref::<StringArray>().unwrap();
+    let docs = parquet_variant_compute::variant_to_json(control.column_by_name("value").unwrap())?;
+    for i in 0..ids.len() {
+        let doc: serde_json::Value = serde_json::from_str(docs.value(i))?;
+        assert_eq!(doc["dense"], dense.value(i));
+        assert_eq!(dense.value(i).len(), 16);
+    }
+    let stats = path.path_sample();
+    assert_eq!(stats["distinct_generated_paths"], 1);
+    assert_eq!(stats["generated_rows_by_field_count"][1], 100);
+    assert_eq!(stats["path_update_rows"], 100);
+    assert_eq!(stats["path_value_bytes"], 1600);
+    for attr in &path.workload.attributes {
+        let expected = if attr.name == "dense" { 100 } else { 0 };
+        assert_eq!(stats["named_attributes"][&attr.name]["rows"], expected);
+    }
+    let WriteBatch::Delete(keys) = path.prepare(&ids, Mutation::Delete, phase)? else {
+        panic!("expected delete")
+    };
+    assert_eq!(keys, edit.keys);
+    let WriteBatch::Put(correct) = path.prepare(&ids, Mutation::Correct, phase)? else {
+        panic!("expected put")
+    };
+    assert_eq!(correct, root.batch(&ids, Mutation::Correct, phase)?);
+    assert_eq!(correct.num_columns(), 6);
+    let WriteBatch::Paths(probe) = path.prepare(&[-1, -2, -3], Mutation::Update, phase)? else {
+        panic!("expected probe edit")
+    };
+    let [PathEdit::SetPath { values, .. }] = probe.edits.as_slice() else {
+        panic!("expected probe Set")
+    };
+    assert_eq!(
+        values.as_any().downcast_ref::<StringArray>().unwrap(),
+        &StringArray::from(vec!["updated-00000000"; 3])
+    );
+    let expected = path.probe_documents()?;
+    let initial = path.batch(&[-1, -2], Mutation::Insert, phase)?;
+    let before =
+        parquet_variant_compute::variant_to_json(initial.column_by_name("value").unwrap())?;
+    for (i, doc) in expected.iter().enumerate() {
+        let mut wanted: serde_json::Value = serde_json::from_str(before.value(i))?;
+        assert_eq!(wanted["category"], "settings");
+        assert_eq!(wanted["mixed_val"], -(i as i64) - 1);
+        for j in 0..5 {
+            assert_eq!(wanted[format!("p{j}")].as_str().unwrap().len(), 64);
+        }
+        wanted["dense"] = json!("updated-00000000");
+        assert_eq!(&wanted, doc);
+    }
+    assert_eq!(path.path_sample()["path_update_rows"], 100);
+
+    let probes = workload::path::probe_edits()?;
+    assert_eq!(probes.len(), 7);
+    let mut state = None;
+    for (edit, after) in probes {
+        let (path, leaf) = match edit {
+            PathEdit::SetPath { path, values } => {
+                assert_eq!(values.null_count(), 0);
+                let doc = parquet_variant_compute::variant_to_json(&values)?;
+                (
+                    path,
+                    Some(serde_json::from_str::<serde_json::Value>(doc.value(0))?),
+                )
+            }
+            PathEdit::UnsetPath { path } => (path, None),
+        };
+        assert_eq!(path[0], "__kivo_path_probe");
+        state = if path.len() == 1 {
+            leaf
+        } else {
+            assert_eq!(path[1], "child");
+            if let Some(v) = leaf {
+                Some(json!({"child":v}))
+            } else {
+                assert_eq!(state, Some(json!({"child":7})));
+                Some(json!({}))
+            }
+        };
+        assert_eq!(state, after);
+    }
+    assert!(state.is_none());
+
+    let source = std::fs::read_to_string(candidate)?;
+    let dir = tempfile::tempdir()?;
+    let invalid = dir.path().join("invalid.toml");
+    for (from, to) in [
+        (
+            "update_path =",
+            "update_columns = [\"value\"]\nupdate_path =",
+        ),
+        ("column = \"value\"", "column = \"site_id\""),
+        ("segments = [\"dense\"]", "segments = []"),
+        ("attribute = \"dense\"", "attribute = \"unknown\""),
+        ("attribute = \"dense\"", "attribute = \"mixed_val\""),
+        ("name = \"p4\"", "name = \"dense\""),
+    ] {
+        std::fs::write(&invalid, source.replacen(from, to, 1))?;
+        assert!(load(&invalid).is_err(), "{to}");
+    }
+    Ok(())
+}

@@ -19,7 +19,7 @@ use crate::index::snapshot::FileOverlay;
 use crate::storage::analytics::ceiling;
 use crate::storage::runs::RunPin;
 
-type Windows<'a> = BTreeMap<(FieldId, Window), BTreeMap<u16, (&'a ArrayRef, usize)>>;
+type Windows<'a> = BTreeMap<(FieldId, Window), BTreeMap<u16, (&'a ArrayRef, usize, u64)>>;
 
 impl IndexSnapshot {
     /// A cut needs only the final establishing mutation for keys with an
@@ -188,6 +188,24 @@ impl IndexSnapshot {
         let mut work = 0;
         let prior = source.map(|(s, _)| s.updates.as_ref());
         for raw in &pin.records {
+            if let CommitBody::Data {
+                path_effect: Some(effect),
+                mutations,
+                payload,
+                ..
+            } = &raw.record.body
+            {
+                let (changes, _) =
+                    self.locate(def, dirs, mutations, limit, Some(raw.record.csn))?;
+                Arc::make_mut(&mut self.updates).path_patch(
+                    raw.record.csn,
+                    effect,
+                    payload.as_ref(),
+                    mutations,
+                    changes,
+                )?;
+                continue;
+            }
             let CommitBody::Data {
                 payload: Some(batch),
                 mutations,
@@ -223,7 +241,7 @@ impl IndexSnapshot {
                 for (window, rows) in &changes {
                     let edits = pending.entry((id, window.clone())).or_default();
                     for (&ordinal, &i) in rows {
-                        edits.insert(ordinal, (values, i));
+                        edits.insert(ordinal, (values, i, raw.record.csn));
                     }
                     work += 256 + rows.len() as u64 * 64;
                 }
@@ -261,12 +279,12 @@ impl UpdateSegment {
             } else {
                 let inputs = changes
                     .values()
-                    .map(|(a, _)| a.as_ref())
+                    .map(|(a, _, _)| a.as_ref())
                     .collect::<Vec<_>>();
                 let indices = changes
                     .values()
                     .enumerate()
-                    .map(|(i, (_, row))| (i, *row))
+                    .map(|(i, (_, row, _))| (i, *row))
                     .collect::<Vec<_>>();
                 let values = interleave(&inputs, &indices).map_err(corrupt)?;
                 let offsets = changes
@@ -274,12 +292,17 @@ impl UpdateSegment {
                     .enumerate()
                     .map(|(i, &ord)| (ord, i))
                     .collect();
+                let stamps = changes
+                    .values()
+                    .map(|(_, i, csn)| super::Stamp(*csn, *i as u32))
+                    .collect::<Vec<_>>();
                 Arc::new(Tile::replace(
                     def,
                     id,
                     old.map(AsRef::as_ref),
                     &values,
                     &offsets,
+                    |i| stamps[i],
                 )?)
             };
             windows.insert(window.clone(), tile.clone());

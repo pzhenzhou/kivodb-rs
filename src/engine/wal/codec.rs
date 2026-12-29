@@ -20,6 +20,7 @@ use crate::storage::ValidatedBatch;
 
 #[path = "codec/decode.rs"]
 mod decode;
+mod path;
 use decode::{check_ipc, decode_inner};
 
 /// The envelope version changes mutation semantics, not metadata or IPC layout.
@@ -29,6 +30,7 @@ pub(super) enum EnvelopeVersion {
     OrderedMutations = 2,
     MaterializedEffect = 3,
     Assignment = 4,
+    Paths = 5,
 }
 
 impl TryFrom<u16> for EnvelopeVersion {
@@ -40,6 +42,7 @@ impl TryFrom<u16> for EnvelopeVersion {
             2 => Ok(Self::OrderedMutations),
             3 => Ok(Self::MaterializedEffect),
             4 => Ok(Self::Assignment),
+            5 => Ok(Self::Paths),
             _ => Err(WalError::UnsupportedVersion {
                 format: "envelope",
                 version: version.into(),
@@ -370,6 +373,13 @@ fn validate(
             payload,
             ..
         } => {
+            if let CommitBody::Data {
+                path_effect: Some(effect),
+                ..
+            } = &record.body
+            {
+                path::check(effect, mutations, payload.as_ref())?;
+            }
             validate_result(version, record.csn, result, mutations, payload.as_ref())?;
             validate_data(operation_id, mutations, payload.as_ref(), config, version)?;
         }
@@ -387,7 +397,11 @@ fn validate_result(
     if csn == 0 || result.csn != csn || result.observed_checkpoint > csn {
         return Err(invalid("invalid result revision"));
     }
-    if version == EnvelopeVersion::Assignment && result.affected_rows != mutations.len() as u64 {
+    if matches!(
+        version,
+        EnvelopeVersion::Assignment | EnvelopeVersion::Paths
+    ) && result.affected_rows != mutations.len() as u64
+    {
         return Err(invalid("assignment result count"));
     }
     if result.status == OperationStatus::ConditionNotMet
@@ -428,8 +442,11 @@ fn validate_data_shape(
     if payload.is_some() && rows == 0 {
         return Err(invalid("empty payload must be absent"));
     }
-    if version == EnvelopeVersion::Assignment {
-        if rows != mutations.len()
+    if matches!(
+        version,
+        EnvelopeVersion::Assignment | EnvelopeVersion::Paths
+    ) {
+        if (rows != mutations.len() && !(version == EnvelopeVersion::Paths && payload.is_none()))
             || mutations.iter().enumerate().any(|(i, m)| {
                 m.kind != MutationKind::Patch
                     || m.primary_key.is_empty()
@@ -437,6 +454,9 @@ fn validate_data_shape(
             })
         {
             return Err(invalid("assignment payload order"));
+        }
+        if version == EnvelopeVersion::Paths {
+            return Ok(());
         }
         if let Some(batch) = payload {
             let mut ids = HashSet::new();
@@ -493,7 +513,8 @@ fn validate_arrays(payload: Option<&RecordBatch>) -> Result<(), WalError> {
 
 /// Immutable Data input before the table commit owner assigns a revision/result.
 /// It contains every ordered mutation, including repeated keys.
-pub(crate) struct DataInput<Payload = RecordBatch> {
+pub struct DataInput<Payload = RecordBatch> {
+    pub path_effect: Option<std::sync::Arc<crate::domain::path::PathEffect>>,
     pub identity: TableHistory,
     pub schema_version: u64,
     pub operation_id: String,
@@ -506,7 +527,7 @@ pub(crate) struct DataInput<Payload = RecordBatch> {
 /// Checked, owned IPC plus the exact input and limits that produced it.
 /// No field can be replaced after preparation. This value owns no write lease
 /// and reserves no revision; it can move between bounded CPU execution turns.
-pub(super) struct PreparedData {
+pub struct PreparedData {
     input: DataInput,
     ipc: Vec<u8>,
     ipc_decode_work: u64,
@@ -569,7 +590,11 @@ impl PreparedData {
             request_digest: Hex(&input.request_digest),
             effect_digest: input.effect_digest.as_ref().map(|d| Hex(d)),
             result: &result,
-            mutations: MutationSequence(&input.mutations),
+            mutations: MutationSequence(if input.path_effect.is_some() {
+                &[]
+            } else {
+                &input.mutations
+            }),
             payload_rows: input.payload.as_ref().map_or(0, |b| b.num_rows() as u64),
         };
         let mut count = Counter(28 + self.ipc.len() as u64);
@@ -581,8 +606,10 @@ impl PreparedData {
         self.ipc.len()
     }
 
-    pub(super) fn new(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
-        let version = if input
+    pub fn new(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
+        let version = if input.path_effect.is_some() {
+            EnvelopeVersion::Paths
+        } else if input
             .mutations
             .first()
             .is_some_and(|m| m.kind == MutationKind::Patch)
@@ -618,7 +645,9 @@ impl PreparedData {
         config: &WalConfig,
         patch: bool,
     ) -> Result<Self, WalError> {
-        let version = if patch {
+        let version = if input.path_effect.is_some() {
+            EnvelopeVersion::Paths
+        } else if patch {
             EnvelopeVersion::Assignment
         } else if input.effect_digest.is_some() {
             EnvelopeVersion::MaterializedEffect
@@ -626,6 +655,7 @@ impl PreparedData {
             EnvelopeVersion::OrderedMutations
         };
         let input = DataInput {
+            path_effect: input.path_effect,
             identity: input.identity,
             schema_version: input.schema_version,
             operation_id: input.operation_id,
@@ -644,10 +674,15 @@ impl PreparedData {
         version: EnvelopeVersion,
     ) -> Result<(), WalError> {
         identity(&input.identity)?;
+        if let Some(effect) = &input.path_effect {
+            path::check(effect, &input.mutations, input.payload.as_ref())?;
+        }
         if input.effect_digest.is_some()
             != matches!(
                 version,
-                EnvelopeVersion::MaterializedEffect | EnvelopeVersion::Assignment
+                EnvelopeVersion::MaterializedEffect
+                    | EnvelopeVersion::Assignment
+                    | EnvelopeVersion::Paths
             )
         {
             return Err(invalid("effect digest and envelope version differ"));
@@ -700,9 +735,15 @@ impl PreparedData {
             // length without encoding or scanning the IPC a second time.
             ipc_decode_work = check_ipc(&ipc.bytes, batch.num_rows() as u64, 0, config)?;
         }
+        let ipc = match &input.path_effect {
+            Some(effect) => {
+                path::encode(effect, &input.mutations, &ipc.bytes, body_limit(config)?)?
+            }
+            None => ipc.bytes,
+        };
         Ok(Self {
             input,
-            ipc: ipc.bytes,
+            ipc,
             ipc_decode_work,
             config: config.clone(),
             version,
@@ -710,7 +751,7 @@ impl PreparedData {
     }
 
     /// Bind a decision without new IPC work. A deferred FIFO suffix can be rebound.
-    pub(super) fn finalize(&self, result: OperationResult) -> Result<Vec<u8>, WalError> {
+    pub fn finalize(&self, result: OperationResult) -> Result<Vec<u8>, WalError> {
         let input = &self.input;
         validate_result(
             self.version,
@@ -728,7 +769,11 @@ impl PreparedData {
             request_digest: Hex(&input.request_digest),
             effect_digest: input.effect_digest.as_ref().map(|d| Hex(d)),
             result: &result,
-            mutations: MutationSequence(&input.mutations),
+            mutations: MutationSequence(if input.path_effect.is_some() {
+                &[]
+            } else {
+                &input.mutations
+            }),
             payload_rows: input.payload.as_ref().map_or(0, |b| b.num_rows() as u64),
         };
         // Reserve the already-owned IPC size before constructing JSON output.
@@ -859,6 +904,7 @@ fn encode_version(
     }
     match record.body {
         CommitBody::Data {
+            path_effect,
             operation_id,
             request_digest,
             effect_digest,
@@ -868,6 +914,7 @@ fn encode_version(
         } => {
             validate_result(version, record.csn, &result, &mutations, payload.as_ref())?;
             let input = DataInput {
+                path_effect,
                 identity: id,
                 schema_version: record.schema_version,
                 operation_id,
@@ -879,7 +926,8 @@ fn encode_version(
             let prepared = match version {
                 EnvelopeVersion::OrderedMutations
                 | EnvelopeVersion::MaterializedEffect
-                | EnvelopeVersion::Assignment => PreparedData::new(input, config)?,
+                | EnvelopeVersion::Assignment
+                | EnvelopeVersion::Paths => PreparedData::new(input, config)?,
                 EnvelopeVersion::DistinctKeys => {
                     PreparedData::with_version(input, config, version)?
                 }

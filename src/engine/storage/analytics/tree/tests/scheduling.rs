@@ -441,3 +441,158 @@ async fn scheduler_reuses_verified_pages_across_lookup_chunks() {
         "shared tree pages must not be reloaded across lookup chunks"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn m9_operation_insert_once() {
+    use std::sync::Mutex;
+
+    use scheduler::{PageRequest, PageSource, Scheduler};
+
+    use crate::common::config::{TreeBuildConfig, index_node_charge};
+    use crate::common::identity::TableHistory;
+    use crate::domain::error::EngineError;
+    use crate::resources::{Claim, Ledger};
+    use crate::storage::analytics::read::ReadCancellation;
+    struct Source {
+        stored: StoredPages,
+        requests: Mutex<Vec<Vec<Arc<PageRef>>>>,
+    }
+    impl PageSource for Source {
+        fn load(
+            &self,
+            request: PageRequest,
+        ) -> BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
+            Box::pin(async move {
+                assert!(request.references.len() <= 16);
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push(request.references.clone());
+                verified(&self.stored, &request.references)
+            })
+        }
+    }
+    let base = tree()
+        .apply(
+            &(0..80).map(|i| mutation(i * 2, 1)).collect::<Vec<_>>(),
+            &PageSet::default(),
+            1 << 30,
+        )
+        .unwrap();
+    let (cold, pages, stored) = freeze(&base);
+    let source = Arc::new(Source {
+        stored,
+        requests: Mutex::new(Vec::new()),
+    });
+    let ledger = Arc::new(Ledger::default());
+    let bytes = index_node_charge(cold.limits.directory_page.decoded).unwrap();
+    let reserve = || {
+        NodeReservation::new(
+            TableHistory {
+                table_id: "t".into(),
+                history_id: "h".into(),
+            },
+            bytes,
+            ledger
+                .reserve(
+                    &mut ledger.lock(),
+                    vec![Claim::global("Q retained", bytes * 256, bytes * 512)],
+                    "fixture",
+                )
+                .unwrap(),
+        )
+    };
+    let scheduler = Scheduler::new(
+        ledger.clone(),
+        TreeBuildConfig::default(),
+        source.clone(),
+        ReferenceBound::CAP,
+    )
+    .unwrap();
+
+    let mut original = cold;
+    original.unique_insert = Some("occupied");
+    let mut edits: Vec<_> = (0..8).map(|i| mutation(i * 2 + 1, 2)).collect();
+    for m in &mut edits {
+        m.expected = Expectation::Absent;
+    }
+    let result = scheduler
+        .build(
+            original,
+            edits,
+            reserve(),
+            Instant::now() + Duration::from_secs(30),
+            ReadCancellation::default(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(entries(&result.tree, &pages).len(), 88);
+    let loads = source.requests.lock().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for r in loads.iter().flatten() {
+        assert!(seen.insert(r));
+    }
+    assert!(!seen.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unique_insert_capacity_verifies_late_collision() {
+    use scheduler::{ScheduleError, Scheduler, UnavailablePageSource};
+
+    use crate::common::config::{TreeBuildConfig, index_node_charge};
+    use crate::resources::{Claim, Ledger};
+    use crate::storage::analytics::read::ReadCancellation;
+    let mut base = tree()
+        .apply(&[mutation(3, 1)], &PageSet::default(), 1 << 30)
+        .unwrap()
+        .tree;
+    base.unique_insert = Some("occupied");
+    let ledger = Arc::new(Ledger::default());
+    let reserve = NodeReservation::new(
+        TableHistory {
+            table_id: "t".into(),
+            history_id: "h".into(),
+        },
+        index_node_charge(base.limits.directory_page.decoded).unwrap(),
+        ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![Claim::global("Q retained", 1, 1)],
+                "tiny",
+            )
+            .unwrap(),
+    );
+    let scheduler = Scheduler::new(
+        ledger,
+        TreeBuildConfig {
+            keys_per_chunk: 1,
+            ..Default::default()
+        },
+        Arc::new(UnavailablePageSource),
+        ReferenceBound::CAP,
+    )
+    .unwrap();
+    let mut changes = vec![mutation(1, 2), mutation(3, 2)];
+    for m in &mut changes {
+        m.expected = Expectation::Absent;
+    }
+    let result = scheduler
+        .build(
+            base,
+            changes,
+            reserve,
+            Instant::now() + Duration::from_secs(30),
+            ReadCancellation::default(),
+        )
+        .unwrap()
+        .wait()
+        .await;
+    assert!(matches!(
+        result,
+        Err(ScheduleError::Build(BuildError::Format(
+            FormatError::Corruption("occupied")
+        )))
+    ));
+}

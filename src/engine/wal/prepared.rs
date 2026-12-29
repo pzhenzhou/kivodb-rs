@@ -33,6 +33,7 @@ impl PutPayload {
     ) -> Result<Self, WalError> {
         Self::materialized(
             DataInput {
+                path_effect: None,
                 identity,
                 schema_version,
                 operation_id: operation,
@@ -83,6 +84,7 @@ impl PutPayload {
             csn: result.csn,
             schema_version: input.schema_version,
             body: CommitBody::Data {
+                path_effect: input.path_effect,
                 operation_id: input.operation_id,
                 request_digest: input.request_digest,
                 effect_digest: input.effect_digest,
@@ -210,6 +212,7 @@ impl PreparedGroup {
             };
             let body = match record.body {
                 CommitBody::Data {
+                    path_effect,
                     operation_id,
                     request_digest,
                     effect_digest,
@@ -223,6 +226,7 @@ impl PreparedGroup {
                     PendingEncoding::Data(
                         codec::PreparedData::new(
                             codec::DataInput {
+                                path_effect,
                                 identity: input.identity.clone(),
                                 schema_version: record.schema_version,
                                 operation_id,

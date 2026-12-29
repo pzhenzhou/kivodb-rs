@@ -1,8 +1,12 @@
 //! Pack differences relative to one staged output. A replacement never
 //! inherits an input file's patch references or ordinal domain.
+use super::members::absorb_dynamic;
 use super::*;
 use crate::checkpoint::analytics::data::LocalFile;
 use crate::common::schema::TableDef;
+use crate::domain::path::{Cell, Stamp};
+use crate::format::Selector;
+use crate::storage::analytics::member_stream::Rows;
 
 pub(in crate::write::checkpoint_build) type EditsByField =
     BTreeMap<u64, BTreeMap<usize, (ArrayRef, usize)>>;
@@ -49,10 +53,6 @@ impl Patches {
 
 fn dense(values: &ArrayRef, width: usize, nullable: bool) -> bool {
     values.len() == width || prefer_dense(values, width, nullable)
-}
-
-fn absorb_dynamic(count: usize, rows: usize) -> bool {
-    count > rows / 8
 }
 
 fn differences(base: &ArrayRef, edits: &mut BTreeMap<usize, (ArrayRef, usize)>) {
@@ -112,10 +112,11 @@ pub(in crate::write::checkpoint_build) fn replace(
 pub(in crate::write::checkpoint_build) async fn prepare<S: DataObjects>(
     view: &ReadView,
     writer: &Arc<FileWriter<S>>,
-    file: &LocalFile,
+    file: &mut LocalFile,
     base: &RecordBatch,
     edits: &EditsByField,
     mut remaining: u64,
+    checkpoint: u64,
 ) -> Result<Option<Patches>, EngineError> {
     let def = view.schema();
     let format = view
@@ -133,13 +134,44 @@ pub(in crate::write::checkpoint_build) async fn prepare<S: DataObjects>(
     .await
     .map_err(crate::checkpoint::worker_error)??;
     let mut outputs = Outputs::new();
+    let mut streams = BTreeMap::new();
+    let mut proof = file.proof.as_ref().clone();
+    for shape in proof.fields.values_mut() {
+        shape.root = Default::default();
+    }
+    let mut replacements = 0;
     for (field, column) in def.fields().iter().zip(base.columns()) {
         let Some(values) = edits.get(&field.id) else {
             continue;
         };
-        let dynamic = matches!(field.logical_type, LogicalType::Dynamic);
-        if dynamic && absorb_dynamic(values.len(), base.num_rows()) {
-            return Ok(None);
+        if field.logical_type == LogicalType::Dynamic {
+            replacements += values.len();
+            if absorb_dynamic(replacements, base.num_rows()) {
+                return Ok(None);
+            }
+            let shape = proof
+                .fields
+                .get_mut(&field.id)
+                .ok_or_else(|| corrupt("remap Dynamic shape"))?;
+            let mut rows = Rows::default();
+            let mut maximum = 0;
+            for (&row, (a, i)) in values {
+                let bytes = ceiling::contribution(a, *i, *i + 1);
+                maximum = maximum.max(bytes);
+                debit(&mut remaining, bytes + 128)?;
+                let (s, w) = crate::storage::members::stored_shape(a, *i)?;
+                shape.root = (shape.root.0.join(s), shape.root.1.max(w));
+                // The new ordinal has no inherited edits. This replacement
+                // includes every action through the rebased checkpoint.
+                rows.0.entry(row as u64).or_default().0 = Some(Cell {
+                    stamp: Stamp(checkpoint, 0),
+                    last_set: Stamp::default(),
+                    value: Some((a.clone(), *i as u32)),
+                });
+            }
+            members::widen(&mut statistics, field.id, maximum)?;
+            streams.insert((field.id, Selector::Root), rows);
+            continue;
         }
         let mut changes = ChangesByBlock::default();
         for (&row, (a, i)) in values {
@@ -151,9 +183,7 @@ pub(in crate::write::checkpoint_build) async fn prepare<S: DataObjects>(
             let pos = arrow_array::UInt16Array::from_iter_values(items.keys().copied());
             let array = gather(items.into_values())?;
             let dense = dense(&array, width, field.nullable);
-            if dense && dynamic {
-                return Ok(None);
-            }
+
             let logical = RecordBatch::try_new(
                 Arc::new(Schema::new(vec![crate::storage::relation::arrow_field(
                     field,
@@ -186,8 +216,22 @@ pub(in crate::write::checkpoint_build) async fn prepare<S: DataObjects>(
         }
     }
     let mut packs = Vec::new();
-    for fields in packing::plan(outputs, MAX_PATCH_OBJECTS, &mut remaining)? {
-        let (batch, bindings) = packing::pack_fields(fields)?;
+    let dynamic = if streams.is_empty() {
+        None
+    } else {
+        let Some(pack) = members::pack(streams, file.rows, &mut remaining)? else {
+            return Ok(None);
+        };
+        Some(pack)
+    };
+    let slots = MAX_PATCH_OBJECTS - usize::from(dynamic.is_some());
+    let fixed = packing::plan(outputs, slots, &mut remaining)?;
+    for packed in dynamic
+        .into_iter()
+        .map(Ok)
+        .chain(fixed.into_iter().map(packing::pack_fields))
+    {
+        let (batch, bindings) = packed?;
         let extent = (
             batch.num_rows() as u32,
             bindings.iter().map(|b| b.spans.len() as u32).sum(),
@@ -223,6 +267,7 @@ pub(in crate::write::checkpoint_build) async fn prepare<S: DataObjects>(
     }
     let bytes = statistics.get_array_memory_size()
         + packs.iter().map(|(_, p)| p.index_bytes()).sum::<usize>();
+    file.proof = Arc::new(proof);
     Ok(Some(Patches {
         packs,
         removed,

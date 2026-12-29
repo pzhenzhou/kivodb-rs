@@ -174,6 +174,9 @@ impl TailMemory {
         input: &ArrayRef,
         spec: &crate::query::dynamic::extract::VirtualDynamicColumn,
     ) -> Result<ArrayRef, EngineError> {
+        if spec.json_root() {
+            return crate::query::dynamic::extract::extract_from_unshredded(input, spec);
+        }
         let owner = self.reserve(extract_bound(input)?)?;
         let array = crate::query::dynamic::extract::extract_from_unshredded(input, spec)?;
         if spec.declared_path {

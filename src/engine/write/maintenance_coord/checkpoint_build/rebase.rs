@@ -411,13 +411,16 @@ impl<S: DataObjects + 'static> Ready<S> {
     async fn values(
         &self,
         state: &FreezeState,
-        patches: &FilePatches,
-        rows: u64,
+        file: &FileState,
+        checkpoint: u64,
         outside: bool,
         remaining: &mut u64,
     ) -> Result<Values, EngineError> {
         use crate::common::schema::LogicalType;
         let def = self.view.schema();
+        let patches = file.patches();
+        let rows = file.data().row_count();
+        let mut dynamic = BTreeMap::<u64, crate::storage::analytics::member_stream::Rows>::new();
         let mut result = Values::new();
         let mut insert = |field, ordinal, a: &ArrayRef, i| -> Result<(), EngineError> {
             let size = crate::storage::analytics::ceiling::contribution(a, i, i + 1) + 112;
@@ -475,7 +478,12 @@ impl<S: DataObjects + 'static> Ready<S> {
                 for (block, _, _) in pack.spans() {
                     self.step(outside).await?;
                     let block = u64::from(block);
-                    let schema = columns::block_schema(def, pack.field(), pack.dense())?;
+                    let fixed = pack.stream().selector == crate::format::Selector::Fixed;
+                    let schema = if fixed {
+                        columns::block_schema(def, pack.field(), pack.dense())?
+                    } else {
+                        pack.member_schema()
+                    };
                     let range = pack
                         .span(block)
                         .ok_or_else(|| corrupt("physical patch span"))?;
@@ -488,11 +496,79 @@ impl<S: DataObjects + 'static> Ready<S> {
                         self.config.analytics_materialize_bytes(),
                     )
                     .await?;
+                    if !fixed {
+                        pack.decode_members(
+                            dynamic.entry(pack.field()).or_default(),
+                            &batch,
+                            block,
+                            rows,
+                            checkpoint,
+                            patches.residual_validator(),
+                        )?;
+                        continue;
+                    }
                     for (ordinal, a, i) in
                         columns::block_values(&batch, block, rows, pack.dense())?.assignments()
                     {
                         insert(pack.field(), ordinal, a, i)?;
                     }
+                }
+            }
+        }
+        // Replacements already carry complete values. Only path edits with
+        // no replacement need the parent Base outside the publication lane.
+        let mut unresolved = Vec::new();
+        for (id, edits) in dynamic {
+            if let Some((array, _)) = edits
+                .0
+                .values()
+                .next()
+                .and_then(|(root, _)| root.as_ref()?.value.as_ref())
+                && edits
+                    .0
+                    .values()
+                    .all(|(root, _)| root.as_ref().is_some_and(|c| c.value.is_some()))
+            {
+                let ordinals = edits.0.keys().copied().collect::<Vec<_>>();
+                let values = edits.apply(array.slice(0, 0), &ordinals)?;
+                for (i, ord) in ordinals.into_iter().enumerate() {
+                    insert(id, ord, &values, i)?;
+                }
+            } else {
+                unresolved.push((id, edits));
+            }
+        }
+        if !unresolved.is_empty() {
+            if !outside {
+                return Err(return_to_worker());
+            }
+            let src = self.persisted(state, file.data().data(), outside).await?;
+            for (id, edits) in unresolved {
+                let field = def
+                    .fields()
+                    .iter()
+                    .find(|f| f.id == id)
+                    .ok_or_else(|| corrupt("rebase Dynamic field"))?;
+                let schema = arrow_schema::Schema::new(vec![
+                    crate::storage::relation::arrow_field(field).with_name(format!("f_{id}")),
+                ]);
+                let ordinals = edits.0.keys().copied().collect::<Vec<_>>();
+                let positions = vortex::scan::strict_sorted_buffer::StrictSortedBuffer::try_new(
+                    vortex::buffer::Buffer::from(ordinals.clone()),
+                )
+                .map_err(corrupt)?;
+                let base = columns::project(
+                    &src.file,
+                    &src.session,
+                    schema,
+                    0..rows,
+                    Some(&positions),
+                    self.config.analytics_materialize_bytes(),
+                )
+                .await?;
+                let values = edits.apply(base.column(0).clone(), &ordinals)?;
+                for (i, &ord) in ordinals.iter().enumerate() {
+                    insert(id, ord, &values, i)?;
                 }
             }
         }
@@ -751,7 +827,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             }
         }
         if changed || (outside && !same_parent(&parent, &self.view)) {
-            self.remap(state, &updated, &commit, outside).await?;
+            self.remap(state, &updated, &commit, head.checkpoint_csn(), outside)
+                .await?;
             if !outside {
                 for file in state.columns.values() {
                     tail.objects += 1;
@@ -803,6 +880,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         state: &mut FreezeState,
         updated: &[FileState],
         commit: &Commit,
+        checkpoint: u64,
         outside: bool,
     ) -> Result<(), EngineError> {
         let budget = self.config.analytics_materialize_bytes();
@@ -820,11 +898,17 @@ impl<S: DataObjects + 'static> Ready<S> {
                 continue;
             }
             let mut latest = self
-                .values(state, new.patches(), rows, outside, &mut remaining)
+                .values(state, new, checkpoint, outside, &mut remaining)
                 .await?;
             if old.patches() != new.patches() {
                 let before = self
-                    .values(state, old.patches(), rows, outside, &mut remaining)
+                    .values(
+                        state,
+                        old,
+                        self.view.checkpoint_csn(),
+                        outside,
+                        &mut remaining,
+                    )
                     .await?;
                 state.physical.remember(index, &before, &latest);
             }
@@ -867,7 +951,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         }
         for (index, mut edits) in destinations {
             self.step(outside).await?;
-            let file = &state.data.files[index];
+            let file = &mut state.data.files[index];
             let encoded = file
                 .data
                 .clone()
@@ -895,7 +979,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                         .load(std::sync::atomic::Ordering::Relaxed),
                 )
             });
-            let plan = remap::prepare(&self.view, &writer, file, &base, &edits, remaining).await;
+            let plan = remap::prepare(
+                &self.view, &writer, file, &base, &edits, remaining, checkpoint,
+            )
+            .await;
             match plan {
                 Ok(Some(patches)) => {
                     plans.insert(index, patches);

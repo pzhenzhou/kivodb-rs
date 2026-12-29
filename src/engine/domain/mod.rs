@@ -2,6 +2,7 @@
 pub mod error;
 pub(crate) mod failure;
 pub mod key;
+pub(crate) mod path;
 pub mod record;
 pub mod wal_error;
 

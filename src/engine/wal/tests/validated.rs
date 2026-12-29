@@ -24,6 +24,7 @@ fn trusted_wal_skips_only_array_validation_and_preserves_wire_bytes() {
         let config = WalConfig::default();
         let effect_digest = materialized.then_some([17; 32]);
         let input = codec::DataInput {
+            path_effect: None,
             identity: identity(),
             schema_version: 1,
             operation_id: operation_id.clone(),
@@ -37,6 +38,7 @@ fn trusted_wal_skips_only_array_validation_and_preserves_wire_bytes() {
         });
         assert_eq!(calls, 0);
         let input = codec::DataInput {
+            path_effect: None,
             identity: identity(),
             schema_version: 1,
             operation_id,
@@ -72,6 +74,7 @@ fn trusted_wal_still_rejects_mutation_payload_mismatch() {
     let validated = ValidatedBatch::try_new(payload.unwrap()).unwrap();
     for fault in 0..4 {
         let mut input = codec::DataInput {
+            path_effect: None,
             identity: identity(),
             schema_version: 1,
             operation_id: operation_id.clone(),
@@ -112,6 +115,7 @@ fn malformed_arrow_cannot_enter_trusted_batch_or_ordinary_wal() {
             .unwrap();
     assert!(ValidatedBatch::try_new(batch.clone()).is_err());
     let input = codec::DataInput {
+        path_effect: None,
         identity: identity(),
         schema_version: 1,
         operation_id: "invalid".into(),
@@ -143,6 +147,7 @@ fn ordinary_wal_rejects_bad_headers_before_scanning_arrays() {
         unreachable!()
     };
     let input = codec::DataInput {
+        path_effect: None,
         identity: identity(),
         schema_version: 1,
         operation_id: String::new(),
@@ -176,6 +181,7 @@ fn selected_payload_transfers_the_original_mutation_allocation() {
     let allocation = mutations.as_ptr();
     let key = mutations[0].primary_key.as_ptr();
     let input = codec::DataInput {
+        path_effect: None,
         identity: identity(),
         schema_version: 1,
         operation_id,

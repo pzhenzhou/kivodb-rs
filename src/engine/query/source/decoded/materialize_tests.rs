@@ -94,6 +94,8 @@ async fn path_conversion_does_not_compact_unrelated_view_payload() {
     read.materialization = Materialization::Path(
         Arc::new(field),
         extract::VirtualDynamicColumn {
+            operation: extract::Operation::Path,
+            json_pool: None,
             name: "number".into(),
             source_column: "value".into(),
             source_index: 0,
@@ -173,6 +175,8 @@ fn m9_resolved_typed_partial_and_root_sources_keep_their_original_plans() {
     let original: ArrayRef = Arc::new(Int32Array::from(vec![7]));
     let value: ArrayRef = Arc::new(StringViewArray::from(vec!["7"]));
     let spec = extract::VirtualDynamicColumn {
+        operation: extract::Operation::Path,
+        json_pool: None,
         name: "leaf".into(),
         source_column: "value".into(),
         source_index: 0,
@@ -186,6 +190,8 @@ fn m9_resolved_typed_partial_and_root_sources_keep_their_original_plans() {
     let mut narrow = read(&original);
     narrow.materialization = Materialization::Typed(DataType::Int64);
     narrow.resolve_path(&extract::VirtualDynamicColumn {
+        operation: extract::Operation::Path,
+        json_pool: None,
         target_type: DataType::Int64,
         ..spec.clone()
     });

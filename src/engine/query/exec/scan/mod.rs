@@ -378,12 +378,31 @@ impl ExecutionPlan for ScanExec {
             active: 0,
             longest: 0,
         };
+        // Keep one pending range per partition. Each block still observes
+        // cancellation and the remaining fetch before it opens any input.
+        let mut pending: Option<ScanTask> = None;
+        let fields = self.projection.clone();
+        let filter = self.tail_filter.clone();
         let batches = stream::iter(std::iter::from_fn(move || {
-            if reads.is_cancelled() {
-                None
-            } else {
-                queue.next(limit)
+            if reads.is_cancelled() || queue.remaining(limit) == Some(0) {
+                return None;
             }
+            let continuing = pending.is_some();
+            let mut task = pending.take().or_else(|| queue.next(limit))?;
+            if let ScanTask::Base { file, rows } = &mut task
+                && (continuing || file.mixed_windows(&fields, Some(&filter), rows))
+            {
+                let width = crate::format::PATCH_ROWS;
+                let end = rows.start.saturating_add(width - rows.start % width);
+                if end < rows.end {
+                    pending = Some(ScanTask::Base {
+                        file: file.clone(),
+                        rows: end..rows.end,
+                    });
+                    rows.end = end;
+                }
+            }
+            Some(task)
         }))
         .then(move |task| {
             run(

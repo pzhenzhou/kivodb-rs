@@ -9,6 +9,8 @@ use crate::common::identity::TableHistory;
 #[derive(Default)]
 struct State {
     reference: bool,
+    force_residual: bool,
+    json_rows: (usize, usize),
     refuse_resolution: bool,
     sparse_work: Vec<&'static str>,
     column_work: (Vec<usize>, usize),
@@ -99,6 +101,19 @@ impl Trace {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().column_work)
     }
 
+    pub(crate) fn force_residual(&self, on: bool) {
+        TRACES
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .unwrap()
+            .force_residual = on;
+    }
+
+    pub(crate) fn json_rows(&self) -> (usize, usize) {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().json_rows)
+    }
+
     pub(crate) fn unshred_calls(&self) -> u64 {
         std::mem::take(
             &mut TRACES
@@ -134,6 +149,26 @@ pub(in crate::query) fn record(
             .push((file.into(), projection.map(ToString::to_string), filter));
     }
 }
+pub(in crate::query) fn force_residual(history: &TableHistory) -> bool {
+    TRACES
+        .lock()
+        .unwrap()
+        .get(&history.history_id)
+        .is_some_and(|s| s.force_residual)
+}
+
+pub(in crate::query) fn rendered(history: &TableHistory, rows: usize) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.json_rows.0 += rows;
+    }
+}
+
+pub(in crate::query) fn residual_rows(history: &TableHistory, rows: usize) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.json_rows.1 += rows;
+    }
+}
+
 pub(in crate::query) fn record_unshred(history: &TableHistory) {
     if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.unshred_calls += 1;

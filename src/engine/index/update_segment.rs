@@ -16,6 +16,11 @@ use crate::domain::record::Mutation;
 use crate::format::page::FileKey;
 use crate::index::EncodedKey;
 
+#[path = "members.rs"]
+mod members;
+pub(crate) use members::MemberPlan;
+
+use crate::domain::path::Stamp;
 const WINDOW: u64 = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,6 +38,7 @@ impl Container {
 }
 
 struct Tile {
+    stamps: Option<Arc<[Stamp]>>,
     ordinals: Arc<[u16]>,
     values: ArrayRef,
     extrema: Option<(usize, usize)>,
@@ -62,6 +68,7 @@ impl Tile {
         old: Option<&Self>,
         values: &ArrayRef,
         changes: &BTreeMap<u16, usize>,
+        incoming: impl Fn(usize) -> Stamp,
     ) -> Result<Self, EngineError> {
         let prior = old.map_or(&[][..], |t| t.ordinals.as_ref());
         let mut offsets = Vec::with_capacity(prior.len() + changes.len());
@@ -154,7 +161,21 @@ impl Tile {
         } else {
             None
         };
+        let stamps =
+            (declared.logical_type == crate::common::schema::LogicalType::Dynamic).then(|| {
+                rows.iter()
+                    .map(|&(source, row)| {
+                        if source == 0 {
+                            incoming(row)
+                        } else {
+                            old.and_then(|t| t.stamps.as_ref())
+                                .expect("prior Dynamic stamps")[row]
+                        }
+                    })
+                    .collect()
+            });
         Ok(Self {
+            stamps,
             ordinals: offsets.into(),
             values,
             extrema,
@@ -166,8 +187,10 @@ impl Tile {
 
 #[derive(Default, Clone)]
 pub(crate) struct UpdateSegment {
+    members: members::Members,
     columns: OrdMap<FieldId, OrdMap<Window, Arc<Tile>>>,
     base_locations: OrdMap<EncodedKey, ExactLocation>,
+    location_costs: OrdMap<FileKey, u64>,
     tail_maxima: OrdMap<FieldId, u64>,
     maxima: OrdMap<(FieldId, Container), u64>,
     ceiling: OrdMap<FieldId, u64>,
@@ -176,12 +199,7 @@ pub(crate) struct UpdateSegment {
 impl UpdateSegment {
     pub(super) fn remap_bytes(&self, input: &FileKey) -> u64 {
         let source = Container::Base(input.clone());
-        let mut bytes = self
-            .base_locations
-            .iter()
-            .filter(|(_, l)| l.file == *input)
-            .map(|(k, _)| k.as_bytes().len() as u64 + 4096)
-            .sum::<u64>();
+        let mut bytes = self.location_costs.get(input).copied().unwrap_or_default();
         for id in self.columns.keys() {
             for tile in self.tiles(*id, &source) {
                 bytes = bytes.saturating_add(super::FileOverlay::suffix_reservation(
@@ -195,25 +213,30 @@ impl UpdateSegment {
     }
 
     pub(crate) fn touches(&self, container: &Container, field: FieldId) -> bool {
-        self.columns.get(&field).is_some_and(|windows| {
-            windows
-                .range((container.clone(), 0)..=(container.clone(), u64::MAX))
-                .next()
-                .is_some()
-        })
+        self.has_members(container, field)
+            || self.columns.get(&field).is_some_and(|windows| {
+                windows
+                    .range((container.clone(), 0)..=(container.clone(), u64::MAX))
+                    .next()
+                    .is_some()
+            })
     }
 
     pub(crate) fn contains(&self, container: &Container) -> bool {
-        self.columns
-            .keys()
-            .any(|&field| self.touches(container, field))
+        self.members.ordinals(container).next().is_some()
+            || self
+                .columns
+                .keys()
+                .any(|&field| self.touches(container, field))
     }
 
     pub(crate) fn base_files(&self) -> impl Iterator<Item = (&str, &Container)> {
         self.columns
             .values()
             .flat_map(|map| map.keys())
-            .filter_map(|(c, _)| match c {
+            .map(|k| &k.0)
+            .chain(self.members.containers())
+            .filter_map(|c| match c {
                 Container::Base(file) => Some((file.file_id(), c)),
                 _ => None,
             })
@@ -317,6 +340,9 @@ impl UpdateSegment {
         base: ArrayRef,
         rows: std::ops::Range<u64>,
     ) -> Result<ArrayRef, EngineError> {
+        if self.has_members(container, field) {
+            return self.overlay(field, container, base, rows);
+        }
         let Some(windows) = self.columns.get(&field) else {
             return Ok(base);
         };
@@ -356,7 +382,12 @@ impl UpdateSegment {
         base: ArrayRef,
         rows: impl Iterator<Item = u64>,
     ) -> Result<ArrayRef, EngineError> {
-        self.overlay_with(field, container, base, rows, None)
+        if !self.has_members(container, field) {
+            return self.overlay_with(field, container, base, rows, None);
+        }
+        let ordinals = rows.collect::<Vec<_>>();
+        let roots = self.overlay_with(field, container, base, ordinals.iter().copied(), None)?;
+        self.member_overlay(field, container, roots, &ordinals)
     }
 
     pub(crate) fn overlay_with(
@@ -426,6 +457,7 @@ impl UpdateSegment {
         def: &TableDef,
         batch: &RecordBatch,
         changes: Changes,
+        csn: u64,
     ) -> Result<u64, EngineError> {
         let mut retained = 0;
         let maxima = self.maxima.len() + self.tail_maxima.len() + self.ceiling.len();
@@ -445,6 +477,7 @@ impl UpdateSegment {
                     windows.get(window).map(AsRef::as_ref),
                     array,
                     rows,
+                    |i| Stamp(csn, i as u32),
                 )?;
                 retained += tile.revision_bytes(rows.len());
                 windows.insert(window.clone(), Arc::new(tile));
@@ -459,16 +492,55 @@ impl UpdateSegment {
 }
 
 impl IndexSnapshot {
+    pub(crate) fn replay_member_credit(
+        &self,
+        def: &TableDef,
+        dirs: Option<&DirectorySnapshot>,
+        effect: &crate::domain::path::PathEffect,
+        mutations: &[Mutation],
+        limit: u64,
+    ) -> Result<u64, EngineError> {
+        let (changes, _) = self.clone().locate(def, dirs, mutations, limit, None)?;
+        let positions = changes.into_iter().flat_map(|((c, block), rows)| {
+            rows.into_keys()
+                .map(move |pos| (c.clone(), block * WINDOW + u64::from(pos)))
+        });
+        self.updates
+            .member_plan(effect.field, &effect.edits, positions, &mut BTreeMap::new())
+            .map(|plan| plan.bytes(0))
+    }
+
     pub(super) fn patch(
         &mut self,
         def: &TableDef,
         dirs: Option<&DirectorySnapshot>,
-        mutations: &[Mutation],
-        batch: &RecordBatch,
+        record: &crate::domain::record::CommitRecord,
         limit: u64,
     ) -> Result<u64, EngineError> {
+        let crate::domain::record::CommitBody::Data {
+            mutations,
+            payload,
+            path_effect,
+            ..
+        } = &record.body
+        else {
+            return Err(corrupt("patch body"));
+        };
         let (changes, locations) = self.locate(def, dirs, mutations, limit, None)?;
-        let bytes = locations + Arc::make_mut(&mut self.updates).patch(def, batch, changes)?;
+        let segment = Arc::make_mut(&mut self.updates);
+        let bytes = locations
+            + if let Some(effect) = path_effect {
+                segment.path_patch(record.csn, effect, payload.as_ref(), mutations, changes)?
+            } else {
+                segment.patch(
+                    def,
+                    payload
+                        .as_ref()
+                        .ok_or_else(|| corrupt("assignment payload"))?,
+                    changes,
+                    record.csn,
+                )?
+            };
         self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
         Ok(bytes)
     }
@@ -527,10 +599,7 @@ impl IndexSnapshot {
                 let location = hit.ok_or_else(|| corrupt("assignment without live row"))?;
                 let (window, offset) =
                     Container::Base(location.file.clone()).locate(location.ordinal);
-                locations += 128 + (key.len() + location.file.encoded().len()) as u64;
-                segment
-                    .base_locations
-                    .insert(EncodedKey::from_record(key)?, location);
+                locations += segment.cache_location(EncodedKey::from_record(key)?, location);
                 changes.entry(window).or_default().insert(offset, i);
             }
         }
@@ -538,9 +607,39 @@ impl IndexSnapshot {
     }
 }
 impl UpdateSegment {
+    // Keep the per-file reservation in sync with the PK cache. Reused
+    // predecessors can occur repeatedly in a checkpoint suffix.
+    fn cache_location(&mut self, key: EncodedKey, location: ExactLocation) -> u64 {
+        if self.base_locations.contains_key(&key) {
+            return 0;
+        }
+        let file = &location.file;
+        let fresh = !self.location_costs.contains_key(file);
+        let bytes = key.as_bytes().len() as u64;
+        *self.location_costs.entry(file.clone()).or_default() += bytes + 4096;
+        let retained = 128
+            + bytes
+            + (file.cluster_min().len() + file.file_id().len()) as u64
+            + u64::from(fresh) * 128;
+        self.base_locations.insert(key, location);
+        retained
+    }
+
     pub(super) fn invalidate(self: &mut Arc<Self>, key: &EncodedKey) {
         if self.base_locations.contains_key(key) {
-            Arc::make_mut(self).base_locations.remove(key);
+            let segment = Arc::make_mut(self);
+            let old = segment
+                .base_locations
+                .remove(key)
+                .expect("cached predecessor");
+            let bytes = segment
+                .location_costs
+                .get_mut(&old.file)
+                .expect("cached file");
+            *bytes -= key.as_bytes().len() as u64 + 4096;
+            if *bytes == 0 {
+                segment.location_costs.remove(&old.file);
+            }
         }
     }
 }
@@ -592,7 +691,7 @@ impl UpdateSegment {
                     .get(id)
                     .is_some_and(|r| Some(r) == old.roots.get(id))
                 {
-                    self.base_locations.insert(key.clone(), location.clone());
+                    self.cache_location(key.clone(), location.clone());
                 }
             }
         }
@@ -625,6 +724,9 @@ impl UpdateSegment {
             for (ordinal, _, _) in self.patched_rows(*id, &source) {
                 seen.set_bit(ordinal as usize, true);
             }
+        }
+        for ord in self.members.ordinals(&source) {
+            seen.set_bit(ord as usize, true);
         }
         let selected = seen.finish();
         let count = selected.count_set_bits();
@@ -665,6 +767,7 @@ impl UpdateSegment {
                 .ok_or_else(|| corrupt("assignment mapping outside output"))?;
             Ok::<_, EngineError>((FileKey::from_file(file.data()), row))
         };
+        self.location_costs.remove(&input);
         let pinned = self.base_locations.clone();
         for (key, old) in pinned.iter().filter(|(_, loc)| loc.file == input) {
             let loc = self
@@ -672,9 +775,11 @@ impl UpdateSegment {
                 .get_mut(key)
                 .expect("cached predecessor");
             (loc.file, loc.ordinal) = resolve(old.ordinal)?;
+            *self.location_costs.entry(loc.file.clone()).or_default() +=
+                key.as_bytes().len() as u64 + 4096;
         }
         let source = Container::Base(input);
-        let mut work = 0u64;
+        let mut work = self.remap_members(&source, resolve, lease)?;
         for id in self.columns.keys().copied().collect::<Vec<_>>() {
             let windows = self.columns.get_mut(&id).expect("existing field");
             let keys = windows
@@ -705,6 +810,7 @@ impl UpdateSegment {
                         windows.get(&dest).map(AsRef::as_ref),
                         &tile.values,
                         &rows,
+                        |i| tile.stamps.as_ref().expect("Dynamic stamp")[i],
                     )?;
                     next.remap = Some(lease.clone());
                     if let Some(max) = max {

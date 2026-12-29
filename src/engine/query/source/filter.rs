@@ -604,7 +604,7 @@ fn range_may_match<T: Ord>(min: T, max: T, op: BoundOp, target: T) -> bool {
     }
 }
 
-fn predicate_mask(
+pub(super) fn predicate_mask(
     expr: &Arc<dyn PhysicalExpr>,
     batch: &RecordBatch,
 ) -> Result<BooleanBuffer, EngineError> {

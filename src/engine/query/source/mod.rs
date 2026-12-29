@@ -194,6 +194,36 @@ struct PreparedRows {
 }
 
 impl FileScan {
+    /// A projection has a single physical schema. Split a mixed scan lazily
+    /// so that a root dependency in one block cannot widen an adjacent leaf.
+    pub(super) fn mixed_windows(
+        &self,
+        projection: &FileProjection,
+        filter: Option<&filter::ScanFilter>,
+        rows: &Range<u64>,
+    ) -> bool {
+        use crate::format::PATCH_ROWS;
+        if rows.is_empty() || rows.start / PATCH_ROWS == (rows.end - 1) / PATCH_ROWS {
+            return false;
+        }
+        let mut slots = projection.slots_or_all(0);
+        if let Some(filter) = filter {
+            slots.extend(filter.inputs());
+        }
+        slots.iter().any(|slot| {
+            slot.member_path().is_some()
+                && patches::needs_document(&self.visibility, slot, rows)
+                && (rows.start / PATCH_ROWS..rows.end.div_ceil(PATCH_ROWS)).any(|block| {
+                    let start = block * PATCH_ROWS;
+                    !patches::needs_document(
+                        &self.visibility,
+                        slot,
+                        &(start..start.saturating_add(PATCH_ROWS)),
+                    )
+                })
+        })
+    }
+
     pub(super) fn start(&self, reads: &QueryReads) {
         reads
             .registration

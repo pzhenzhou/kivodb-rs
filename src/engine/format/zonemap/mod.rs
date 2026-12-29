@@ -104,17 +104,14 @@ impl Layout {
                 .iter()
                 .map(|field| field.as_ref().clone()),
         );
-        fields.push(Field::new("fixed_override", schema::object(), true));
-        fields.push(Field::new("dynamic_override", schema::object(), true));
-        fields.push(Field::new("fixed_ids", DataType::Binary, true));
         fields.push(Field::new(
             "patch_objects",
             DataType::List(Arc::new(Field::new("item", schema::object(), false))),
             true,
         ));
-        fields.push(Field::new("patch_index", DataType::Binary, true));
+        fields.push(Field::new("patch_index", DataType::Binary, false));
         let make = |kind: &str, fields: Vec<Field>| {
-            let version = if kind == "zonemap-shard" { 4 } else { 1 };
+            let version = if kind == "zonemap-shard" { 5 } else { 1 };
             Arc::new(Schema::new_with_metadata(
                 fields,
                 HashMap::from([
@@ -173,20 +170,15 @@ impl Layout {
         let dynamic = |f: &crate::common::schema::Field| {
             matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)
         };
-        let old_dynamic = patches.legacy(super::LegacyPatch::Dynamic).is_some();
-        if old_dynamic && !def.fields().iter().any(dynamic) {
+        if !patches.matches_fields(def.fields()) {
             return Err(bad());
-        }
-        for &id in patches.fields() {
-            if dynamic(field(id)?) {
-                return Err(bad());
-            }
         }
         for group in patches.groups() {
             let is_dynamic = dynamic(field(group[0].field())?);
             for pack in group {
                 if dynamic(field(pack.field())?) != is_dynamic
-                    || (is_dynamic && (pack.dense() || old_dynamic))
+                    || (is_dynamic && pack.dense())
+                    || is_dynamic != (pack.stream().selector != super::Selector::Fixed)
                 {
                     return Err(bad());
                 }
@@ -284,35 +276,6 @@ impl Shard {
         )
         .map_err(|_| bad())?;
         columns.extend(stats.columns().iter().cloned());
-        for fixed in [true, false] {
-            let cells = entries
-                .iter()
-                .map(|entry| {
-                    let object = if fixed {
-                        entry.patches.legacy(crate::format::LegacyPatch::Fixed)
-                    } else {
-                        entry.patches.legacy(crate::format::LegacyPatch::Dynamic)
-                    };
-                    object.map_or(arrays::Cell::Null, |o| values::object(o))
-                })
-                .collect::<Vec<_>>();
-            columns.push(arrays::array(layout.shard.field(columns.len()), &cells)?);
-        }
-        columns.push(Arc::new(BinaryArray::from_iter(entries.iter().map(
-            |entry| {
-                entry
-                    .patches
-                    .legacy(crate::format::LegacyPatch::Fixed)
-                    .map(|_| {
-                        entry
-                            .patches
-                            .fields()
-                            .iter()
-                            .flat_map(|id| id.to_le_bytes())
-                            .collect::<Vec<_>>()
-                    })
-            },
-        ))));
         patches::append(&mut columns, layout, entries)?;
         Self::checked(RecordBatch::try_new(layout.shard.clone(), columns).map_err(|_| bad())?)
     }
@@ -498,7 +461,7 @@ impl Shard {
         let covered = self.pk_covered(row)?;
         let statistics = RecordBatch::try_new(
             layout.statistics.clone(),
-            self.batch.columns()[BLOOMS + layout.bloom_keys.len()..self.batch.num_columns() - 5]
+            self.batch.columns()[BLOOMS + layout.bloom_keys.len()..self.batch.num_columns() - 2]
                 .iter()
                 .map(|array| array.slice(row, 1))
                 .collect(),

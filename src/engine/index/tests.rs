@@ -390,6 +390,7 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
             csn: 1,
             schema_version: eight_definition.schema_version(),
             body: CommitBody::Data {
+                path_effect: None,
                 operation_id: "eight-1".into(),
                 effect_digest: None,
                 request_digest: [0; 32],

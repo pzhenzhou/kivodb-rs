@@ -103,12 +103,6 @@ impl Pushdown {
         visibility: &FileVisibility,
     ) -> Option<vortex::expr::Expression> {
         let predicate = self.dynamic_predicate.as_ref()?;
-        if visibility.schema.fields().iter().any(|f| {
-            f.logical_type == crate::common::schema::LogicalType::Dynamic
-                && visibility.field_patched(f.id)
-        }) {
-            return None;
-        }
         crate::query::dynamic::filter::for_file(predicate, visibility, self.dynamic_plan.as_deref())
     }
 
@@ -159,6 +153,12 @@ impl Pushdown {
         visibility: Option<&FileVisibility>,
     ) -> DataFusionResult<Applied> {
         let unchanged = |expr: &Arc<dyn PhysicalExpr>| {
+            #[cfg(test)]
+            if visibility
+                .is_some_and(|v| crate::query::dynamic::probe::force_residual(v.schema.identity()))
+            {
+                return false;
+            }
             !visibility.is_some_and(|v| {
                 utils::collect_columns(expr).iter().any(|column| {
                     v.schema

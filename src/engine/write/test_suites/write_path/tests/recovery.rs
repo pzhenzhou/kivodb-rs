@@ -173,6 +173,7 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
                         csn: 2,
                         schema_version: 1,
                         body: CommitBody::Data {
+                            path_effect: None,
                             operation_id: "result-only".into(),
                             effect_digest: None,
                             request_digest: [19; 32],

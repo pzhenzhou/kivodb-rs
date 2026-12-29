@@ -273,7 +273,11 @@ pub(in crate::write) async fn project_block<S: MetadataObjects>(
     let range = pack
         .span(block)
         .ok_or_else(|| corrupt("missing block span"))?;
-    let schema = columns::block_schema(&reader.schema, pack.field(), pack.dense())?;
+    let schema = if pack.stream().selector == crate::format::Selector::Fixed {
+        columns::block_schema(&reader.schema, pack.field(), pack.dense())?
+    } else {
+        pack.member_schema()
+    };
     project_columns(
         reader,
         source,
@@ -512,6 +516,7 @@ impl Projection {
 // current block of each patched field under the input workspace lease.
 #[derive(Default)]
 struct PatchWindow {
+    members: std::collections::BTreeMap<u64, crate::storage::analytics::member_stream::Rows>,
     block: Option<u64>,
     bytes: u64,
     columns: Vec<(u64, columns::SparseValues)>,
@@ -523,6 +528,9 @@ impl PatchWindow {
         base: arrow_array::ArrayRef,
         ordinals: &[u64],
     ) -> Result<arrow_array::ArrayRef, EngineError> {
+        if let Some(rows) = self.members.get(&field) {
+            return rows.apply(base, ordinals);
+        }
         match self.columns.iter().find(|(id, _)| *id == field) {
             Some((_, patch)) => patch.apply(base, ordinals),
             None => Ok(base),
@@ -539,6 +547,7 @@ impl PatchWindow {
         if self.block == Some(block) {
             return bound("override projection", self.bytes, budget);
         }
+        self.members.clear();
         self.columns.clear();
         self.bytes = 0;
         self.block = Some(block);
@@ -549,6 +558,17 @@ impl PatchWindow {
                 .saturating_add(saved.get_array_memory_size() as u64)
                 .saturating_add(saved.num_rows() as u64 * 8 + 512);
             bound("override projection", self.bytes, budget)?;
+            if pack.stream().selector != crate::format::Selector::Fixed {
+                pack.decode_members(
+                    self.members.entry(pack.field()).or_default(),
+                    &saved,
+                    block,
+                    r.file.data().row_count(),
+                    r.snapshot.checkpoint,
+                    r.file.patches().residual_validator(),
+                )?;
+                continue;
+            }
             self.columns.push((
                 pack.field(),
                 columns::block_values(&saved, block, r.file.data().row_count(), pack.dense())?,

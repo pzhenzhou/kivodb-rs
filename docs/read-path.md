@@ -68,6 +68,17 @@ survivors and evaluate deferred filters before any limit. Exact fetches
 use the same values. A Dynamic replacement masks every old path, including
 when the new document omits the path.
 
+Resolve Dynamic edits in order from Base through persisted streams,
+indexed tiles and the captured real-time suffix. Compare CSN first and
+matched ordinal second. Replay creation of proper object ancestors at the
+last Set stamp. Apply the final Set or Unset at its own stamp.
+A requested path depends on root replacements, matching members, ancestors
+and descendants. The residual filter covers exact paths and proper prefixes.
+Only a negative result for all relevant probes proves absence. A clean
+path can keep Base statistics and native filters. Resolve affected values
+before predicates. Render whole JSON only for surviving rows. Keep runtime
+overlays and rendered JSON outside the shared physical cache.
+
 **Why visibility precedes predicates**: Suppose a checkpoint holds an event for
 account `A`, and a newer write updates it to account `B`. A query filtering for
 `account = 'A'` must return neither version. Filtering before visibility would

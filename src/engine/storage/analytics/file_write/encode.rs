@@ -108,7 +108,22 @@ impl RewritePolicy {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EncodePurpose {
+    Standard,
+    SparseDynamic(usize),
+}
+impl EncodePurpose {
+    fn light(self, rows: usize, shape: &DataInput) -> bool {
+        matches!(self, Self::SparseDynamic(1..=4))
+            && (2..=256).contains(&rows)
+            && shape.canonical_bytes() <= 128 << 10
+            && shape.array_nodes <= 64
+            && shape.depth <= 8
+    }
+}
 struct EncodeLimits {
+    purpose: EncodePurpose,
     scratch: u64,
     footer: u64,
     statistics: usize,
@@ -141,6 +156,15 @@ impl<S: DataObjects> FileWriter<S> {
         scratch: u64,
         encode: impl FnOnce() -> Result<ArtifactBytes<T>, EngineError> + Send + 'static,
     ) -> Result<PendingFileWrite<EncodedArtifact<T>>, EngineError> {
+        let admission = self.artifact_admission(bound, scratch)?;
+        self.encode_admitted(bound, admission, encode)
+    }
+
+    pub(crate) fn artifact_admission(
+        &self,
+        bound: u64,
+        scratch: u64,
+    ) -> Result<crate::resources::encoding::Admission, EngineError> {
         if bound == 0
             || bound > self.artifact_bytes
             || scratch.saturating_add(bound) > self.config.scratch_bytes
@@ -149,8 +173,8 @@ impl<S: DataObjects> FileWriter<S> {
                 resource: "binary artifact encoding",
             });
         }
-        let active = self.registry.enter()?;
-        let admission = crate::resources::encoding::admit(
+
+        crate::resources::encoding::admit(
             &self.ledger,
             self.round.as_ref(),
             vec![
@@ -167,7 +191,16 @@ impl<S: DataObjects> FileWriter<S> {
                 ),
             ],
             "binary artifact encoding",
-        )?;
+        )
+    }
+
+    pub(crate) fn encode_admitted<T: Send + 'static>(
+        self: &Arc<Self>,
+        bound: u64,
+        admission: crate::resources::encoding::Admission,
+        encode: impl FnOnce() -> Result<ArtifactBytes<T>, EngineError> + Send + 'static,
+    ) -> Result<PendingFileWrite<EncodedArtifact<T>>, EngineError> {
+        let active = self.registry.enter()?;
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
@@ -266,6 +299,24 @@ impl<S: DataObjects> FileWriter<S> {
         stats_cap: usize,
         rewrite: Option<RewritePolicy>,
     ) -> Result<PendingFileWrite<Vec<Arc<EncodedFile>>>, EngineError> {
+        self.encode_for(batch, stats_cap, rewrite, EncodePurpose::Standard)
+    }
+
+    pub(crate) fn encode_patch(
+        self: &Arc<Self>,
+        batch: RecordBatch,
+        purpose: EncodePurpose,
+    ) -> Result<PendingFileWrite<Vec<Arc<EncodedFile>>>, EngineError> {
+        self.encode_for(batch, statistics::LIMIT, None, purpose)
+    }
+
+    fn encode_for(
+        self: &Arc<Self>,
+        batch: RecordBatch,
+        stats_cap: usize,
+        rewrite: Option<RewritePolicy>,
+        purpose: EncodePurpose,
+    ) -> Result<PendingFileWrite<Vec<Arc<EncodedFile>>>, EngineError> {
         let shape = DataInput::inspect(&batch).map_err(storage)?;
         let config = &self.config;
         if !admits(&shape, config) {
@@ -332,6 +383,7 @@ impl<S: DataObjects> FileWriter<S> {
                     batch,
                     temporary,
                     EncodeLimits {
+                        purpose,
                         scratch: scratch_claim,
                         footer: footer_claim,
                         statistics: stats_cap,
@@ -387,6 +439,7 @@ impl<S: DataObjects> FileWriter<S> {
             let mut rows = batch.num_rows() - offset;
             let mut canonical_retries = 0;
             let mut closing = (offset != 0).then_some(super::ClosingReason::SplitConstraint);
+            let mut retry_full = false;
             let mut allow_shredding = self.config.shred_max_fields > 0;
             loop {
                 let compute = self.encoder_step(runtime)?;
@@ -472,7 +525,16 @@ impl<S: DataObjects> FileWriter<S> {
                 let mut dynamic_layout = None;
                 let mut dynamic_stats = None;
                 let mut workspace_skipped = false;
-                let compact = if allow_shredding
+                // The lightweight pilot has no production size/read parity evidence yet.
+                const LIGHT_PATCH_PILOT: bool = false;
+                let small_binary = LIGHT_PATCH_PILOT
+                    && !retry_full
+                    && rows == batch.num_rows()
+                    && rows <= 64
+                    && shape.canonical_bytes() <= 32 << 10
+                    && limits.purpose.light(rows, &shape);
+                let compact = if !small_binary
+                    && allow_shredding
                     && logical
                         .fields()
                         .iter()
@@ -533,12 +595,19 @@ impl<S: DataObjects> FileWriter<S> {
                 } else {
                     compact
                 };
-                let written = runtime.block_on(data_write::encode_bounded(
+                let light = LIGHT_PATCH_PILOT
+                    && !retry_full
+                    && rows == batch.num_rows()
+                    && limits
+                        .purpose
+                        .light(rows, &DataInput::inspect(&compact).map_err(storage)?);
+                let written = runtime.block_on(data_write::encode_layout(
                     &session,
                     compact,
                     logical,
                     &mut sink,
                     limits.footer,
+                    light,
                 ));
                 if let Err(error) = written {
                     let failure = sink.failure.take();
@@ -555,6 +624,19 @@ impl<S: DataObjects> FileWriter<S> {
                             ..
                         }
                     );
+                    if light
+                        && (over_limit
+                            || (failure.is_none()
+                                && (footer_limit
+                                    || matches!(
+                                        error,
+                                        crate::storage::StorageError::Unsupported(_)
+                                    ))))
+                    {
+                        // The armed guard removes the rejected local file before the full writer runs.
+                        retry_full = true;
+                        continue;
+                    }
                     if dynamic_layout.is_some() && (footer_limit || (rows == 1 && over_limit)) {
                         allow_shredding = false;
                         continue;
@@ -810,4 +892,33 @@ fn compaction_canonical_retry_is_bounded_even_for_constant_overshoot() {
         assert!(retries <= 3 + start.ilog2());
     }
     assert_eq!(packed_rows(73728, 16 << 20, 34600000, 0), 33962);
+}
+
+#[test]
+fn m9_patch_codec_boundary() {
+    let shape = DataInput {
+        retained_input: 128 << 10,
+        array_nodes: 64,
+        array_elements: 0,
+        depth: 8,
+    };
+    let purpose = EncodePurpose::SparseDynamic(4);
+    for (rows, ok) in [(1, false), (2, true), (256, true), (257, false)] {
+        assert_eq!(purpose.light(rows, &shape), ok);
+    }
+    for bigger in [
+        DataInput {
+            retained_input: shape.retained_input + 1,
+            ..shape
+        },
+        DataInput {
+            array_nodes: 65,
+            ..shape
+        },
+        DataInput { depth: 9, ..shape },
+    ] {
+        assert!(!purpose.light(2, &bigger));
+    }
+    assert!(!EncodePurpose::Standard.light(2, &shape));
+    assert!(!EncodePurpose::SparseDynamic(5).light(2, &shape));
 }

@@ -198,6 +198,7 @@ impl<S: DataObjects> Builder<'_, S> {
         let legacy = entry.patches.objects().count() - entry.patches.groups().count();
         let plan = Replacement {
             prior: entry.patches.clone(),
+            proof: entry.patches.proof().clone(),
             widths: BTreeMap::new(),
             kept: Vec::new(),
             pending: Vec::new(),

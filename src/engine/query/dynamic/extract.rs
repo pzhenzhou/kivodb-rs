@@ -17,6 +17,7 @@ use arrow_cast::CastOptions;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, Result as DataFusionResult};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::logical_expr::{
     Aggregate, Expr, Filter, LogicalPlan, Projection, SubqueryAlias, Window,
 };
@@ -33,16 +34,46 @@ use crate::query::dynamic;
 use crate::query::snapshot::FileVisibility;
 use crate::storage::shredding::{self, statistics};
 
-/// One deduplicated `try_variant_get` extraction hoisted to the scan boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::query) enum Operation {
+    Path,
+    RootValidity,
+    JsonRoot,
+}
+impl Operation {
+    fn for_expr(expr: &Expr) -> Self {
+        match expr {
+            Expr::IsNull(_) => Self::RootValidity,
+            Expr::ScalarFunction(f) if dynamic::view_transparent(&f.func) => Self::JsonRoot,
+            _ => Self::Path,
+        }
+    }
+}
+/// Request-local. Never put this handle into a physical cache key.
+#[derive(Clone, Debug)]
+pub(in crate::query) struct JsonPool(
+    Arc<dyn MemoryPool>,
+    #[cfg(test)] Arc<crate::common::identity::TableHistory>,
+);
+impl PartialEq for JsonPool {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for JsonPool {}
+
+/// One deduplicated extraction hoisted to the scan boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::query) struct VirtualDynamicColumn {
+    pub operation: Operation,
+    pub json_pool: Option<JsonPool>,
     /// Collision-free column name (`__kivo_dyn_{index}_{leaf_hint}`).
     pub name: String,
     /// Declared `DYNAMIC` source column name on the base table.
     pub source_column: String,
     /// Declaration index of `source_column` in the base table schema.
     pub source_index: usize,
-    /// Object field path segments. The empty path selects root validity.
+    /// Object field path segments. Root operations have an empty path.
     pub field_names: Vec<String>,
     /// Requested SQL target Arrow type.
     pub target_type: DataType,
@@ -56,6 +87,18 @@ pub(in crate::query) struct VirtualDynamicColumn {
 }
 
 impl VirtualDynamicColumn {
+    /// Only constant object paths can bind an independent member stream.
+    pub(in crate::query) fn member_path(&self) -> Option<crate::domain::path::CanonicalPath> {
+        if self.declared_path || self.json_root() || self.field_names.is_empty() {
+            return None;
+        }
+        crate::domain::path::CanonicalPath::new(self.field_names.clone(), 64).ok()
+    }
+
+    pub(in crate::query) fn json_root(&self) -> bool {
+        self.operation == Operation::JsonRoot
+    }
+
     pub(in crate::query) fn declared_field_path(
         &self,
         table: &TableDef,
@@ -165,6 +208,7 @@ pub(in crate::query) enum ColumnExtraction {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct ExtractionKey {
+    operation: Operation,
     source_index: usize,
     field_names: Vec<String>,
     target_type: DataType,
@@ -176,9 +220,22 @@ struct ExtractionKey {
 pub(in crate::query) fn rewrite_plan(
     plan: LogicalPlan,
     base_schema: &SchemaRef,
+    pool: &Arc<dyn MemoryPool>,
+    can_filter: &dyn Fn(&Filter) -> bool,
+    #[cfg(test)] history: &crate::common::identity::TableHistory,
 ) -> DataFusionResult<(LogicalPlan, Option<Arc<DynamicPlan>>)> {
     let dynamic_sources = base_schema;
-    let dynamic_plan = collect_plan_extractions(&plan, base_schema, dynamic_sources)?;
+    let mut dynamic_plan =
+        collect_plan_extractions(&plan, base_schema, dynamic_sources, can_filter)?;
+    for col in &mut dynamic_plan.columns {
+        if col.json_root() {
+            col.json_pool = Some(JsonPool(
+                pool.clone(),
+                #[cfg(test)]
+                Arc::new(history.clone()),
+            ));
+        }
+    }
     if dynamic_plan.is_empty() {
         return Ok((plan, None));
     }
@@ -188,16 +245,80 @@ pub(in crate::query) fn rewrite_plan(
     Ok((rewritten, Some(dynamic_plan)))
 }
 
+// Only hoist eager uses over one scan. Require the same total, real-column
+// predicates that Base and Tail can both finish before materialization.
+fn json_projection(
+    plan: &LogicalPlan,
+    schema: &SchemaRef,
+    can_filter: &dyn Fn(&Filter) -> bool,
+) -> DataFusionResult<bool> {
+    let mut scans = 0;
+    let mut eligible = true;
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        let output = match node {
+            LogicalPlan::TableScan(scan)
+                if scan.filters.is_empty() && scan.fetch.is_none() && scan.projection.is_none() =>
+            {
+                scans += 1;
+                false
+            }
+            LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_) => true,
+            LogicalPlan::Sort(_) | LogicalPlan::Limit(_) if !found => false,
+            LogicalPlan::Filter(filter)
+                if found && matches!(filter.input.as_ref(), LogicalPlan::TableScan(_)) =>
+            {
+                eligible &= can_filter(filter);
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            _ => {
+                eligible = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        };
+        for expr in node.expressions() {
+            expr.apply(|e| {
+                match e {
+                    Expr::ScalarFunction(f) if dynamic::view_transparent(&f.func) => {
+                        eligible &= output && match_extraction(e, schema).is_some();
+                        found = true;
+                        return Ok(TreeNodeRecursion::Jump);
+                    }
+                    Expr::Column(c) => {
+                        eligible &= !schema
+                            .field_with_name(&c.name)
+                            .is_ok_and(|f| f.metadata().contains_key("kivodb.variant_encoding"));
+                    }
+                    Expr::ScalarFunction(_)
+                        if output && !e.short_circuits() && !e.is_volatile_node() => {}
+                    Expr::AggregateFunction(a)
+                        if output
+                            && !e.is_volatile_node()
+                            && a.params.filter.is_none()
+                            && a.params.order_by.is_empty() => {}
+                    Expr::Alias(_) | Expr::Literal(..) => {}
+                    _ => eligible = false,
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(eligible && found && scans == 1)
+}
+
 fn collect_plan_extractions(
     plan: &LogicalPlan,
     base_schema: &SchemaRef,
     dynamic_sources: &SchemaRef,
+    can_filter: &dyn Fn(&Filter) -> bool,
 ) -> DataFusionResult<DynamicPlan> {
     let mut existing_names: HashSet<String> = base_schema
         .fields()
         .iter()
         .map(|field| field.name().clone())
         .collect();
+    let json = json_projection(plan, base_schema, can_filter)?;
     let mut seen = HashSet::new();
     let mut columns = Vec::new();
 
@@ -207,7 +328,12 @@ fn collect_plan_extractions(
                 if let Some((source_index, source_column, field_names, target_type, path_text)) =
                     match_extraction(expr, dynamic_sources)
                 {
+                    let operation = Operation::for_expr(expr);
+                    if operation == Operation::JsonRoot && !json {
+                        return Ok(TreeNodeRecursion::Continue);
+                    }
                     let key = ExtractionKey {
+                        operation,
                         source_index,
                         field_names: field_names.clone(),
                         target_type: target_type.clone(),
@@ -226,6 +352,8 @@ fn collect_plan_extractions(
                         };
                         let stats_tag = statistics::tag(&target_type);
                         columns.push(VirtualDynamicColumn {
+                            json_pool: None,
+                            operation,
                             name,
                             source_column,
                             declared_path,
@@ -281,6 +409,18 @@ fn match_extraction(
     let source_index = dynamic_sources.index_of(&column.name).ok()?;
     let declared = dynamic_sources.field(source_index);
     let source_column = declared.name().clone();
+    if dynamic::view_transparent(&function.func)
+        && function.args.len() == 1
+        && declared.metadata().contains_key("kivodb.variant_encoding")
+    {
+        return Some((
+            source_index,
+            source_column,
+            Vec::new(),
+            DataType::Utf8,
+            String::new(),
+        ));
+    }
     if function.name() == "get_field"
         && function.args.len() >= 2
         && !declared.metadata().contains_key("kivodb.variant_encoding")
@@ -549,7 +689,8 @@ fn rewrite_expr(
                 return Ok(Transformed::no(node));
             };
             let Some(virtual_col) = dynamic_plan.columns.iter().find(|candidate| {
-                candidate.source_index == source_index
+                candidate.operation == Operation::for_expr(&node)
+                    && candidate.source_index == source_index
                     && candidate.field_names == field_names
                     && candidate.target_type == target_type
             }) else {
@@ -577,6 +718,9 @@ pub(in crate::query) fn classify_for_file(
     physical_dynamic_field: &Field,
     visibility: &FileVisibility,
 ) -> ColumnExtraction {
+    if spec.json_root() {
+        return ColumnExtraction::Unshredded;
+    }
     if spec.declared_path {
         return ColumnExtraction::CompleteShredded {
             physical: spec.target_type.clone(),
@@ -649,7 +793,16 @@ pub(in crate::query) fn extract_from_unshredded(
     value: &ArrayRef,
     spec: &VirtualDynamicColumn,
 ) -> Result<ArrayRef, EngineError> {
-    if spec.field_names.is_empty() {
+    if spec.json_root() {
+        let pool = spec
+            .json_pool
+            .as_ref()
+            .ok_or_else(|| failure::corrupt("unbound JSON projection"))?;
+        #[cfg(test)]
+        super::probe::rendered(&pool.1, value.len());
+        return super::json::render(value, &pool.0);
+    }
+    if spec.operation == Operation::RootValidity {
         return Ok(Arc::new(arrow_array::BooleanArray::new(
             arrow_buffer::BooleanBuffer::new_set(value.len()),
             value.nulls().cloned(),
@@ -697,6 +850,21 @@ pub(in crate::query) fn overlay_virtual(
     spec: &VirtualDynamicColumn,
 ) -> Result<(ArrayRef, usize), EngineError> {
     let rows = Cell::new(0);
+    // The planner routes enclosing, nested or root replacements through
+    // document assembly before calling this typed overlay.
+    if updates.has_members(container, field)
+        && let Some(path) = spec.member_path()
+    {
+        if !updates.affects(container, field, Some(&path)) {
+            return Ok((clean, 0));
+        }
+        let output =
+            updates.overlay_member(field, container, &path, clean, ordinals, &|values| {
+                rows.set(values.len());
+                extract_member(values, spec)
+            })?;
+        return Ok((output, rows.get()));
+    }
     let output = updates.overlay_with(
         field,
         container,
@@ -755,6 +923,29 @@ fn try_direct_from_leaf(
         return Ok(None);
     }
     Ok(Some(widen_typed_array(typed, target_type)?))
+}
+
+/// A Set value is already the requested leaf. Cast it at the Variant root,
+/// without traversing its original object path a second time.
+pub(in crate::query) fn extract_member(
+    values: &ArrayRef,
+    spec: &VirtualDynamicColumn,
+) -> Result<ArrayRef, EngineError> {
+    if values.data_type() == &DataType::Null {
+        return Ok(arrow_array::new_null_array(&spec.target_type, values.len()));
+    }
+    if !matches!(values.data_type(), DataType::Struct(_))
+        && supports_lossless_direct_cast(values.data_type(), &spec.target_type)
+    {
+        return widen_typed_array(values, &spec.target_type);
+    }
+    let variant = crate::storage::analytics::member_stream::variant_values(values)?;
+    extract_variant_path(
+        &variant,
+        VariantPath::default(),
+        &spec.target_type,
+        &spec.name,
+    )
 }
 
 /// Losslessly widen a complete-shredded physical Arrow array to its SQL target type.

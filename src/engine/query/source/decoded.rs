@@ -14,9 +14,10 @@ use vortex::dtype::Nullability;
 use vortex::expr::{Expression, col, pack};
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
-use super::{BaseScan, FileScan, ScanOptions, sizing};
+use super::{BaseScan, FileScan, ScanOptions, patches, sizing};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::domain::path::CanonicalPath;
 use crate::query::access::ProjectionSlot;
 use crate::query::cache::columns::{BorrowedColumn, ColumnCache, ColumnKey};
 use crate::query::cache::observation::ColumnPhase;
@@ -105,7 +106,7 @@ fn variant_export_uses_compact_children_within_fill_budget() {
 impl FieldRead {
     fn extraction(&self) -> Option<&extract::VirtualDynamicColumn> {
         match &self.materialization {
-            Materialization::Partial(v) | Materialization::Path(_, v) => Some(v),
+            Materialization::Partial(v) | Materialization::Path(_, v) if !v.json_root() => Some(v),
             _ => None,
         }
     }
@@ -256,10 +257,12 @@ impl BaseScan {
                 physical = DataType::Utf8View;
             }
             let mut key = keys[index].clone();
-            if !matches!(
-                materialization,
-                Materialization::Path(..) | Materialization::Partial(_)
-            ) {
+            if matches!(&materialization,Materialization::Path(_,v) if v.json_root())
+                || !matches!(
+                    materialization,
+                    Materialization::Path(..) | Materialization::Partial(_)
+                )
+            {
                 key.target = physical.clone();
             }
             reads.push(FieldRead {
@@ -283,7 +286,9 @@ impl BaseScan {
         exact: Option<Exact>,
     ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
         #[cfg(test)]
-        if crate::query::dynamic::probe::reference(file.visibility.schema.identity()) {
+        if crate::query::dynamic::probe::reference(file.visibility.schema.identity())
+            || crate::query::dynamic::probe::force_residual(file.visibility.schema.identity())
+        {
             return Ok(None);
         }
         if rows.is_empty() || options.fetch == Some(0) {
@@ -304,6 +309,13 @@ impl BaseScan {
             .projection
             .with_inputs(&filter.inputs(), options.stored.fields().len());
         let slots = projection.slots_or_all(options.stored.fields().len());
+        // Complex overlaps use the streaming reducer, including predicate inputs.
+        if slots.iter().any(|s| {
+            matches!(s, ProjectionSlot::Virtual(_))
+                && patches::needs_document(&file.visibility, s, rows)
+        }) {
+            return Ok(None);
+        }
         let mut fields = options.output.fields().to_vec();
         for slot in &slots[output_slots.len()..] {
             fields.push(match slot {
@@ -480,13 +492,15 @@ impl BaseScan {
     }
 }
 
+type PatchKey = (u64, Option<CanonicalPath>);
+
 /// A cursor owns only the current block's leases and the file-scoped input state.
 struct Cursor {
     phases: [load::PhasePlan; 2],
     clean_block: bool,
     excluded: Vec<bool>,
     resolved: Vec<Option<FieldRead>>,
-    sparse_blocks: std::collections::BTreeMap<u64, Arc<super::columns::SparseInput>>,
+    sparse_blocks: std::collections::BTreeMap<PatchKey, Arc<super::columns::SparseInput>>,
     file: FileScan,
     input: Arc<OnceCell<vortex::file::VortexFile>>,
     cache: Arc<ColumnCache>,
@@ -549,10 +563,10 @@ impl Cursor {
                     .get()
                     .ok_or_else(|| failure::corrupt("unloaded sparse projection"))?,
             )
-        } else if self.resolved[i].is_some() {
+        } else if self.resolved[i].is_some() || !self.file.visibility.patched(slot) {
             None
         } else {
-            self.sparse_blocks.get(&self.reads[i].key.field)
+            self.sparse_blocks.get(&self.patch_key(i))
         };
         let persisted = if let Some(sparse) = sparse {
             #[cfg(test)]
@@ -677,10 +691,11 @@ impl BaseScan {
         cursor.clean_block = patches
             .legacy(crate::format::LegacyPatch::Dynamic)
             .is_none()
-            && !cursor
-                .reads
-                .iter()
-                .any(|read| patches.block(read.key.field, block as u64).is_some());
+            && !cursor.reads.iter().any(|read| {
+                patches
+                    .packs()
+                    .any(|p| p.field() == read.key.field && p.span(block as u64).is_some())
+            });
         let mut ready = vec![None; cursor.reads.len()];
         self.phase(cursor, &mut ready, ColumnPhase::Predicate)
             .await?;

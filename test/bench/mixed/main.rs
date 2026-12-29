@@ -16,8 +16,7 @@ use std::time::{Duration, Instant};
 
 use datafusion::common::ScalarValue;
 use kivodb::api::{
-    Delete, EngineError, IndexTracker, Put, QueryRequest, Reader, RecordCursor, Update, Visibility,
-    Writer,
+    Delete, EngineError, IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility, Writer,
 };
 use kivodb::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec};
 use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig};
@@ -181,6 +180,9 @@ async fn run(settings: Settings) -> Result<()> {
     }
     .await;
     report["status"] = json!(if outcome.is_ok() { "pass" } else { "fail" });
+    if generator.workload.update_path.is_some() {
+        report["probe_history"] = json!("dynamic-focus-path/1");
+    }
     if report.get("checks").is_none() {
         report["checks"] = json!({
             "status": if generator.workload.checks.is_empty()
@@ -441,7 +443,17 @@ impl Run<'_> {
                 } else {
                     None
                 };
-                let check_error = probe_error.or(drain_error);
+                let mut check_error = probe_error.or(drain_error);
+                if check_error.is_none() && generator.workload.update_path.is_some() {
+                    check_error = tokio::time::timeout(
+                        Duration::from_secs(settings.drain_seconds),
+                        generator.verify_installed_paths(&self.table, &settings.policies),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())
+                    .and_then(|res| res.map_err(|err| err.to_string()))
+                    .err();
+                }
                 report["checks"] = json!({
                     "round_id": plan.round_id,
                     "status": if check_error.is_none() { "pass" } else { "fail" },
@@ -491,23 +503,19 @@ async fn verify(table: &WriteTable, generator: &Generator, policies: &[Policy]) 
             timeout: None,
         })
         .await?;
-    if !generator.workload.update_columns.is_empty() {
-        table
-            .update(Update::new(generator.batch(
-                &[-1, -2, -3],
-                Mutation::Update,
-                SchemaPhase::Evolved,
-            )?))
-            .await?;
+    let op = if generator.workload.update_columns.is_empty()
+        && generator.workload.update_path.is_none()
+    {
+        Mutation::Correct
     } else {
-        table
-            .put(Put::new(generator.batch(
-                &[-1, -2, -3],
-                Mutation::Correct,
-                SchemaPhase::Evolved,
-            )?))
-            .await?;
-    }
+        Mutation::Update
+    };
+    generator
+        .prepare(&[-1, -2, -3], op, SchemaPhase::Evolved)?
+        .submit(table, None)
+        .await?
+        .wait()
+        .await?;
     let last = table
         .delete(Delete {
             keys: generator.batch(&[-3], Mutation::Delete, SchemaPhase::Evolved)?,
@@ -516,6 +524,11 @@ async fn verify(table: &WriteTable, generator: &Generator, policies: &[Policy]) 
         .await?;
     let mut modes = policies.to_vec();
     modes.sort_by_key(|policy| if *policy == Policy::RealTime { 0 } else { 1 });
+    if generator.workload.update_path.is_some() {
+        generator
+            .verify_path(table, &modes, last.commit_point())
+            .await?;
+    }
     for policy in modes {
         if policy != Policy::RealTime {
             table.await_indexed(last.commit_point()).await?;

@@ -246,6 +246,7 @@ fn raw_store(def: &TableDef, inputs: Vec<Put>) -> runs::RunStore {
             csn,
             schema_version: def.schema_version(),
             body: crate::wal::CommitBody::Data {
+                path_effect: None,
                 effect_digest: None,
                 operation_id: format!("op-{csn}"),
                 request_digest: digest,
@@ -403,6 +404,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
             csn: 3,
             schema_version: 1,
             body: crate::wal::CommitBody::Data {
+                path_effect: None,
                 operation_id: "delete".into(),
                 effect_digest: None,
                 request_digest: [0; 32],

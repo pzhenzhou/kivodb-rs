@@ -29,6 +29,7 @@ use crate::storage::{VARIANT_EXTENSION, variant_field};
 
 pub(in crate::query) mod extract;
 pub(in crate::query) mod filter;
+mod json;
 mod lineage;
 #[cfg(test)]
 pub(crate) mod probe;

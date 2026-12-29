@@ -100,6 +100,7 @@ async fn delete(table: &WriteTable, model: &mut BTreeMap<i64, i64>, keys: &[i64]
         csn,
         schema_version: definition.schema_version(),
         body: CommitBody::Data {
+            path_effect: None,
             effect_digest: None,
             operation_id: format!("delete-{csn}"),
             request_digest: [0; 32],
@@ -533,6 +534,7 @@ async fn compound_primary_model(kind: MutationKind) {
                     csn,
                     schema_version: definition.schema_version(),
                     body: CommitBody::Data {
+                        path_effect: None,
                         effect_digest: None,
                         operation_id: format!("delete-{csn}"),
                         request_digest: [0; 32],

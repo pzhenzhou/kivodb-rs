@@ -626,6 +626,15 @@ impl AsRef<Visible> for VisibleSelection {
 }
 
 impl FileVisibility {
+    pub(in crate::query) fn path_patched(&self, field: u64, names: &[String]) -> bool {
+        let path = crate::domain::path::CanonicalPath::new(names.to_vec(), 64).ok();
+        let refs = self.file.patches();
+        self.updates.affects(&self.container, field, path.as_ref())
+            || refs
+                .packs()
+                .any(|p| p.field() == field && refs.depends(p, path.as_ref()))
+    }
+
     pub(in crate::query) fn field_patched(&self, field: crate::common::schema::FieldId) -> bool {
         self.updates.touches(&self.container, field)
             || self.file.patches().has_blocks(field)

@@ -72,6 +72,7 @@ impl DataInput {
                 | DataType::Int16
                 | DataType::Int32
                 | DataType::Int64
+                | DataType::UInt8
                 | DataType::UInt16
                 | DataType::UInt32
                 | DataType::UInt64
@@ -186,6 +187,7 @@ pub(super) async fn encode_into<W: vortex::io::VortexWrite>(
     encode_bounded(session, batch.clone(), batch.schema(), output, 64 << 20).await
 }
 
+#[cfg(test)]
 /// Write `batch` as one data file. `output` enforces the file byte cap; this
 /// function checks the written footer against `footer_bytes`.
 pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
@@ -194,6 +196,16 @@ pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
     logical: arrow_schema::SchemaRef,
     output: &mut W,
     footer_bytes: u64,
+) -> Result<WriteSummary, StorageError> {
+    encode_layout(session, batch, logical, output, footer_bytes, false).await
+}
+pub(super) async fn encode_layout<W: vortex::io::VortexWrite>(
+    session: &VortexSession,
+    batch: RecordBatch,
+    logical: arrow_schema::SchemaRef,
+    output: &mut W,
+    footer_bytes: u64,
+    light: bool,
 ) -> Result<WriteSummary, StorageError> {
     DataInput::inspect(&batch)?;
     let schema = batch.schema();
@@ -218,7 +230,15 @@ pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
             "kivodb.arrow-schema/1",
             vortex::buffer::ByteBuffer::from(metadata),
         )
-        .with_strategy(write_strategy(session, array.len()))
+        .with_strategy(if light {
+            let child = Arc::new(CollectStrategy::new(FlatLayoutStrategy::default()));
+            Arc::new(ChecksumStrategy::new(Arc::new(TableStrategy::new(
+                child.clone(),
+                child,
+            ))))
+        } else {
+            write_strategy(session, array.len())
+        })
         .write(&mut draining, array.to_array_stream())
         .await;
     // Every sink failure is deferred until Vortex has awaited its layout task.

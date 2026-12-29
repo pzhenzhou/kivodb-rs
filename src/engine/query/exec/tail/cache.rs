@@ -203,6 +203,22 @@ impl SealedRead<'_> {
         rows: &Rows,
     ) -> Result<(ArrayRef, u64), EngineError> {
         let needed = rows.count();
+        let roots = self.snapshot.view().roots().updates();
+        let id = self.snapshot.view().schema().fields()[spec.source_index].id;
+        let path = spec.member_path();
+        if spec.json_root()
+            || self.block.spans.iter().any(|s| {
+                let c = Container::Tail(s.csn);
+                roots.has_members(&c, id)
+                    && path
+                        .as_ref()
+                        .is_none_or(|p| roots.needs_root(&c, id, p, &(0..u64::MAX)))
+            })
+        {
+            let source = self.column(spec.source_index)?;
+            let selected = source.select(rows, self.mem, true)?;
+            return Ok((self.mem.extract(&selected, spec)?, needed as u64));
+        }
         let mut extracted_rows = 0;
         let slot = self.slot(
             spec.source_index,
@@ -266,6 +282,24 @@ impl SealedRead<'_> {
                         i,
                         i + 1,
                     ) as usize)
+                });
+            let bytes = updates
+                .member_rows(&container, field)
+                .filter(|(row, p, _, _)| {
+                    Some(*p) == path.as_ref()
+                        && (span.source_start..span.source_start + u64::from(span.len))
+                            .contains(row)
+                        && span_rows.contains((*row - span.source_start) as usize)
+                })
+                .fold(bytes, |size, (_, _, cell, _)| {
+                    let payload = cell.value.as_ref().map_or(0, |(a, i)| {
+                        crate::storage::analytics::ceiling::contribution(
+                            a,
+                            *i as usize,
+                            *i as usize + 1,
+                        ) as usize
+                    });
+                    size.saturating_add(64).saturating_add(payload)
                 });
             staging.scratch(stage_memory::allocation(bytes, &part))?;
             let (result, count) = extract::overlay_virtual(

@@ -21,6 +21,8 @@ use crate::storage::analytics::{
 /// [`Candidate`]; the snapshot that produced it stays valid.
 #[derive(Clone, Debug)]
 pub struct Tree {
+    /// An occupied key aborts this insert-only build with the given corruption reason.
+    pub(crate) unique_insert: Option<&'static str>,
     pub(crate) protection: Option<Arc<Output>>,
     pub(crate) work_limit: Option<Arc<WorkLimit>>,
     pub(super) binding: PageSchema,
@@ -58,6 +60,7 @@ impl Tree {
         Ok(Self {
             binding,
             root: None,
+            unique_insert: None,
             next_id: 0,
             work_limit: None,
             protection: None,
@@ -301,7 +304,15 @@ impl Tree {
                 )?;
             }
         }
+        if self.unique_insert.is_some()
+            && mutations
+                .iter()
+                .any(|m| m.expected != Expectation::Absent || m.value.is_none())
+        {
+            return Err(FormatError::Corruption("invalid unique insertion").into());
+        }
         let mut build = Builder {
+            unique_insert: self.unique_insert,
             reservation,
             binding: self.binding.clone(),
             next_id: self.next_id,
@@ -317,7 +328,9 @@ impl Tree {
         };
         let mismatch_bytes = mutations
             .iter()
-            .filter(|mutation| mutation.expected != Expectation::Unchecked)
+            .filter(|mutation| {
+                self.unique_insert.is_none() && mutation.expected != Expectation::Unchecked
+            })
             .try_fold(0u64, |sum, mutation| {
                 sum.checked_add(mutation.key.len() as u64 + 64)
             })
@@ -330,7 +343,12 @@ impl Tree {
             Some(root) => build.update(&root, level, None, None, mutations, true)?,
             None => {
                 level = 0;
-                match merge_leaf(Vec::new(), mutations, &mut build.mismatches) {
+                match merge_leaf(
+                    Vec::new(),
+                    mutations,
+                    &mut build.mismatches,
+                    self.unique_insert,
+                )? {
                     Some(entries) => build.split(0, Contents::Leaf(entries), true)?,
                     None => vec![],
                 }

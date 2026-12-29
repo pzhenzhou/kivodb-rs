@@ -145,8 +145,29 @@ impl KivoTable {
     pub(in crate::query) fn bind_dynamic_plan(
         &self,
         plan: LogicalPlan,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        state: &datafusion::execution::SessionState,
+        #[cfg(test)] history: &crate::common::identity::TableHistory,
     ) -> DataFusionResult<LogicalPlan> {
-        let (plan, dynamic_plan) = dynamic_extract::rewrite_plan(plan, &self.schema)?;
+        let (plan, dynamic_plan) = dynamic_extract::rewrite_plan(
+            plan,
+            &self.schema,
+            pool,
+            &|filter| {
+                let input = filter.input.schema();
+                state
+                    .create_physical_expr(filter.predicate.clone(), input)
+                    .is_ok_and(|expr| {
+                        crate::query::source::predicate::exact(
+                            &expr,
+                            input.as_arrow(),
+                            self.schema.fields().len(),
+                        )
+                    })
+            },
+            #[cfg(test)]
+            history,
+        )?;
         if let Some(dynamic_plan) = dynamic_plan {
             self.dynamic_plan
                 .set(dynamic_plan)
@@ -491,5 +512,105 @@ impl datafusion::physical_plan::streaming::PartitionStream for BudgetPartition {
                 futures_util::stream::once(async { Err(error) }),
             ),
         )
+    }
+}
+
+#[tokio::test]
+async fn m9_json_root_plan() {
+    use arrow_array::RecordBatch;
+    use arrow_schema::{DataType, Schema};
+    use datafusion::prelude::SessionContext;
+    let session = SessionContext::new();
+    for udf in crate::query::dynamic::functions() {
+        session.register_udf(udf);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        arrow_schema::Field::new("id", DataType::Int64, false),
+        arrow_schema::Field::new("event_name", DataType::Utf8, false),
+        arrow_schema::Field::new(
+            "ts",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        crate::storage::variant_field("value", true),
+    ]));
+    session
+        .register_batch("events", RecordBatch::new_empty(schema.clone()))
+        .unwrap();
+    for (expression, suffix, hoist) in [
+        ("variant_to_json(value) as doc", "", true),
+        (
+            "event_name, count(*) as events, sum(octet_length(variant_to_json(value))) as document_bytes",
+            "where ts >= $1 and ts < $2 and event_name <> 'probe' group by event_name order by event_name limit 4",
+            true,
+        ),
+        ("sum(octet_length(variant_to_json(value))) as n", "", true),
+        (
+            "id, count(*), sum(octet_length(variant_to_json(value))) as n",
+            "where id >= 17 and id < 27 group by id order by id limit 4",
+            true,
+        ),
+        (
+            "id, variant_to_json(value) as doc",
+            "where id >= 17 and id < 27 order by id limit 5",
+            true,
+        ),
+        (
+            "lower(variant_to_json(value))",
+            "where id > 0 limit 3",
+            true,
+        ),
+        (
+            "variant_to_json(value)",
+            "where variant_to_json(value) <> 'null'",
+            false,
+        ),
+        ("variant_to_json(value)", "where id / 0 > 1", false),
+        ("coalesce('ok', variant_to_json(value))", "", false),
+        ("value is null", "", false),
+        (
+            "case when value is null then null else variant_to_json(value) end",
+            "",
+            false,
+        ),
+        ("value, variant_to_json(value)", "", false),
+    ] {
+        let frame = session
+            .sql(&format!("select {expression} from events {suffix}"))
+            .await
+            .unwrap();
+        let plan = if suffix.contains("$1") {
+            let timestamp = |t| {
+                datafusion::common::ScalarValue::TimestampMicrosecond(Some(t), Some("UTC".into()))
+            };
+            frame
+                .with_param_values(vec![timestamp(1), timestamp(9)])
+                .unwrap()
+        } else {
+            frame
+        }
+        .into_unoptimized_plan();
+        let old = plan.schema().clone();
+        let provider = KivoTable::unbound(schema.clone());
+        let new = provider
+            .bind_dynamic_plan(
+                plan,
+                &session.runtime_env().memory_pool,
+                &session.state(),
+                &crate::common::identity::TableHistory {
+                    table_id: "events".into(),
+                    history_id: "json-plan".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(new.schema(), &old);
+        assert_eq!(
+            provider
+                .dynamic_plan
+                .get()
+                .is_some_and(|s| s.columns().iter().any(|c| c.json_root())),
+            hoist,
+            "{expression} {suffix}"
+        );
     }
 }

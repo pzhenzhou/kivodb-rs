@@ -52,6 +52,16 @@ impl Path {
         })
     }
 
+    pub(in crate::query) fn member(&self) -> Option<crate::domain::path::CanonicalPath> {
+        let mut keys = Vec::new();
+        let mut input = self.key.as_slice();
+        while !input.is_empty() {
+            let n = u16::from_le_bytes(input.split_off(..2)?.try_into().ok()?) as usize;
+            keys.push(std::str::from_utf8(input.split_off(..n)?).ok()?.to_owned());
+        }
+        crate::domain::path::CanonicalPath::new(keys, 64).ok()
+    }
+
     pub(in crate::query) fn complete(&self, snapshot: &Snapshot, file: &str) -> bool {
         bounds(snapshot, file, &self.key, self.kind).is_some()
     }

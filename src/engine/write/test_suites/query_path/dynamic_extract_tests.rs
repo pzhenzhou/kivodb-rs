@@ -1049,3 +1049,87 @@ async fn m9_persisted_sparse_assigned_document_masks_complete_shredded_paths_in_
     );
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_virtual_matches_reference_through_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::write::publication_tests::configured(&dir);
+    cfg.compaction.enabled = false;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.analytics_write.shred_max_fields = 8;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "json_virtual".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let values = (0..512)
+        .map(|i| Some(json!({"z":i,"x":"\\\"","float":1.5,"items":[i,null,{}]})))
+        .collect::<Vec<_>>();
+    let rev = put(&table, (0..512).collect(), encoded_json(&values)).await;
+    table.await_indexed(rev).await.unwrap();
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    for persisted in [false, true] {
+        if persisted {
+            checkpoint(&table).await;
+        }
+        for sql in [
+            "SELECT id,variant_to_json(value) AS doc FROM telemetry ORDER BY id",
+            "SELECT sum(octet_length(variant_to_json(value))) FROM telemetry",
+        ] {
+            trace.reference(true);
+            let expected = run(&table, sql).await.unwrap();
+            trace.unshred_calls();
+            trace.reference(false);
+            let actual = run(&table, sql).await.unwrap();
+            assert_eq!(rows_matrix(&actual), rows_matrix(&expected));
+            assert_eq!(trace.unshred_calls(), 0);
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_json_root_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::write::publication_tests::configured(&dir);
+    cfg.compaction.enabled = false;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.analytics_write.shred_max_fields = 8;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "json_filtered".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let values = (0..512)
+        .map(|i| Some(json!({"k":i,"nested":{"f":1.5},"a":[i,null]})))
+        .collect::<Vec<_>>();
+    let rev = put(&table, (0..512).collect(), encoded_json(&values)).await;
+    table.await_indexed(rev).await.unwrap();
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    for route in ["tail", "base", "stream"] {
+        if route == "base" {
+            checkpoint(&table).await;
+        }
+        for sql in [
+            "SELECT id, count(*) AS events, sum(octet_length(variant_to_json(value))) AS bytes FROM telemetry WHERE id >= 17 AND id < 27 GROUP BY id ORDER BY id LIMIT 4",
+            "SELECT id, variant_to_json(value) AS doc FROM telemetry WHERE id >= 17 AND id < 27 ORDER BY id LIMIT 5",
+        ] {
+            trace.reference(true);
+            let expected = run(&table, sql).await.unwrap();
+            trace.unshred_calls();
+            trace.reference(false);
+            trace.force_residual(route == "stream");
+            let actual = run(&table, sql).await.unwrap();
+            assert_eq!(
+                rows_matrix(&actual),
+                rows_matrix(&expected),
+                "{route} {sql}"
+            );
+            assert_eq!(trace.unshred_calls(), 0, "{route} {sql}");
+            let (rendered, residual) = trace.json_rows();
+            assert_eq!(rendered, 10, "{route} {sql}");
+            if route == "stream" {
+                assert_eq!(residual, 10, "{sql}");
+            }
+        }
+    }
+    db.close().await.unwrap();
+}

@@ -47,6 +47,7 @@ pub(in crate::wal) fn fixtures() -> Vec<CommitRecord> {
             csn: 1,
             schema_version: 1,
             body: CommitBody::Data {
+                path_effect: None,
                 operation_id: "op-1".into(),
                 effect_digest: None,
                 request_digest: [42; 32],
@@ -91,6 +92,7 @@ pub(in crate::wal) fn result_only(csn: CommitSeq, schema_version: u64) -> Commit
         csn,
         schema_version,
         body: CommitBody::Data {
+            path_effect: None,
             effect_digest: None,
             operation_id: format!("op-{csn}"),
             request_digest: [255; 32],

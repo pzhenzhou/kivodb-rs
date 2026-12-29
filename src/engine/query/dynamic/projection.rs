@@ -52,6 +52,9 @@ impl Paths {
     ) -> Option<Expression> {
         let mut paths = Self::default();
         for spec in specs {
+            if spec.json_root() {
+                return None;
+            }
             if spec.field_names.is_empty() {
                 continue;
             }

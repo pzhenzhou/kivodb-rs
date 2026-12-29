@@ -116,6 +116,7 @@ fn delete(definition: &TableDef, csn: CommitSeq, keys: Vec<EncodedKey>) -> Commi
         csn,
         schema_version: definition.schema_version(),
         body: CommitBody::Data {
+            path_effect: None,
             effect_digest: None,
             operation_id: format!("delete-{csn}"),
             request_digest: [0; 32],
@@ -253,6 +254,7 @@ fn put_record(
         csn,
         schema_version: definition.schema_version(),
         body: CommitBody::Data {
+            path_effect: None,
             effect_digest: None,
             operation_id: format!("put-{csn}"),
             request_digest,

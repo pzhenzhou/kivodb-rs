@@ -9,6 +9,7 @@ use parquet_variant::{Variant, VariantMetadata};
 
 use super::{StorageError, bound, invalid};
 use crate::common::config::StorageLimits;
+use crate::domain::path::Shape;
 
 pub(crate) const EXTENSION: &str = "arrow.parquet.variant";
 
@@ -179,6 +180,7 @@ pub(super) struct Inspected<'m, 'v> {
     pub(super) value: Variant<'m, 'v>,
     pub(super) metadata: VariantMetadata<'m>,
     pub(super) nodes: usize,
+    pub(super) shape: Shape,
     pub(super) ordered_name_bytes: Option<usize>,
 }
 
@@ -219,14 +221,15 @@ pub(super) fn inspect_value<'m, 'v>(
     // Upstream's fallible constructor recursively validates values. Bound its
     // recursion and work first, since it has no public shallow fallible cursor.
     // Only framing is inspected here; upstream owns scalar/dictionary semantics.
-    let mut nodes = 0;
-    if preflight(value, &metadata, 0, &mut nodes, limits)? != value.len() {
+    let mut shape = Shape([0, 0, count as u64, name_bytes as u64, 0, 0]);
+    if preflight(value, &metadata, 0, &mut shape, limits)? != value.len() {
         return Err(invalid("trailing Variant value bytes"));
     }
     Ok(Inspected {
         value: Variant::try_new_with_metadata(metadata.clone(), value).map_err(invalid)?,
         metadata,
-        nodes,
+        nodes: shape.0[0] as usize,
+        shape,
         ordered_name_bytes: ordered.then_some(name_bytes),
     })
 }
@@ -235,12 +238,14 @@ fn preflight(
     value: &[u8],
     metadata: &VariantMetadata<'_>,
     depth: usize,
-    nodes: &mut usize,
+    shape: &mut Shape,
     limits: &StorageLimits,
 ) -> Result<usize, StorageError> {
     bound("Variant depth", depth, limits.max_depth)?;
-    *nodes = nodes.saturating_add(1);
-    bound("Variant nodes", *nodes, limits.max_variant_nodes)?;
+    shape.0[0] += 1;
+    shape.0[1] = shape.0[1].max(depth as u64);
+    let nodes = shape.0[0] as usize;
+    bound("Variant nodes", nodes, limits.max_variant_nodes)?;
     let header = *value
         .first()
         .ok_or_else(|| invalid("empty Variant value"))?;
@@ -269,6 +274,8 @@ fn preflight(
         if size > value.len() {
             return Err(invalid("truncated Variant scalar"));
         }
+        shape.0[4] = shape.0[4].max(size.saturating_sub(5) as u64);
+        shape.0[5] += size as u64;
         return Ok(size);
     }
     if kind == 1 {
@@ -281,6 +288,8 @@ fn preflight(
         if size > value.len() {
             return Err(invalid("truncated Variant string"));
         }
+        shape.0[4] = shape.0[4].max((size - 1) as u64);
+        shape.0[5] += size as u64;
         return Ok(size);
     }
     let object = kind == 2;
@@ -339,7 +348,7 @@ fn preflight(
         let child = body
             .get(start..end)
             .ok_or_else(|| invalid("invalid Variant child offset"))?;
-        let size = preflight(child, metadata, depth + 1, nodes, limits)?;
+        let size = preflight(child, metadata, depth + 1, shape, limits)?;
         spans.push((start, start + size));
     }
     if object {

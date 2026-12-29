@@ -170,7 +170,7 @@ pub(super) fn plan(
 
 // Pad only the unaddressable suffix. Zero scalars and empty byte strings
 // avoid copying a large Variant or string once per unused row.
-fn padding(dtype: &arrow_schema::DataType, n: usize) -> Result<ArrayRef, EngineError> {
+pub(super) fn padding(dtype: &arrow_schema::DataType, n: usize) -> Result<ArrayRef, EngineError> {
     if let DataType::Struct(fields) = dtype {
         let arrays = fields
             .iter()
@@ -227,6 +227,7 @@ pub(super) fn pack_fields(fields: Fields) -> Result<(RecordBatch, Vec<Binding>),
             }
         }
         bindings.push(Binding {
+            stream: Default::default(),
             field,
             dense,
             rows,

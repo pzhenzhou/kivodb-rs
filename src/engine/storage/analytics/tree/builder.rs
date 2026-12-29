@@ -15,6 +15,7 @@ use crate::storage::analytics::{
 };
 
 pub(super) struct Builder<'a> {
+    pub(super) unique_insert: Option<&'static str>,
     pub(super) mismatches: Vec<Mismatch>,
     pub(super) reservation: Option<&'a mut NodeReservation>,
     pub(super) binding: PageSchema,
@@ -35,7 +36,8 @@ pub(super) fn merge_leaf(
     entries: Vec<LeafEntry>,
     mutations: &[Mutation],
     mismatches: &mut Vec<Mismatch>,
-) -> Option<Vec<LeafEntry>> {
+    unique_insert: Option<&'static str>,
+) -> Result<Option<Vec<LeafEntry>>, BuildError> {
     let mut out = Vec::with_capacity(entries.len() + mutations.len());
     let mut changed = false;
     let mut existing = entries.into_iter().peekable();
@@ -62,6 +64,9 @@ pub(super) fn merge_leaf(
             if matches {
                 value = mutation.value.as_ref();
             } else {
+                if let Some(reason) = unique_insert {
+                    return Err(FormatError::Corruption(reason).into());
+                }
                 mismatches.push(Mismatch { key: key.clone() });
             }
         }
@@ -75,7 +80,7 @@ pub(super) fn merge_leaf(
         start = last + 1;
     }
     out.extend(existing);
-    changed.then_some(out)
+    Ok(changed.then_some(out))
 }
 fn branch_key_bytes(e: &Branch) -> usize {
     e.lower.as_ref().map_or(0, Vec::len)
@@ -437,7 +442,9 @@ impl Builder<'_> {
                     && mutations.last().is_some_and(|m| {
                         m.value.is_some() && v.last().is_none_or(|e| m.key > e.key)
                     });
-                let Some(merged) = merge_leaf(v, mutations, &mut self.mismatches) else {
+                let Some(merged) =
+                    merge_leaf(v, mutations, &mut self.mismatches, self.unique_insert)?
+                else {
                     return Ok(vec![link.clone()]);
                 };
                 self.split(0, Contents::Leaf(merged), append)?

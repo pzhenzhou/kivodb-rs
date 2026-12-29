@@ -9,44 +9,57 @@ use crate::checkpoint::analytics::format_error;
 use crate::checkpoint::{bound, corrupt};
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
+use crate::format::SelectionPayload;
 use crate::format::page::LeafValue;
 use crate::format::records::{OriginalResult, RevisionRecord};
-use crate::index::base::DeletionRequest;
+use crate::format::row_selection::SelectionPage;
 use crate::object_store::control;
-use crate::resources::Retained;
+use crate::resources::Lease;
 use crate::storage::analytics;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::Mutation;
 use crate::storage::analytics::{
     FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot, references, row_selection,
 };
+use crate::write::readers::ObjectReader;
 
-impl<S: DataObjects> Ready<S> {
-    pub(super) async fn prior_deletions(
-        &self,
-        snapshot: &Arc<DirectorySnapshot>,
-        file: &FileState,
-        number: u64,
-        deadline: tokio::time::Instant,
-    ) -> Result<row_selection::RowSelection, EngineError> {
-        if matches!(file.deleted().mode(), SelectionMode::None) {
-            return row_selection::RowSelection::new(
-                row_selection::Domain::from_root(file.deleted()),
-                row_selection::Membership::None,
-            )
-            .map_err(format_error);
+/// One file's decoded selection stays charged through the last packed span.
+#[must_use]
+pub(super) struct SelectionPages {
+    pages: BTreeMap<u64, SelectionPage>,
+    _lease: Arc<Lease>,
+}
+
+impl SelectionPages {
+    pub(super) fn replace(&mut self, page: SelectionPage) {
+        self.pages.insert(page.number(), page);
+    }
+
+    pub(super) fn cardinality(&self, number: u64) -> u64 {
+        self.pages
+            .get(&number)
+            .map_or(0, SelectionPage::cardinality)
+    }
+
+    /// Borrow the validated payload without expanding a bitmap into ranges.
+    pub(super) fn page_mask(&self, number: u64) -> impl Fn(u64) -> bool + '_ {
+        let payload = self.pages.get(&number).map(SelectionPage::payload);
+        move |offset| match payload {
+            None => false,
+            Some(SelectionPayload::All) => true,
+            Some(SelectionPayload::Positions(items)) => {
+                items.binary_search(&(offset as u16)).is_ok()
+            }
+            Some(SelectionPayload::Ranges(items)) => {
+                let i = items.partition_point(|&(_, end)| u64::from(end) <= offset);
+                items
+                    .get(i)
+                    .is_some_and(|&(start, _)| u64::from(start) <= offset)
+            }
+            Some(SelectionPayload::Bitmap(bits)) => {
+                arrow_buffer::bit_util::get_bit(bits, offset as usize)
+            }
         }
-        let output_bytes = snapshot.format.limits().selection_page.decoded;
-        self.deletions
-            .page(DeletionRequest {
-                snapshot: snapshot.clone(),
-                file: file.clone(),
-                number,
-                output_bytes,
-                deadline,
-                lease: Retained::from_arc(self.decode_lease(output_bytes)?),
-            })
-            .await
     }
 }
 
@@ -176,7 +189,13 @@ impl<S: DataObjects + 'static> Ready<S> {
         let mode = if positions.len() as u64 == rows {
             SelectionMode::All
         } else {
-            let mut changes = BTreeMap::new();
+            let mut selection_pages = self
+                .selection_pages(
+                    state.deadline,
+                    &file,
+                    self.decode_lease(snapshot.format.limits().zonemap.decoded)?,
+                )
+                .await?;
             for number in 0..rows.div_ceil(65536) {
                 let Some(page) = row_selection::SelectionPage::from_selection(
                     &selection,
@@ -187,9 +206,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                 else {
                     continue;
                 };
-                changes.insert(number, page);
+                selection_pages.replace(page);
             }
-            let (object, _) = self.selection_object(state, &file, changes).await?;
+            let (object, _) = self
+                .selection_object(state, &file, &selection_pages)
+                .await?;
             SelectionMode::Flat(object)
         };
         let root = SelectionRoot::new(
@@ -210,81 +231,113 @@ impl<S: DataObjects + 'static> Ready<S> {
         .map_err(format_error)
     }
 
-    /// Read the previous immutable object once, replace changed pages, then
-    /// publish one new object. The caller keeps the workspace lease until upload.
+    pub(super) async fn selection_pages(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        file: &FileState,
+        lease: Arc<Lease>,
+    ) -> Result<SelectionPages, EngineError> {
+        let format = self
+            .view
+            .history_format()
+            .ok_or_else(|| corrupt("format"))?;
+        let limits = format.limits();
+
+        let pages = match file.deleted().mode() {
+            SelectionMode::None => BTreeMap::new(),
+            SelectionMode::Flat(object) => {
+                // Match the uncached deletion reader's per-request limits.
+                let mut caps = limits.zonemap;
+                caps.decoded = caps.decoded.min(limits.selection_page.decoded);
+                let reader = ObjectReader {
+                    objects: self.writer.objects(),
+                    schema: self.view.schema().clone(),
+                    format: format.clone(),
+                    selection_cache: None,
+                };
+                let bytes = reader
+                    .object(
+                        object,
+                        caps.encoded.min(limits.selection_page.decoded),
+                        deadline.ok_or_else(|| corrupt("selection deadline"))?,
+                    )
+                    .await?;
+                let pages = analytics::zonemap::selection::decode_authenticated(
+                    bytes,
+                    object,
+                    &row_selection::Domain::from_root(file.deleted()),
+                    limits.selection_page,
+                    caps,
+                )
+                .map_err(format_error)?;
+                if pages.values().map(SelectionPage::cardinality).sum::<u64>()
+                    != file.deleted().cardinality()
+                {
+                    return Err(corrupt("file deletion cardinality"));
+                }
+                pages
+            }
+            SelectionMode::All => return Err(corrupt("unexpected selection format")),
+        };
+        Ok(SelectionPages {
+            pages,
+            _lease: lease,
+        })
+    }
+
     pub(super) async fn selection_object(
         &self,
         state: &mut FreezeState,
         file: &FileState,
-        changes: BTreeMap<u64, row_selection::SelectionPage>,
+        selection: &SelectionPages,
     ) -> Result<(Arc<ObjectRef>, u64), EngineError> {
-        let limits = self
+        let (bytes, cardinality) = self.selection_bytes(selection)?;
+        let caps = self
             .view
             .history_format()
             .ok_or_else(|| corrupt("format"))?
-            .limits();
-        let _lease = self.decode_lease(limits.zonemap.decoded)?;
-        let mut pages = match file.deleted().mode() {
-            SelectionMode::None => BTreeMap::new(),
-            SelectionMode::Flat(object) => {
-                let bytes = self
-                    .writer
-                    .read_metadata_before(
-                        object_identity(object)?,
-                        limits.zonemap.encoded as usize,
-                        state
-                            .deadline
-                            .ok_or_else(|| corrupt("selection deadline"))?,
-                    )
-                    .await?;
-                let (table, history, id, rows) = file.deleted().domain();
-                let domain = row_selection::Domain::new(
-                    table.into(),
-                    history.into(),
-                    row_selection::DomainKind::File(id.into()),
-                    rows,
-                )
-                .map_err(format_error)?;
-                let pages = analytics::zonemap::selection::decode(
-                    bytes::Bytes::copy_from_slice(bytes.bytes().as_slice()),
-                    object,
-                    &domain,
-                    limits.selection_page,
-                    limits.zonemap,
-                )
-                .map_err(format_error)?;
-                if pages.values().map(|page| page.cardinality()).sum::<u64>()
-                    != file.deleted().cardinality()
-                {
-                    return Err(corrupt("selection cardinality"));
-                }
-                pages
-            }
-            SelectionMode::All => {
-                return Err(corrupt("unexpected selection format"));
-            }
-        };
-        pages.extend(changes);
-        let cardinality = pages.values().map(|page| page.cardinality()).sum();
-        let bytes =
-            analytics::zonemap::selection::encode(&pages, limits.selection_page, limits.zonemap)
-                .map_err(format_error)?;
+            .limits()
+            .zonemap;
         let object = self
             .object(
                 state,
                 &format!("selection-{}", file.data().file_id()),
                 ObjectKind::Selection,
                 bytes,
-                limits.zonemap,
+                caps,
             )
             .await?;
         Ok((object, cardinality))
+    }
+
+    pub(super) fn selection_bytes(
+        &self,
+        selection: &SelectionPages,
+    ) -> Result<(Vec<u8>, u64), EngineError> {
+        let limits = self
+            .view
+            .history_format()
+            .ok_or_else(|| corrupt("format"))?
+            .limits();
+        let cardinality = selection
+            .pages
+            .values()
+            .map(SelectionPage::cardinality)
+            .sum();
+        let bytes = analytics::zonemap::selection::encode(
+            &selection.pages,
+            limits.selection_page,
+            limits.zonemap,
+        )
+        .map_err(format_error)?;
+        Ok((bytes, cardinality))
     }
 
     pub(super) async fn segment(
         &self,
         state: &mut FreezeState,
         records: &mut Vec<RevisionRecord>,
+        segments: &mut Vec<(String, Vec<RevisionRecord>)>,
         revisions: &mut Vec<Mutation>,
         operations: &mut Vec<Mutation>,
         mutation_bytes: &mut u64,
@@ -321,16 +374,29 @@ impl<S: DataObjects + 'static> Ready<S> {
                 })
                 .sum::<u64>();
             charge(mutation_bytes, extra_bytes, self.config.memory_bytes)?;
-            let reference = self
-                .object(
-                    state,
-                    &format!("results-{}", records[0].csn()),
-                    ObjectKind::Results,
-                    bytes,
-                    caps,
-                )
+            let name = format!("results-{}", records[0].csn());
+            self.issue_object(state, &name, ObjectKind::Results, bytes, caps)
                 .await?;
-            let children = records[..count]
+            segments.push((name, records.drain(..count).collect()));
+            if segments.len() >= self.metadata_width() {
+                self.finish_segments(state, segments, revisions, operations)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_segments(
+        &self,
+        state: &mut FreezeState,
+        segments: &mut Vec<(String, Vec<RevisionRecord>)>,
+        revisions: &mut Vec<Mutation>,
+        operations: &mut Vec<Mutation>,
+    ) -> Result<(), EngineError> {
+        state.finish_uploads().await?;
+        for (name, records) in segments.drain(..) {
+            let reference = state.receipt(&name)?;
+            let children = records
                 .iter()
                 .filter_map(|record| match record.body() {
                     OriginalResult::Schema { definition } => Some(references::identity(definition)),
@@ -339,10 +405,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .collect::<Result<Vec<_>, _>>()?;
             self.output
                 .confirmed(references::identity(&reference)?, children)?;
-            for (index, record) in records.drain(..count).enumerate() {
+            for (index, record) in records.into_iter().enumerate() {
                 if let OriginalResult::Data { operation_id, .. } = record.body() {
                     operations.push(Mutation {
-                        expected: Default::default(),
+                        expected: crate::storage::analytics::tree::Expectation::Absent,
                         key: operation_id.as_bytes().to_vec(),
                         value: Some(LeafValue::Operation {
                             segment: reference.clone(),
@@ -365,4 +431,49 @@ impl<S: DataObjects + 'static> Ready<S> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn selection_masks_match_page_membership_and_release_workspace() {
+    use row_selection::{Domain, DomainKind, Membership, RowSelection};
+
+    use crate::common::config::AnalyticsFormatLimits;
+    use crate::resources::{Claim, Ledger};
+
+    let limits = AnalyticsFormatLimits::correctness_profile();
+    let cap = limits.zonemap.decoded;
+    let ledger = Arc::new(Ledger::default());
+    let lease = ledger
+        .reserve(
+            &mut ledger.lock(),
+            vec![Claim::global("file metadata", cap, cap)],
+            "selection",
+        )
+        .unwrap();
+    let mut pages = SelectionPages {
+        pages: BTreeMap::new(),
+        _lease: Arc::new(lease),
+    };
+    let domain = Domain::new("t".into(), "h".into(), DomainKind::File("f".into()), 65536).unwrap();
+    assert!(!pages.page_mask(0)(0));
+    for membership in [
+        Membership::All,
+        Membership::Positions(Arc::new(vec![0, 17, 65535])),
+        Membership::Ranges(Arc::new(vec![(4, 2000), (3000, 65536)])),
+        Membership::Positions(Arc::new((0..65536).step_by(2).collect())),
+    ] {
+        let selection = RowSelection::new(domain.clone(), membership).unwrap();
+        pages.replace(
+            SelectionPage::from_selection(&selection, 0, limits.selection_page)
+                .unwrap()
+                .unwrap(),
+        );
+        let deleted = pages.page_mask(0);
+        for ordinal in 0..65536 {
+            assert_eq!(deleted(ordinal), selection.contains(ordinal).unwrap());
+        }
+    }
+    assert_eq!(ledger.used("file metadata"), cap);
+    drop(pages);
+    assert_eq!(ledger.used("file metadata"), 0);
 }

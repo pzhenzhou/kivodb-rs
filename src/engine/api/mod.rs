@@ -114,6 +114,27 @@ impl Delete {
     }
 }
 
+/// Atomic edits to one Dynamic field on existing primary keys.
+#[derive(Debug)]
+pub struct UpdatePaths {
+    pub keys: RecordBatch,
+    pub field: String,
+    pub edits: Vec<PathEdit>,
+    pub timeout: Option<Duration>,
+}
+
+/// Each path is a nonempty sequence of literal object keys. Arrays are atomic.
+#[derive(Debug)]
+pub enum PathEdit {
+    /// Create missing object ancestors. Reject outer SQL NULL values.
+    SetPath {
+        path: Vec<String>,
+        values: arrow_array::ArrayRef,
+    },
+    /// Remove the member if reachable. Keep empty parents.
+    UnsetPath { path: Vec<String> },
+}
+
 /// Full primary keys and the top-level columns to replace on existing rows.
 #[derive(Debug)]
 pub struct Update {
@@ -202,6 +223,20 @@ pub trait Writer: Send + Sync {
         input: Delete,
     ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
         async move { self.submit_delete(input).await?.wait().await }
+    }
+    /// Accept an atomic batch of Dynamic edits without waiting for credits.
+    fn try_submit_update_paths(&self, input: UpdatePaths) -> Result<PendingWrite, EngineError>;
+    /// Wait for credits and return the ticket for this request.
+    fn submit_update_paths(
+        &self,
+        input: UpdatePaths,
+    ) -> impl Future<Output = Result<PendingWrite, EngineError>> + Send;
+    /// Wait for the durable result of the member edits.
+    fn update_paths(
+        &self,
+        input: UpdatePaths,
+    ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
+        async move { self.submit_update_paths(input).await?.wait().await }
     }
     /// Accept one partial update synchronously without waiting for write credits.
     fn try_submit_update(&self, input: Update) -> Result<PendingWrite, EngineError>;

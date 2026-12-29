@@ -50,6 +50,11 @@ pub enum ScheduleError {
     #[error("directory build deadline expired")]
     Deadline,
 }
+#[derive(Default)]
+struct BuildProgress {
+    checked: usize,
+    capacity: bool,
+}
 impl From<FormatError> for ScheduleError {
     fn from(value: FormatError) -> Self {
         Self::Build(value.into())
@@ -250,14 +255,55 @@ impl Scheduler {
 
     async fn run(
         &self,
-        mut tree: Tree,
+        tree: Tree,
         mutations: Vec<Mutation>,
-        mut reservation: NodeReservation,
+        reservation: NodeReservation,
         deadline: Instant,
         cancellation: ReadCancellation,
     ) -> Result<Candidate, ScheduleError> {
+        let original = tree.unique_insert.map(|reason| (tree.clone(), reason));
+        let mut progress = BuildProgress::default();
+        let result = self
+            .apply_chunks(
+                tree,
+                &mutations,
+                reservation,
+                deadline,
+                &cancellation,
+                &mut progress,
+            )
+            .await;
+        // Private candidate and workspace are gone before checking the unproved suffix.
+        if progress.capacity
+            && let Some((base, reason)) = original
+            && matches!(result, Err(ScheduleError::Build(_)))
+        {
+            for chunk in mutations[progress.checked..].chunks(self.config.keys_per_chunk) {
+                let keys: Vec<_> = chunk.iter().map(|m| m.key.clone()).collect();
+                if self
+                    .lookup(&base, &keys, deadline, &cancellation)
+                    .await?
+                    .iter()
+                    .any(Option::is_some)
+                {
+                    return Err(FormatError::Corruption(reason).into());
+                }
+            }
+        }
+        result
+    }
+
+    async fn apply_chunks(
+        &self,
+        mut tree: Tree,
+        mutations: &[Mutation],
+        mut reservation: NodeReservation,
+        deadline: Instant,
+        cancellation: &ReadCancellation,
+        progress: &mut BuildProgress,
+    ) -> Result<Candidate, ScheduleError> {
         let config = &self.config;
-        self.check(deadline, &cancellation)?;
+        self.check(deadline, cancellation)?;
         tree = tree.with_reference_bound(self.reference);
         let workspace = self.workspace().await?;
         let mut mismatches = Vec::new();
@@ -275,7 +321,7 @@ impl Scheduler {
         loop {
             let mut end = (start + chunk_len).min(mutations.len());
             loop {
-                self.check(deadline, &cancellation)?;
+                self.check(deadline, cancellation)?;
                 let chunk = &mutations[start..end];
                 let needed = path_pages(&tree, mutation_keys(chunk), &pages)?.needed;
                 if !needed.is_empty() {
@@ -287,7 +333,7 @@ impl Scheduler {
                             &mut decoded,
                             workspace.clone(),
                             deadline,
-                            &cancellation,
+                            cancellation,
                         )
                         .await
                     {
@@ -328,9 +374,23 @@ impl Scheduler {
                     .ok_or(FormatError::ResourceExhausted("decoded page workspace"))?;
                 let result = tree.apply_reserved(chunk, &pages, budget, &mut reservation);
                 drop(cpu);
-                self.check(deadline, &cancellation)?;
+                if let Err(BuildError::Format(FormatError::Corruption(reason))) = &result
+                    && Some(*reason) == tree.unique_insert
+                {
+                    return Err(FormatError::Corruption(reason).into());
+                }
+                if matches!(
+                    result,
+                    Err(BuildError::Resource(
+                        EngineError::ResourceExhausted { .. } | EngineError::ReservationRejected(_)
+                    ))
+                ) {
+                    progress.capacity = true;
+                }
+                self.check(deadline, cancellation)?;
                 match result {
                     Ok(mut candidate) => {
+                        progress.checked = end;
                         for mismatch in candidate.mismatches.drain(..) {
                             mismatch_bytes =
                                 mismatch_bytes.saturating_add(mismatch.key.len() as u64 + 64);
@@ -348,6 +408,7 @@ impl Scheduler {
                             }
                         }
                         if replaced.len() as u64 * 512 > config.workspace_bytes {
+                            progress.capacity = true;
                             return Err(
                                 FormatError::ResourceExhausted("replaced page cursor").into()
                             );
@@ -367,7 +428,7 @@ impl Scheduler {
                                 &mut decoded,
                                 workspace.clone(),
                                 deadline,
-                                &cancellation,
+                                cancellation,
                             )
                             .await
                         {
@@ -417,6 +478,7 @@ impl Scheduler {
                             )?;
                             continue;
                         }
+                        progress.capacity = true;
                         return Err(FormatError::ResourceExhausted("decoded page workspace").into());
                     }
                     Err(error) => return Err(error.into()),

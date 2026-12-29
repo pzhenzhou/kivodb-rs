@@ -173,6 +173,9 @@ fn typed_path(
     {
         let path = spec.stats_path()?;
         let field = visibility.schema.fields().get(spec.source_index)?;
+        if visibility.path_patched(field.id, &spec.field_names) {
+            return None;
+        }
         return Some((
             path,
             extract::vortex_typed_expr(&format!("f_{}", field.id), &spec.field_names),
@@ -193,11 +196,16 @@ fn typed_path(
             .try_as_str()??,
     )
     .ok()?;
+    let mut names = Vec::new();
     for part in parts.iter() {
         let VariantPathElement::Field { name } = part else {
             return None;
         };
+        names.push(name.to_string());
         node = expr::get_item(name.as_ref(), expr::get_item("typed_value", node));
+    }
+    if visibility.path_patched(field.id, &names) {
+        return None;
     }
     Some((path, expr::get_item("typed_value", node)))
 }
