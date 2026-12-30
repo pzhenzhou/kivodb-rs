@@ -53,7 +53,12 @@ impl BaseScan {
                 .collect::<Vec<_>>();
             let fields = slots
                 .iter()
-                .map(|&i| (&cursor.reads[i], cursor.output.field(i).data_type()))
+                .map(|&i| {
+                    (
+                        &cursor.reads[i],
+                        cursor.reads[i].output_type(cursor.output.field(i).data_type()),
+                    )
+                })
                 .collect::<Vec<_>>();
             self.cache.observations().record_packed(ids.len());
             let arrays = self

@@ -8,7 +8,7 @@ pub(crate) use keys::ScalarEncoder;
 pub(crate) use keys::scalar_value;
 pub use keys::{BoundKeys, EncodedKey, KeyCodec, KeyError, PrimaryRow, RowKeys};
 pub use live::LivePage;
-pub(crate) use snapshot::update_segment::{Container, MemberPlan, UpdateSegment};
+pub(crate) use snapshot::update_segment::{Container, LeafPlan, MemberPlan, UpdateSegment};
 
 #[cfg(test)]
 mod tests;

@@ -23,6 +23,14 @@ pub(crate) use members::MemberPlan;
 use crate::domain::path::Stamp;
 const WINDOW: u64 = 8192;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeafPlan {
+    Clean,
+    Replacements,
+    Member,
+    Document,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Container {
     Base(FileKey),

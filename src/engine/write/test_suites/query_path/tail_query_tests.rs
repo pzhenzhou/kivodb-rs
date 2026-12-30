@@ -848,6 +848,33 @@ async fn sealed_tail_virtual_paths_overlay_only_replacements() {
         after.tail_dynamic_extract_rows - before.tail_dynamic_extract_rows,
         3
     );
+
+    // A different span has a member edit only. Both sibling paths
+    // must keep using their clean sealed values.
+    let token = table
+        .update_paths(crate::api::UpdatePaths {
+            keys: records(vec![10], vec![None]).project(&[0]).unwrap(),
+            field: "value".into(),
+            edits: vec![crate::api::PathEdit::SetPath {
+                path: vec!["a".into()],
+                values: Arc::new(Int64Array::from(vec![777])),
+            }],
+            timeout: None,
+        })
+        .await
+        .unwrap();
+    table.await_indexed(token.commit_point()).await.unwrap();
+    let reference = read(
+        &table,
+        indexed(&sql.replace("try_variant_get", "variant_get")),
+    )
+    .await;
+    let before = table.read_sample();
+    assert_eq!(read(&table, indexed(sql)).await, reference);
+    assert_eq!(
+        table.read_sample().tail_dynamic_extract_rows - before.tail_dynamic_extract_rows,
+        4
+    );
     db.close().await.unwrap();
 }
 

@@ -20,7 +20,7 @@ use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::CommitBody;
-use crate::index::Container;
+use crate::index::{Container, LeafPlan};
 use crate::query::cache::columns::{BorrowedColumn, PhysicalColumn};
 use crate::query::cache::store::{CacheKey as Key, CacheValue as Value, Store};
 use crate::query::cache::strings;
@@ -203,22 +203,37 @@ impl SealedRead<'_> {
         rows: &Rows,
     ) -> Result<(ArrayRef, u64), EngineError> {
         let needed = rows.count();
-        let roots = self.snapshot.view().roots().updates();
-        let id = self.snapshot.view().schema().fields()[spec.source_index].id;
+        let view = self.snapshot.view();
+        let updates = view.roots().updates();
+        let field = view.schema().fields()[spec.source_index].id;
         let path = spec.member_path();
+        let selected = |span: &RevisionSpan| rows.slice(span.start_row as usize, span.len as usize);
+        // At most one span per revision. Plans cannot escape this pinned view.
+        let mut slots = [LeafPlan::Clean; BLOCK_REVISIONS as usize];
+        let plans = slots
+            .get_mut(..self.block.spans.len())
+            .ok_or_else(|| failure::corrupt("sealed Tail span count"))?;
         if spec.json_root()
-            || self.block.spans.iter().any(|s| {
-                let c = Container::Tail(s.csn);
-                roots.has_members(&c, id)
-                    && path
-                        .as_ref()
-                        .is_none_or(|p| roots.needs_root(&c, id, p, &(0..u64::MAX)))
-            })
+            || self
+                .block
+                .spans
+                .iter()
+                .zip(plans.iter_mut())
+                .any(|(span, plan)| {
+                    if selected(span).count() != 0 {
+                        *plan = updates.leaf_plan(&Container::Tail(span.csn), field, path.as_ref());
+                    }
+                    *plan == LeafPlan::Document
+                })
         {
             let source = self.column(spec.source_index)?;
             let selected = source.select(rows, self.mem, true)?;
             return Ok((self.mem.extract(&selected, spec)?, needed as u64));
         }
+        // Only typed paths can reach the sealed field cache. JSON above
+        // is rendered on the final selection, including both filter stages.
+        debug_assert!(!spec.json_root());
+        let clean = plans.iter().all(|p| *p == LeafPlan::Clean);
         let mut extracted_rows = 0;
         let slot = self.slot(
             spec.source_index,
@@ -229,7 +244,7 @@ impl SealedRead<'_> {
             SealedColumn::Cached(hit)
         } else if needed < CACHE_FILL_MIN_ROWS
             && needed.saturating_mul(4) < self.block.rows
-            && !self.patched(spec.source_index)
+            && clean
         {
             let source = self.clean_column(spec.source_index)?;
             let _space = self.mem.reserve(rows.gather_bound(source.part())?)?;
@@ -242,19 +257,13 @@ impl SealedRead<'_> {
                 self.mem.extract(source.part(), spec)
             })?
         };
-        let view = self.snapshot.view();
-        let updates = view.roots().updates();
-        let field = view.schema().fields()[spec.source_index].id;
-        let selected = |span: &RevisionSpan| rows.slice(span.start_row as usize, span.len as usize);
-        if !self.block.spans.iter().any(|span| {
-            updates.touches(&Container::Tail(span.csn), field) && selected(span).count() != 0
-        }) {
+        if clean {
             return Ok((full.select(rows, self.mem, true)?, extracted_rows));
         }
 
         let staging = self.mem.window();
         let mut parts = Vec::with_capacity(self.block.spans.len());
-        for span in &self.block.spans {
+        for (span, &plan) in self.block.spans.iter().zip(plans.iter()) {
             let span_rows = selected(span);
             if span_rows.count() == 0 {
                 continue;
@@ -265,50 +274,57 @@ impl SealedRead<'_> {
             staging.scratch(span_rows.predicate_bound() + span_rows.gather_bound(&clean)?)?;
             let part = span_rows.gather(&clean, false)?;
             let container = Container::Tail(span.csn);
-            if !updates.touches(&container, field) {
+            if plan == LeafPlan::Clean {
                 parts.push(part);
                 continue;
             }
             // Charge the typed scatter and the replacement take before either runs.
-            let bytes = updates
-                .patched_rows(field, &container)
-                .filter(|(row, _, _)| {
-                    (span.source_start..span.source_start + u64::from(span.len)).contains(row)
-                        && span_rows.contains((*row - span.source_start) as usize)
-                })
-                .fold(stage_memory::value_bytes(&part)?, |size, (_, values, i)| {
-                    size.saturating_add(crate::storage::analytics::ceiling::contribution(
-                        values,
-                        i,
-                        i + 1,
-                    ) as usize)
-                });
-            let bytes = updates
-                .member_rows(&container, field)
-                .filter(|(row, p, _, _)| {
-                    Some(*p) == path.as_ref()
-                        && (span.source_start..span.source_start + u64::from(span.len))
-                            .contains(row)
-                        && span_rows.contains((*row - span.source_start) as usize)
-                })
-                .fold(bytes, |size, (_, _, cell, _)| {
-                    let payload = cell.value.as_ref().map_or(0, |(a, i)| {
-                        crate::storage::analytics::ceiling::contribution(
-                            a,
-                            *i as usize,
-                            *i as usize + 1,
-                        ) as usize
-                    });
-                    size.saturating_add(64).saturating_add(payload)
-                });
+            let bytes = if plan == LeafPlan::Replacements {
+                updates
+                    .patched_rows(field, &container)
+                    .filter(|(row, _, _)| {
+                        (span.source_start..span.source_start + u64::from(span.len)).contains(row)
+                            && span_rows.contains((*row - span.source_start) as usize)
+                    })
+                    .fold(stage_memory::value_bytes(&part)?, |size, (_, values, i)| {
+                        size.saturating_add(crate::storage::analytics::ceiling::contribution(
+                            values,
+                            i,
+                            i + 1,
+                        ) as usize)
+                    })
+            } else {
+                updates
+                    .member_rows(&container, field)
+                    .filter(|(row, p, _, _)| {
+                        Some(*p) == path.as_ref()
+                            && (span.source_start..span.source_start + u64::from(span.len))
+                                .contains(row)
+                            && span_rows.contains((*row - span.source_start) as usize)
+                    })
+                    .fold(
+                        stage_memory::value_bytes(&part)?,
+                        |size, (_, _, cell, _)| {
+                            let payload = cell.value.as_ref().map_or(0, |(a, i)| {
+                                crate::storage::analytics::ceiling::contribution(
+                                    a,
+                                    *i as usize,
+                                    *i as usize + 1,
+                                ) as usize
+                            });
+                            size.saturating_add(64).saturating_add(payload)
+                        },
+                    )
+            };
             staging.scratch(stage_memory::allocation(bytes, &part))?;
-            let (result, count) = extract::overlay_virtual(
+            let (result, count) = extract::overlay_leaf(
                 &updates,
                 field,
                 &container,
                 part,
                 span_rows.ordinals(span.source_start),
                 spec,
+                path.as_ref().filter(|_| plan == LeafPlan::Member),
             )?;
             extracted_rows += count as u64;
             parts.push(result);

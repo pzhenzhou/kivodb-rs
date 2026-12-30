@@ -126,7 +126,7 @@ impl ScanDescription {
             && let Some(filter) = &self.predicate
         {
             for part in utils::split_conjunction(filter) {
-                if predicate::exact(part, &self.relation, self.real_columns)
+                if predicate::exact(part, &self.relation, self.relation.fields().len())
                     && !exact.contains(part)
                 {
                     exact.push(part.clone());

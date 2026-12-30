@@ -4,8 +4,10 @@ use super::{
     Materialization, MemoryConsumer, ProjectionSlot, WINDOW, failure, materialize, storage,
     strings,
 };
+use crate::common::schema::LogicalType;
 use crate::format::{PatchPack, Selector};
 use crate::query::cache::columns::{ColumnFill, PhysicalColumn, SparseKey};
+use crate::query::registry::Registration;
 
 fn member_packs<'a>(
     file: &'a super::FileScan,
@@ -68,6 +70,7 @@ impl FieldRead {
     /// The clean expression still describes the file. Only the resolved key
     /// and the materialization used after a successful fill change.
     pub(super) fn resolve_path(&mut self, spec: &super::extract::VirtualDynamicColumn) {
+        debug_assert!(!spec.json_root());
         self.key.path.clone_from(&spec.field_names);
         self.key.target = match &spec.target_type {
             DataType::Utf8 => DataType::Utf8View,
@@ -75,6 +78,16 @@ impl FieldRead {
         };
         self.materialization = Materialization::Typed(spec.target_type.clone());
     }
+}
+
+pub(super) enum BlockLoad {
+    Acquire,
+    ReadyOnly,
+}
+
+fn physical_rows(file: &super::FileScan, block: u64) -> usize {
+    let origin = block * WINDOW as u64;
+    (file.visibility.file().data().row_count() - origin).min(WINDOW as u64) as usize
 }
 
 impl Cursor {
@@ -102,20 +115,30 @@ impl Cursor {
         self.resolved[i].as_ref().unwrap_or(&self.reads[i])
     }
 
-    pub(super) fn block_read(&mut self, i: usize) -> FieldRead {
+    pub(super) fn block_read(&mut self, i: usize, surviving: usize) -> (FieldRead, BlockLoad) {
         let mut read = self.reads[i].clone();
         let key = &mut read.key;
         if self.has_members(i) {
             let field = key.field;
             let path = self.slots[i].member_path();
             key.sparse = member_key(member_packs(&self.file, field, path.as_ref()), key.block);
-            if key.sparse.is_some() {
-                if let ProjectionSlot::Virtual(spec) = &self.slots[i] {
-                    read.resolve_path(spec);
-                }
-                self.resolved[i] = Some(read.clone());
+            if key.sparse.is_none() {
+                return (read, BlockLoad::Acquire);
             }
-            return read;
+            let load = match &self.slots[i] {
+                ProjectionSlot::Virtual(spec) if !spec.json_root() => {
+                    read.resolve_path(spec);
+                    BlockLoad::Acquire
+                }
+                _ if !self.predicate[i]
+                    && surviving.saturating_mul(4) < physical_rows(&self.file, key.block) =>
+                {
+                    BlockLoad::ReadyOnly
+                }
+                _ => BlockLoad::Acquire,
+            };
+            self.resolved[i] = Some(read.clone());
+            return (read, load);
         }
         let Some((pack, span)) = self
             .file
@@ -124,14 +147,14 @@ impl Cursor {
             .patches()
             .block(key.field, key.block)
         else {
-            return read;
+            return (read, BlockLoad::Acquire);
         };
         let source = pack.source().0;
         if pack.dense() {
             key.digest = *source.digest();
             key.length = source.length();
             key.block = span.start / WINDOW as u64;
-            return read;
+            return (read, BlockLoad::Acquire);
         }
         key.sparse = Some(Box::new(SparseKey {
             digest: *source.digest(),
@@ -144,7 +167,7 @@ impl Cursor {
             read.resolve_path(spec);
         }
         self.resolved[i] = Some(read.clone());
-        read
+        (read, BlockLoad::Acquire)
     }
 }
 
@@ -168,6 +191,18 @@ impl BaseScan {
         else {
             return Ok(());
         };
+        #[cfg(test)]
+        if members
+            && crate::query::dynamic::probe::refuse_patch(cursor.file.visibility.schema.identity())
+        {
+            crate::query::dynamic::probe::sparse_work(
+                cursor.file.visibility.schema.identity(),
+                "patch-refusal",
+            );
+            return Err(EngineError::ResourceExhausted {
+                resource: "query memory",
+            });
+        }
         let patch = if members {
             if let Some(path) = &entry.key().1 {
                 let pack = member_packs(&cursor.file, key.field, Some(path))
@@ -192,32 +227,36 @@ impl BaseScan {
         entry.insert(patch);
         Ok(())
     }
+}
 
-    pub(super) fn resolve_column(
+impl Cursor {
+    // Resolve only from this cursor's pinned physical inputs. BaseScan owns
+    // I/O and flight election, and supplies the query and cache budgets.
+    pub(super) async fn resolve_column(
         &self,
-        cursor: &Cursor,
+        registration: &Registration,
+        cache: &crate::query::cache::ReadCache,
         i: usize,
         owner: ColumnFill,
         clean: &BorrowedColumn,
         phase: ColumnPhase,
     ) -> Result<Option<BorrowedColumn>, EngineError> {
-        let source = &cursor.reads[i];
-        let patch = &cursor.sparse_blocks[&cursor.patch_key(i)];
+        let source = &self.reads[i];
+        let patch = &self.sparse_blocks[&self.patch_key(i)];
         let origin = source.key.block * WINDOW as u64;
-        let rows =
-            (cursor.file.visibility.file().data().row_count() - origin).min(WINDOW as u64) as usize;
+        let rows = physical_rows(&self.file, source.key.block);
         if clean.rows() != rows {
             return Err(failure::corrupt("sparse source row count"));
         }
-        let pool = self.reads.registration.memory();
+        let pool = registration.memory();
         let staging = MemoryConsumer::new("resolved block fill").register(pool);
-        let _timer = self.cache.column_fill(phase);
+        let _timer = cache.column_fill(phase);
         let mut result = PhysicalColumn::new(pool, &staging);
         let limit = owner.payload_limit();
         #[cfg(test)]
         {
             use crate::query::dynamic::probe;
-            let history = cursor.file.visibility.schema.identity();
+            let history = self.file.visibility.schema.identity();
             probe::sparse_work(
                 history,
                 match &source.materialization {
@@ -232,18 +271,43 @@ impl BaseScan {
             }
         }
         // Resolve the immutable physical root before selected JSON output.
-        let slot = match &cursor.slots[i] {
+        let slot = match &self.slots[i] {
             ProjectionSlot::Virtual(v) if v.json_root() => ProjectionSlot::Real(v.source_index),
             other => other.clone(),
         };
+        let root = matches!(
+            &slot,
+            ProjectionSlot::Real(index)
+                if matches!(self.file.visibility.schema.fields()[*index].logical_type, LogicalType::Dynamic)
+        );
         let mut start = 0;
+        if registration.is_cancelled() {
+            return Err(registration.stop_reason());
+        }
         while start < rows {
-            if self.reads.registration.is_cancelled() {
-                return Err(self.reads.registration.stop_reason());
-            }
-            let (index, _, end) = clean.locate(start);
-            let part = clean.part(index).clone();
+            let (index, offset, part_end) = clean.locate(start);
             let work = staging.new_empty();
+            let part = clean.part(index);
+            // Bound a read-runtime turn. A sliced Binary array can still
+            // retain its entire parent, which append would copy per piece.
+            let end = if root {
+                part_end.min(start + 256)
+            } else {
+                part_end
+            };
+            let part = if offset == 0 && end == part_end {
+                part.clone()
+            } else {
+                let slice = part.slice(offset, end - start);
+                let all = super::selection::Selection::new(
+                    arrow_buffer::BooleanBuffer::new_set(slice.len()),
+                    usize::MAX,
+                    &work,
+                )?;
+                work.try_grow(all.allocation_bound(&slice)?)
+                    .map_err(super::from_datafusion)?;
+                all.detached_selection(&slice)?
+            };
             let layout = match &source.materialization {
                 Materialization::Declared(field) | Materialization::Path(field, _)
                     if storage::shredding::is_shredded(field, part.data_type()) =>
@@ -254,7 +318,7 @@ impl BaseScan {
             };
             let base = match &slot {
                 ProjectionSlot::Virtual(_) => {
-                    materialize::all(part.clone(), &source.cached(), &work, &self.cache, phase)?
+                    materialize::all(part.clone(), &source.cached(), &work, cache, phase)?
                 }
                 ProjectionSlot::Real(_) => part.clone(),
             };
@@ -265,14 +329,45 @@ impl BaseScan {
                 ProjectionSlot::Real(_) => merged,
             };
             let array = strings::private_strings(merged)?;
-            if !self
-                .cache
-                .append_column(&mut result, &array, phase, limit)?
-            {
+            if !cache.append_column(&mut result, &array, phase, limit)? {
                 return Ok(None);
             }
+            if root {
+                crate::common::metrics::Pressure::RootRows.add((end - start) as u64);
+                #[cfg(test)]
+                crate::query::dynamic::probe::root_piece(
+                    self.file.visibility.schema.identity(),
+                    end - start,
+                )
+                .await;
+            }
             start = end;
+            if start < rows {
+                resume_resolution(registration).await?;
+            }
+        }
+        if registration.is_cancelled() {
+            return Err(registration.stop_reason());
         }
         owner.publish(result).map(Some)
     }
+}
+
+/// Keep the flight and its staging reservation on this task. Check
+/// cancellation after giving queued readers a turn, before more CPU work.
+async fn resume_resolution(registration: &Registration) -> Result<(), EngineError> {
+    tokio::task::yield_now().await;
+    if registration.is_cancelled() {
+        return Err(registration.stop_reason());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn m9_resolution_yields_before_next_piece() {
+    let registration = crate::query::tests::registration();
+    let (result, ()) =
+        tokio::join!(biased; resume_resolution(&registration), async {registration.cancel()});
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert_eq!(registration.memory().reserved(), 0);
 }

@@ -1788,11 +1788,8 @@ async fn path_input_binding_and_typed_projection() {
     db.close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m9_dirty_member_read_isolation() {
+async fn shredded_members() -> (tempfile::TempDir, Arc<Memory>, Database<Memory>, WriteTable) {
     use arrow_schema::{DataType, Field};
-
-    use crate::query::path_probe::Trace;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = configured(&dir);
     cfg.analytics_write.shred_max_fields = 8;
@@ -1846,6 +1843,14 @@ async fn m9_dirty_member_read_isolation() {
             .unwrap();
         checkpoint(&w).await;
     }
+    (dir, store, db, w)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_dirty_member_read_isolation() {
+    use crate::query::path_probe::Trace;
+    let (_dir, store, db, w) = shredded_members().await;
+    let id = w.identity().clone();
     let file = path_file(&w);
     assert_eq!(file.patches().objects().count(), 2);
     let sibling = file

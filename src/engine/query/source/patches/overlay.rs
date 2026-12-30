@@ -337,7 +337,7 @@ impl BaseScan {
                     return batch_filter(&first, predicate);
                 };
 
-                // The predicate sees final Fixed values, including persisted and live
+                // The predicate sees final real and virtual columns after persisted and live
                 // overlays. Select physical roots and their original row IDs together.
                 let mask = predicate_mask(predicate, &first).map_err(to_datafusion)?;
                 if mask.count_set_bits() == 0 {

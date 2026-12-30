@@ -410,6 +410,7 @@ impl WriteTable {
                 waiter.acquire().await?
             }
         };
+        let mut suffix_waited = false;
         let (accepted, receiver) = loop {
             let mut retired = {
                 let mut gate = self
@@ -441,6 +442,10 @@ impl WriteTable {
                     break (accepted, receiver);
                 }
             };
+            if !suffix_waited {
+                crate::common::metrics::Pressure::Suffix.add(1);
+                suffix_waited = true;
+            }
             // The write-credit lease bounds waiters. No table lock or
             // operation ID is held while accepted indexing drains.
             let remaining = effective_timeout.saturating_sub(started.elapsed());

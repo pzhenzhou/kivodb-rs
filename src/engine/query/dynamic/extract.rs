@@ -221,7 +221,7 @@ pub(in crate::query) fn rewrite_plan(
     plan: LogicalPlan,
     base_schema: &SchemaRef,
     pool: &Arc<dyn MemoryPool>,
-    can_filter: &dyn Fn(&Filter) -> bool,
+    can_filter: &impl Fn(Expr, &DFSchema, &DynamicPlan) -> bool,
     #[cfg(test)] history: &crate::common::identity::TableHistory,
 ) -> DataFusionResult<(LogicalPlan, Option<Arc<DynamicPlan>>)> {
     let dynamic_sources = base_schema;
@@ -245,12 +245,13 @@ pub(in crate::query) fn rewrite_plan(
     Ok((rewritten, Some(dynamic_plan)))
 }
 
-// Only hoist eager uses over one scan. Require the same total, real-column
-// predicates that Base and Tail can both finish before materialization.
+// Validate filters in the same coordinates used by the rewritten scan.
+// No JSON expression can be an input to its own selection.
 fn json_projection(
     plan: &LogicalPlan,
     schema: &SchemaRef,
-    can_filter: &dyn Fn(&Filter) -> bool,
+    paths: &DynamicPlan,
+    can_filter: &impl Fn(Expr, &DFSchema, &DynamicPlan) -> bool,
 ) -> DataFusionResult<bool> {
     let mut scans = 0;
     let mut eligible = true;
@@ -265,10 +266,27 @@ fn json_projection(
             }
             LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_) => true,
             LogicalPlan::Sort(_) | LogicalPlan::Limit(_) if !found => false,
-            LogicalPlan::Filter(filter)
-                if found && matches!(filter.input.as_ref(), LogicalPlan::TableScan(_)) =>
-            {
-                eligible &= can_filter(filter);
+            LogicalPlan::Filter(filter) if found => {
+                let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+                    eligible = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                };
+                if filter.predicate.exists(|expr| {
+                    Ok(expr.is_volatile_node()
+                        || matches!(expr, Expr::Case(_))
+                        || matches!(expr, Expr::ScalarFunction(f)
+                            if f.name() == "variant_get" || dynamic::view_transparent(&f.func)
+                                || expr.short_circuits()))
+                })? {
+                    eligible = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                let input = DFSchema::try_from_qualified_schema(
+                    scan.table_name.clone(),
+                    &paths.augmented_schema(schema),
+                )?;
+                let predicate = rewrite_expr(filter.predicate.clone(), &input, paths, schema)?;
+                eligible &= can_filter(predicate, &input, paths);
                 return Ok(TreeNodeRecursion::Continue);
             }
             _ => {
@@ -311,14 +329,13 @@ fn collect_plan_extractions(
     plan: &LogicalPlan,
     base_schema: &SchemaRef,
     dynamic_sources: &SchemaRef,
-    can_filter: &dyn Fn(&Filter) -> bool,
+    can_filter: &impl Fn(Expr, &DFSchema, &DynamicPlan) -> bool,
 ) -> DataFusionResult<DynamicPlan> {
     let mut existing_names: HashSet<String> = base_schema
         .fields()
         .iter()
         .map(|field| field.name().clone())
         .collect();
-    let json = json_projection(plan, base_schema, can_filter)?;
     let mut seen = HashSet::new();
     let mut columns = Vec::new();
 
@@ -329,9 +346,6 @@ fn collect_plan_extractions(
                     match_extraction(expr, dynamic_sources)
                 {
                     let operation = Operation::for_expr(expr);
-                    if operation == Operation::JsonRoot && !json {
-                        return Ok(TreeNodeRecursion::Continue);
-                    }
                     let key = ExtractionKey {
                         operation,
                         source_index,
@@ -372,10 +386,16 @@ fn collect_plan_extractions(
         Ok(TreeNodeRecursion::Continue)
     })?;
 
-    Ok(DynamicPlan {
+    let mut paths = DynamicPlan {
         base_column_count: base_schema.fields().len(),
         columns,
-    })
+    };
+    if paths.columns.iter().any(VirtualDynamicColumn::json_root)
+        && !json_projection(plan, base_schema, &paths, can_filter)?
+    {
+        paths.columns.retain(|col| !col.json_root());
+    }
+    Ok(paths)
 }
 
 fn match_extraction(
@@ -849,17 +869,29 @@ pub(in crate::query) fn overlay_virtual(
     ordinals: impl Iterator<Item = u64>,
     spec: &VirtualDynamicColumn,
 ) -> Result<(ArrayRef, usize), EngineError> {
+    let path = spec.member_path();
+    let member = path
+        .as_ref()
+        .filter(|_| updates.has_members(container, field));
+    if member.is_some() && !updates.affects(container, field, member) {
+        return Ok((clean, 0));
+    }
+    overlay_leaf(updates, field, container, clean, ordinals, spec, member)
+}
+
+pub(in crate::query) fn overlay_leaf(
+    updates: &UpdateSegment,
+    field: FieldId,
+    container: &Container,
+    clean: ArrayRef,
+    ordinals: impl Iterator<Item = u64>,
+    spec: &VirtualDynamicColumn,
+    member: Option<&crate::domain::path::CanonicalPath>,
+) -> Result<(ArrayRef, usize), EngineError> {
     let rows = Cell::new(0);
-    // The planner routes enclosing, nested or root replacements through
-    // document assembly before calling this typed overlay.
-    if updates.has_members(container, field)
-        && let Some(path) = spec.member_path()
-    {
-        if !updates.affects(container, field, Some(&path)) {
-            return Ok((clean, 0));
-        }
+    if let Some(path) = member {
         let output =
-            updates.overlay_member(field, container, &path, clean, ordinals, &|values| {
+            updates.overlay_member(field, container, path, clean, ordinals, &|values| {
                 rows.set(values.len());
                 extract_member(values, spec)
             })?;

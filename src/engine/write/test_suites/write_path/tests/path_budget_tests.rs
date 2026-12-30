@@ -36,6 +36,7 @@ async fn m9_path_batch_admission() {
             .await
             .unwrap();
         w.await_indexed(point.commit_point()).await.unwrap();
+        assert!(w.index_sample().member_map_bytes > 0);
         assert_eq!(
             path_query(
                 &w,
@@ -124,4 +125,62 @@ async fn m9_path_compaction_publication() {
         assert_eq!(path_query(&w, sql).await, n.to_string());
         db.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_selected_member_root() {
+    let (_dir, _store, db, w) = shredded_members().await;
+    let trace = crate::query::path_probe::Trace::new(w.identity());
+    let sparse = "SELECT variant_to_json(value),value FROM events WHERE rank=2";
+    let dense =
+        "SELECT variant_to_json(value),value FROM events WHERE rank<2048 ORDER BY rank DESC";
+    let read = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+    let persisted = read(path_query(&w, sparse).await);
+    assert_eq!(persisted["a"], "new");
+    assert_eq!(persisted["b"], "sibling");
+    assert_eq!(trace.root_work(), (1, vec![]));
+    let change = w
+        .update_paths(path_update(&[2], &["a"], None))
+        .await
+        .unwrap();
+    w.await_indexed(change.commit_point()).await.unwrap();
+    let mut expected = persisted;
+    expected.as_object_mut().unwrap().remove("a");
+    assert_eq!(read(path_query(&w, sparse).await), expected);
+    assert_eq!(trace.root_work(), (1, vec![]));
+
+    // Stall the dense owner between pieces. Sparse consumers must not
+    // subscribe to that flight. Cancellation must allow a fresh election.
+    let gate = trace.hold_piece();
+    let mut cursor = w.query(QueryRequest::new(dense)).await.unwrap();
+    tokio::select! {
+        permit=gate.entered.acquire()=>permit.unwrap().forget(),
+        result=cursor.next()=>panic!("dense owner did not yield: {result:?}"),
+    }
+    assert_eq!(read(path_query(&w, sparse).await), expected);
+    cursor.cancel();
+    gate.release.add_permits(1);
+    assert!(matches!(
+        cursor.next().await,
+        Err(crate::domain::error::EngineError::Cancelled)
+    ));
+    drop(cursor);
+    let (selected, pieces) = trace.root_work();
+    assert_eq!(selected, 1);
+    assert_eq!(pieces.len(), 1);
+    // One below the boundary stays sparse even for >256 survivors.
+    let below =
+        "SELECT variant_to_json(value),value FROM events WHERE rank<2047 ORDER BY rank DESC";
+    assert_eq!(read(path_query(&w, below).await)["b"], "b2046");
+    assert_eq!(trace.root_work(), (2047, vec![]));
+    let result = path_query(&w, dense).await;
+    assert_eq!(read(result.clone())["b"], "b2047");
+    let (selected, pieces) = trace.root_work();
+    assert_eq!(selected, 0);
+    assert_eq!(pieces.iter().sum::<usize>(), 8192);
+    assert!(pieces.iter().all(|&n| n <= 256));
+    assert_eq!(path_query(&w, dense).await, result);
+    assert_eq!(read(path_query(&w, sparse).await), expected);
+    assert_eq!(trace.root_work(), (0, vec![]));
+    db.close().await.unwrap();
 }

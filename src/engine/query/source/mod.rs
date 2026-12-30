@@ -456,22 +456,17 @@ impl BaseScan {
         let original = options
             .projection
             .slots_or_all(options.stored.fields().len());
-        let inputs = options
-            .pushdown
-            .inputs()
-            .into_iter()
-            .map(ProjectionSlot::Real)
-            .collect::<Vec<_>>();
+        let inputs = options.pushdown.inputs();
         let projection = options
             .projection
             .with_inputs(&inputs, options.stored.fields().len());
         let slots = projection.slots_or_all(options.stored.fields().len());
         let mut fields = options.output.fields().to_vec();
         for slot in &slots[original.len()..] {
-            let ProjectionSlot::Real(index) = slot else {
-                unreachable!("exact inputs are real columns")
-            };
-            fields.push(options.pushdown.field(*index).clone());
+            fields.push(match slot {
+                ProjectionSlot::Real(index) => options.pushdown.field(*index).clone(),
+                ProjectionSlot::Virtual(spec) => Arc::new(spec.field()),
+            });
         }
         let schema = Arc::new(Schema::new_with_metadata(
             fields,

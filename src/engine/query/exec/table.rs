@@ -147,26 +147,40 @@ impl KivoTable {
         plan: LogicalPlan,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
         state: &datafusion::execution::SessionState,
-        #[cfg(test)] history: &crate::common::identity::TableHistory,
+        table: &TableDef,
     ) -> DataFusionResult<LogicalPlan> {
         let (plan, dynamic_plan) = dynamic_extract::rewrite_plan(
             plan,
             &self.schema,
             pool,
-            &|filter| {
-                let input = filter.input.schema();
-                state
-                    .create_physical_expr(filter.predicate.clone(), input)
-                    .is_ok_and(|expr| {
-                        crate::query::source::predicate::exact(
-                            &expr,
-                            input.as_arrow(),
-                            self.schema.fields().len(),
-                        )
-                    })
+            &|filter, input, paths| {
+                let schema = Arc::new(input.as_arrow().clone());
+                // A point lookup may use only a subset of the conjuncts.
+                if PkKeys::recognize(std::slice::from_ref(&filter), table, &schema).is_some() {
+                    return false;
+                }
+                state.create_physical_expr(filter, input).is_ok_and(|expr| {
+                    let stages = crate::query::source::filter::ScanFilter::new(
+                        Some(&expr),
+                        &schema,
+                        self.schema.fields().len(),
+                        Some(paths),
+                    );
+                    !stages.has_residual
+                        && stages.has_row_filter()
+                        && datafusion::physical_expr::utils::split_conjunction(&expr)
+                            .iter()
+                            .all(|part| {
+                                crate::query::source::predicate::exact(
+                                    part,
+                                    &schema,
+                                    schema.fields().len(),
+                                )
+                            })
+                })
             },
             #[cfg(test)]
-            history,
+            table.identity(),
         )?;
         if let Some(dynamic_plan) = dynamic_plan {
             self.dynamic_plan
@@ -537,7 +551,25 @@ async fn m9_json_root_plan() {
     session
         .register_batch("events", RecordBatch::new_empty(schema.clone()))
         .unwrap();
+    let spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"events","columns":{"id":{"type":"int64"},"event_name":{"type":"utf8"},"ts":{"type":"timestamp_us_utc"}},
+        "keys":{"pk":["id"]},"primary_key":"pk","value":{"mode":"dynamic","nullable":true}
+    })).unwrap();
+    let table = spec
+        .compile(
+            crate::common::identity::TableHistory {
+                table_id: "events".into(),
+                history_id: "json-plan".into(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
     for (expression, suffix, hoist) in [
+        (
+            "variant_to_json(value)",
+            "where id=3 and try_variant_get(value,'$.a','VARCHAR')='x'",
+            false,
+        ),
         ("variant_to_json(value) as doc", "", true),
         (
             "event_name, count(*) as events, sum(octet_length(variant_to_json(value))) as document_bytes",
@@ -563,6 +595,31 @@ async fn m9_json_root_plan() {
         (
             "variant_to_json(value)",
             "where variant_to_json(value) <> 'null'",
+            false,
+        ),
+        (
+            "id, ts, variant_to_json(value) AS document",
+            "where ts >= $1 and ts < $2 and event_name='error' and try_variant_get(value,'$.category','VARCHAR') in ('checkout','transfer','purchase','register') order by ts desc limit 100",
+            true,
+        ),
+        (
+            "variant_to_json(value)",
+            "where variant_get(value,'$.category','VARCHAR')='a'",
+            false,
+        ),
+        (
+            "variant_to_json(value)",
+            "where try_variant_get(value,'$.a','BIGINT')>0 and random()>0.1",
+            false,
+        ),
+        (
+            "variant_to_json(value)",
+            "where case when id>0 then try_variant_get(value,'$.a','BIGINT')>0 else false end",
+            false,
+        ),
+        (
+            "variant_to_json(value)",
+            "where lower(try_variant_get(value,'$.a','VARCHAR'))='a'",
             false,
         ),
         ("variant_to_json(value)", "where id / 0 > 1", false),
@@ -597,10 +654,7 @@ async fn m9_json_root_plan() {
                 plan,
                 &session.runtime_env().memory_pool,
                 &session.state(),
-                &crate::common::identity::TableHistory {
-                    table_id: "events".into(),
-                    history_id: "json-plan".into(),
-                },
+                &table,
             )
             .unwrap();
         assert_eq!(new.schema(), &old);

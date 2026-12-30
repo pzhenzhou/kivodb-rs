@@ -116,7 +116,7 @@ impl Pushdown {
         self
     }
 
-    pub(super) fn inputs(&self) -> Vec<usize> {
+    pub(super) fn inputs(&self) -> Vec<super::ProjectionSlot> {
         let mut columns = self
             .exact
             .iter()
@@ -125,7 +125,11 @@ impl Pushdown {
             .collect::<Vec<_>>();
         columns.sort_unstable();
         columns.dedup();
-        columns
+        crate::query::access::FileProjection::from_indices(
+            Some(&columns),
+            self.dynamic_plan.as_deref(),
+        )
+        .slots_or_all(0)
     }
 
     pub(super) fn field(&self, index: usize) -> &Arc<arrow_schema::Field> {

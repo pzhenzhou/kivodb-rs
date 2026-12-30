@@ -34,7 +34,7 @@ pub(in crate::query) fn strict_variant(predicate: &Arc<dyn PhysicalExpr>) -> boo
 pub(in crate::query) fn exact(
     expression: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
-    real_columns: usize,
+    column_limit: usize,
 ) -> bool {
     if expression.data_type(schema).ok() != Some(DataType::Boolean)
         || !eligible(expression, schema, schema, Backend::Exact)
@@ -42,15 +42,15 @@ pub(in crate::query) fn exact(
         return false;
     }
     let mut references = 0;
-    let mut real = true;
+    let mut within_limit = true;
     let _ = expression.apply(|expr| {
         if let Some(column) = expr.downcast_ref::<Column>() {
             references += 1;
-            real &= column.index() < real_columns;
+            within_limit &= column.index() < column_limit;
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    references > 0 && real
+    references > 0 && within_limit
 }
 
 pub(super) fn eligible(
