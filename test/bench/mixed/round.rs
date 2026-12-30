@@ -6,28 +6,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow_array::Int64Array;
+use arrow_array::{Int64Array, RecordBatch};
+use datafusion::common::ScalarValue;
 use kivodb::api::{CheckpointTracker, IndexTracker, Reader, RecordCursor};
 use kivodb::database::Database;
 use kivodb::object_store::S3Store;
 use kivodb::write::WriteTable;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::Result;
-use crate::metrics::{Metrics, SlowQueries, snapshot};
+use crate::metrics::{self, Metrics, SlowQueries, snapshot};
 use crate::operation::{self, Completion, ExecutionContext, Job};
 use crate::resources::{self, Sampler};
 use crate::schedule::{self, Clock, Keys};
-use crate::settings::{RunKind, Settings};
+use crate::settings::{Mode, RunKind, Settings};
 use crate::workload::{Generator, HOUR_US, SchemaPhase, mix};
 
 pub struct Run<'a> {
     pub cfg: &'a Settings,
     pub generator: Arc<Generator>,
     pub table: WriteTable,
-    pub db: &'a Database<S3Store>,
+    pub db: &'a mut Database<S3Store>,
     pub keys: Keys,
     pub intervals: File,
     pub slow_queries: SlowQueries,
@@ -42,6 +44,8 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
     let progress = table.watermarks()?;
     let maint = table.maintenance_sample();
     let cache = db.cache_sample();
+    let [sql, mutation, background] = cache.work.delivery_bytes;
+    let clients = db.object_clients();
     let scan = table.read_sample();
     let checkpoint = table.checkpoint_sample();
     let index = table.index_sample();
@@ -59,6 +63,16 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         "uncheckpointed_bytes": maint.uncheckpointed_bytes,
         "base_files": maint.base_files,
         "compaction_active": maint.compaction_active,
+        "s3_transport": {
+            "read": clients.read.transport_sample(),
+            "write": clients.write.transport_sample(),
+            "index": clients.index.transport_sample(),
+            "checkpoint": clients.checkpoint.transport_sample(),
+            "maintenance": clients.maintenance.transport_sample(),
+        },
+        "query_read_retry_attempts": scan.query_read_retry_attempts,
+        "cache_delivery_bytes": {"sql": sql, "mutation": mutation, "background": background},
+        "cache_crc_bytes": cache.work.crc_bytes,
         "cache_hit_bytes": cache.hit_bytes,
         "cache_miss_bytes": cache.miss_bytes,
         "retained_view_bytes": maint.retained_view_bytes,
@@ -122,6 +136,14 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         (
             "checkpoint_sort_winners_us",
             dur_us(checkpoint.sort_winners),
+        ),
+        (
+            "checkpoint_cut_endpoint_us",
+            dur_us(checkpoint.cut_endpoint),
+        ),
+        (
+            "checkpoint_prepare_columns_us",
+            dur_us(checkpoint.prepare_columns),
         ),
         ("checkpoint_data_encode_us", dur_us(checkpoint.data_encode)),
         (
@@ -194,6 +216,7 @@ pub(crate) struct QueuedJob {
 }
 
 pub(crate) struct Lane {
+    sample: Option<oneshot::Sender<Vec<RecordBatch>>>,
     pub(crate) clock: Clock,
     pub(crate) queue: VecDeque<QueuedJob>,
     pub(crate) queued_bytes: usize,
@@ -206,6 +229,7 @@ pub(crate) struct Lane {
 impl Lane {
     pub(crate) fn new(clock: Clock, limit: usize) -> Self {
         Self {
+            sample: None,
             clock,
             queue: VecDeque::new(),
             queued_bytes: 0,
@@ -261,6 +285,7 @@ impl Lane {
                 .or_default()
                 .clone();
             let context = ExecutionContext {
+                sample: self.sample.take(),
                 table: run.table.clone(),
                 generator: run.generator.clone(),
                 deadline: Duration::from_secs(run.cfg.deadline_seconds),
@@ -505,6 +530,12 @@ impl Run<'_> {
         if let Some(error) = first_error {
             return Err(format!("warmup encountered {errors} query error(s): {error}").into());
         }
+        if settings.mode == Mode::WarmRead && (completed == 0 || timeouts > 0 || unsent > 0) {
+            return Err(format!(
+                "incomplete warmup: {completed} completed, {timeouts} timeouts, {unsent} unsent"
+            )
+            .into());
+        }
         let cache_after = self.db.cache_sample();
         let hit_delta = [
             cache_after.hit_bytes[0].saturating_sub(cache_before.hit_bytes[0]),
@@ -588,6 +619,17 @@ impl Run<'_> {
             ),
             settings.read_concurrency,
         );
+        if settings.mode == Mode::ColdRead {
+            reads.clock.max_requests = Some(1);
+        }
+        // Retain only the first small result in isolated smoke runs. Compare its
+        // cells after drain without an extra query or a second cache access.
+        let sample =
+            (settings.run_kind == RunKind::Smoke && settings.mode.read_only()).then(|| {
+                let (send, receive) = oneshot::channel();
+                reads.sample = Some(send);
+                receive
+            });
         let mut writes = Lane::new(
             Clock::new(
                 start,
@@ -843,7 +885,7 @@ impl Run<'_> {
                 json!("installed and idle"),
             ));
         }
-        let window = if findings.is_empty() {
+        let window = if settings.mode.is_mixed() && findings.is_empty() {
             tokio::time::timeout(
                 Duration::from_secs(settings.deadline_seconds),
                 self.window_counts(),
@@ -881,7 +923,7 @@ impl Run<'_> {
                     }));
                 }
             }
-            if settings.run_kind == RunKind::Performance {
+            if settings.run_kind == RunKind::Performance && settings.mode != Mode::ColdRead {
                 if (stats.completed_in_load as f64) * 100.0
                     < (stats.planned as f64) * settings.min_completion_percent
                 {
@@ -946,7 +988,7 @@ impl Run<'_> {
                 ),
             ] {
                 let actual_rate = actual_count / duration.as_secs_f64();
-                if actual_rate < target_rate * min_ratio {
+                if settings.mode != Mode::ColdRead && actual_rate < target_rate * min_ratio {
                     findings.push(finding(
                         code,
                         json!(actual_rate),
@@ -997,7 +1039,7 @@ impl Run<'_> {
             }
         }
 
-        Ok(json!({
+        let mut result = json!({
             "round_id": round_id,
             "target_rows": target_rows,
             "status": if findings.is_empty() { "pass" } else { "fail" },
@@ -1010,6 +1052,7 @@ impl Run<'_> {
             "load_duration_s": duration.as_secs_f64(),
             "drain_ms": drain_ms,
             "operations": snapshot(&metrics),
+            "query_aggregates": metrics::query_aggregates(&metrics)?,
             "start": before,
             "end_of_load": load_end,
             "after_drain": after,
@@ -1037,7 +1080,22 @@ impl Run<'_> {
             "checkpoint_advances": checkpoint_advances,
             "planned_trace_sha256": format!("{:x}", trace_digest.finalize()),
             "intervals_digest": format!("{:x}", interval_hash.finalize()),
-        }))
+        });
+        if let Some(mut sample) = sample
+            && let Ok(batches) = sample.try_recv()
+        {
+            let mut digest = Sha256::new();
+            for batch in batches {
+                for row in 0..batch.num_rows() {
+                    for column in batch.columns() {
+                        let cell = ScalarValue::try_from_array(column, row)?;
+                        digest.update(serde_json::to_vec(&format!("{cell:?}"))?);
+                    }
+                }
+            }
+            result["first_result_sha256"] = json!(format!("{:x}", digest.finalize()));
+        }
+        Ok(result)
     }
 }
 

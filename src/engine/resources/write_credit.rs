@@ -763,9 +763,25 @@ pub(crate) fn admit_write(
     }
 
     // Step 4: Backpressure wait path (`timeout > 0`).
+    use crate::common::metrics::Pressure;
+    let blocker = if tx.has_write_waiters(identity) {
+        Pressure::Fifo
+    } else if let Some(c) = claims.iter().find(|c| c.amount > tx.available(c)) {
+        match c.key.dimension {
+            "accepted requests" => Pressure::AcceptedRequests,
+            "accepted bytes" => Pressure::AcceptedBytes,
+            RAW_RETAINED => Pressure::Raw,
+            Q_RETAINED if c.key.history.is_some() => Pressure::History,
+            Q_RETAINED => Pressure::Global,
+            _ => Pressure::Credit,
+        }
+    } else {
+        Pressure::Credit
+    };
     let deadline = now + timeout;
     let (waiter_id, rx) =
         tx.enqueue_write(identity, credit_needed, raw_bytes, claims, deadline, now)?;
+    blocker.add(1);
     let heaviest_floating = tx.heaviest_floating_table();
     drop(tx);
     Ok(WriteAdmission::Wait {

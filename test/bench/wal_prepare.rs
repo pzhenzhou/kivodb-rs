@@ -7,31 +7,8 @@ use std::time::{Duration, Instant};
 use arrow_array::{BinaryArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 pub use kivodb::common;
-use kivodb::wal::*;
-
-// This benchmark invokes only PreparedData::new. The private trusted-path
-// carrier is uninhabited here; it cannot be used to skip input validation.
-mod storage {
-    pub(crate) enum ValidatedBatch {}
-
-    impl ValidatedBatch {
-        pub(crate) fn into_batch(self) -> arrow_array::RecordBatch {
-            match self {}
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) mod batch_validation_probe {
-        pub(crate) fn array() {}
-    }
-}
+use kivodb::wal::{measurement as codec, *};
 use sha2::{Digest, Sha256};
-
-// Compile the production codec unchanged to measure its private phase boundary.
-// Other codec entry points are unused by this standalone measurement binary.
-#[allow(dead_code)]
-#[path = "../../src/engine/wal/codec.rs"]
-mod codec;
 
 mod allocation;
 #[global_allocator]
@@ -120,6 +97,7 @@ fn record(workload: Workload) -> Result<CommitRecord, BenchError> {
         csn: 1,
         schema_version: 1,
         body: CommitBody::Data {
+            path_effect: None,
             operation_id: "profile-1".into(),
             effect_digest: None,
             request_digest: [1; 32],
@@ -140,6 +118,7 @@ fn split(
     identity: TableHistory,
 ) -> Result<(codec::DataInput, OperationResult), BenchError> {
     let CommitBody::Data {
+        path_effect,
         operation_id,
         request_digest,
         effect_digest,
@@ -152,6 +131,7 @@ fn split(
     };
     Ok((
         codec::DataInput {
+            path_effect,
             identity,
             schema_version: record.schema_version,
             operation_id,

@@ -172,7 +172,9 @@ pub(super) fn decode_inner(
             if data_metadata.effect_digest.is_some()
                 != matches!(
                     version,
-                    EnvelopeVersion::MaterializedEffect | EnvelopeVersion::Assignment
+                    EnvelopeVersion::MaterializedEffect
+                        | EnvelopeVersion::Assignment
+                        | EnvelopeVersion::Paths
                 )
             {
                 return Err(corrupt("effect digest and envelope version differ"));
@@ -186,7 +188,16 @@ pub(super) fn decode_inner(
                         .map_err(|_| corrupt("effect digest size"))
                 })
                 .transpose()?;
-            let payload = if payload_len == 0 {
+            let decoded = if version == EnvelopeVersion::Paths {
+                if !data_metadata.mutations.is_empty() {
+                    return Err(corrupt("path effects duplicate metadata keys"));
+                }
+                Some(super::path::decode(payload_bytes, config)?)
+            } else {
+                None
+            };
+            let payload_bytes = decoded.as_ref().map_or(payload_bytes, |d| d.ipc);
+            let payload = if payload_bytes.is_empty() {
                 if data_metadata.payload_rows != 0 {
                     return Err(corrupt("missing payload rows"));
                 }
@@ -214,17 +225,22 @@ pub(super) fn decode_inner(
                 }
                 Some(batch)
             };
-            let mutations = data_metadata
-                .mutations
-                .into_iter()
-                .map(|m| {
-                    Ok(Mutation {
-                        primary_key: unhex(&m.primary_key)?,
-                        kind: m.kind,
-                        payload_row: m.payload_row,
+            let (path_effect, mutations) = if let Some(decoded) = decoded {
+                (Some(decoded.effect), decoded.mutations)
+            } else {
+                let mutations = data_metadata
+                    .mutations
+                    .into_iter()
+                    .map(|m| {
+                        Ok(Mutation {
+                            primary_key: unhex(&m.primary_key)?,
+                            kind: m.kind,
+                            payload_row: m.payload_row,
+                        })
                     })
-                })
-                .collect::<Result<_, WalError>>()?;
+                    .collect::<Result<_, WalError>>()?;
+                (None, mutations)
+            };
             (
                 TableHistory {
                     table_id: data_metadata.table_id,
@@ -234,6 +250,7 @@ pub(super) fn decode_inner(
                     csn: data_metadata.csn,
                     schema_version: data_metadata.schema_version,
                     body: CommitBody::Data {
+                        path_effect,
                         operation_id: data_metadata.operation_id,
                         effect_digest,
                         request_digest: digest,
@@ -247,7 +264,9 @@ pub(super) fn decode_inner(
         2 => {
             if matches!(
                 version,
-                EnvelopeVersion::MaterializedEffect | EnvelopeVersion::Assignment
+                EnvelopeVersion::MaterializedEffect
+                    | EnvelopeVersion::Assignment
+                    | EnvelopeVersion::Paths
             ) {
                 return Err(corrupt("unexpected schema record version"));
             }

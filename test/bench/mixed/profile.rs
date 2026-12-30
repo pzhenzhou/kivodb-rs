@@ -242,7 +242,7 @@ impl Capture {
 }
 
 // Linux comm can truncate the checkpoint thread name to 15 bytes.
-const REPORTS: [(&str, &str, &str, &str); 4] = [
+const REPORTS: [(&str, &str, &str, &str); 5] = [
     ("read-self", "--comms=kivodb-read", "--no-children", "0.5"),
     ("read-cum", "--comms=kivodb-read", "--children", "1.0"),
     (
@@ -250,6 +250,12 @@ const REPORTS: [(&str, &str, &str, &str); 4] = [
         "--comms=kivodb-checkpoint,kivodb-checkpoi",
         "--no-children",
         "0.5",
+    ),
+    (
+        "ckpt-cum",
+        "--comms=kivodb-checkpoint,kivodb-checkpoi",
+        "--children",
+        "1.0",
     ),
     ("write-self", "--comms=kivodb-write", "--no-children", "0.5"),
 ];
@@ -467,6 +473,13 @@ fn recording_and_deferred_reports_use_distinct_commands_and_artifacts() {
             ]
         );
     }
+    let checkpoint = fs::read_to_string(dir.path().join("perf-round-3-ckpt-cum.txt")).unwrap();
+    assert!(checkpoint.lines().any(|arg| arg == "--children"));
+    assert!(
+        checkpoint
+            .lines()
+            .any(|arg| arg == "--comms=kivodb-checkpoint,kivodb-checkpoi")
+    );
     let failed = capture.report(
         script("report", "echo failed >&2; exit 7"),
         "failed",

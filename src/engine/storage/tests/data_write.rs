@@ -5,10 +5,11 @@ use tokio::fs;
 use tokio::fs::File;
 use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, oneshot};
+use vortex::array::ArrayRef as VortexArray;
 use vortex::array::stream::ArrayStreamExt;
-use vortex::array::{ArrayRef as VortexArray, expr};
 use vortex::buffer::ByteBuffer;
 use vortex::error::VortexResult;
+use vortex::expr;
 use vortex::file::{OpenOptionsSessionExt, VortexFile, WriteSummary};
 use vortex::layout::{LayoutChildType, LayoutRef};
 
@@ -521,4 +522,50 @@ async fn shredded_scalars_keep_variant_types_across_vortex_row_blocks() {
             assert_eq!(value, actual);
         }
     }
+}
+
+#[tokio::test]
+async fn lightweight_patch_positions_survive_value_crc_failure() {
+    let session = vortex_session(TokioRuntime::current());
+    let values = two_column_batch(128, noise);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "pos_1",
+            Arc::new(arrow_array::UInt16Array::from_iter_values(0..128)) as arrow_array::ArrayRef,
+        ),
+        ("val_1", values.column(1).clone()),
+    ])
+    .unwrap();
+    let mut bytes = Vec::new();
+    let summary = data_write::encode_layout(
+        &session,
+        batch.clone(),
+        batch.schema(),
+        &mut bytes,
+        64 << 20,
+        true,
+    )
+    .await
+    .unwrap();
+    let segments = summary.footer().segment_map();
+    assert_eq!(
+        summary.footer().layout().metadata().len(),
+        4 * segments.len()
+    );
+    let damaged = column_segments(&summary, "val_1")[0];
+    assert!(!column_segments(&summary, "pos_1").contains(&damaged));
+    let segment = segments[damaged];
+    bytes[segment.offset as usize] ^= 1;
+    let file = session
+        .open_options()
+        .open_buffer(ByteBuffer::from(bytes))
+        .unwrap();
+    assert_eq!(read_column(&file, "pos_1").await.unwrap().len(), 128);
+    assert!(
+        read_column(&file, "val_1")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("checksum mismatch")
+    );
 }

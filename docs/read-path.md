@@ -36,19 +36,25 @@ reader borrows or fills the clean Base block, applies persisted positions
 in original row order and publishes the complete block. Other readers
 can join that fill. Clean fills never depend on resolved fills.
 
-For a Dynamic path, cache the extracted target type under its path and
-type. For a shredded Dynamic root, shred only the replacement rows into
+Use the Patch footer to project the local positions and the union of
+requested paths. Share the validated positions across those paths.
+A selected scalar leaf includes its residual unless this file proves
+complete coverage. A path outside the layout needs the residual of its
+nearest shredded ancestor. A legacy binary Variant requires both binary
+columns. For a shredded Dynamic root, shred only the replacement rows into
 the physical layout of this Base file. If the cache declines a block,
 stream the original projection and apply persisted replacements once
 to the remaining ordinals. Each file scan shares one open handle per
-patch object and checks the footer cache before opening it.
+patch object and checks the footer cache before opening it. A Dynamic
+patch handle may keep charged segments from the opening read. Check each
+requested segment against its CRC before serving it or admitting it to the
+shared cache. A checksum failure uses the ordinary origin retry path.
 
 For a complete Fixed replacement, cache the packed block by object digest,
 field and physical block slot. Group dense fills by digest and physical
 block slot. Two fields in the same object can map one Base block to
 different row ranges. Exclude padding from the last span of each field. Use the legacy file-wide source for older
-bindings. For a replaced Dynamic value, extract the requested path from
-the complete replacement. Apply newer tiles last. Disable native Base
+bindings. Apply newer tiles last. Disable native Base
 pushdown for predicates that can see a replacement.
 
 Both visibility modes use immutable `UpdateSegment` tiles. In one stream,
@@ -61,6 +67,17 @@ Keep independent pushed filters. Use original file ordinals to align
 survivors and evaluate deferred filters before any limit. Exact fetches
 use the same values. A Dynamic replacement masks every old path, including
 when the new document omits the path.
+
+Resolve Dynamic edits in order from Base through persisted streams,
+indexed tiles and the captured real-time suffix. Compare CSN first and
+matched ordinal second. Replay creation of proper object ancestors at the
+last Set stamp. Apply the final Set or Unset at its own stamp.
+A requested path depends on root replacements, matching members, ancestors
+and descendants. The residual filter covers exact paths and proper prefixes.
+Only a negative result for all relevant probes proves absence. A clean
+path can keep Base statistics and native filters. Resolve affected values
+before predicates. Render whole JSON only for surviving rows. Keep runtime
+overlays and rendered JSON outside the shared physical cache.
 
 **Why visibility precedes predicates**: Suppose a checkpoint holds an event for
 account `A`, and a newer write updates it to account `B`. A query filtering for
@@ -103,7 +120,11 @@ configuration, checkpoint construction extracts frequent scalar paths into
 typed columns plus residual data so ingestion pays zero path-selection cost.
 Complete shredded paths read typed leaves directly and support file pruning;
 mixed types use residual data, and whole-value reads reconstruct empty
-containers faithfully.
+containers faithfully. For constant object paths, cache both untyped
+Variant results and tolerant typed results. Keep failing casts in the
+SQL expression when the caller requires strict conversion. A root
+`IS NULL` check uses the validity of the document. A missing leaf is
+SQL `NULL` even when its parent is present.
 
 ## Exact primary-key lookup
 
@@ -124,10 +145,15 @@ files.
 
 - **Physical-only trade-off**: RAM caches immutable Arrow columns, sealed tail
   blocks, decoded metadata, and verified byte payloads under one shared budget.
-  Shredded `Dynamic` columns stay shredded in cache instead of maintaining a
-  second canonical Variant cache. Typed-path queries skip root reconstruction,
-  while repeated dense whole-Variant output reconstructs per query—trading CPU
-  on that narrower case for unified capacity and simpler accounting.
+  A Dynamic path caches its extracted Arrow block by immutable file,
+  field, path and representation. Lossless widening may share a physical
+  leaf. Whole-document requests retain the physical block and reconstruct
+  logical Variant values on demand. A sparse replacement uses a separate
+  resolved key that includes the patch object and span. Readers project
+  each file from its own footer. A block shares validated positions across
+  paths. Each position masks Base even when the replacement omits the path.
+  Only independent coverage evidence can justify skipping residual bytes.
+  Path pruning bounds remain invalid after a Dynamic replacement.
 - **Externalized visibility**: Cached blocks hold immutable physical rows;
   visibility overlays apply at read time without mutating cached data.
 - **Physical block fills** — Range scans and exact lookups acquire immutable
@@ -156,11 +182,12 @@ checkpoints. Slow streaming queries retain pinned snapshot leases until their
 cursors drop; write backpressure accounts for those retained bytes without
 failing active queries.
 
-The engine bounds planning concurrency, reserves execution memory before
-scanning, and schedules file ranges and tail groups via a shared work queue so
-concurrency stays independent of file count. Poll-level Least-Attained-Service
-(LAS) CPU scheduling keeps short lookups and narrow filters ahead of heavy
-scans, and sorts/aggregates spill to bounded local disk.
+The engine bounds planning concurrency and reserves execution memory before
+scanning. DataFusion partitions pull file ranges and Tail groups from a shared
+queue. The query's partition limit bounds scan concurrency independently of
+file count. Scan and primary-key streams use DataFusion cooperative execution.
+Tail scans also yield between chunks. Sorts and aggregates spill to bounded
+local disk.
 
 Remote reads share a bounded retry budget against pinned object versions.
 Unrecoverable read or integrity errors fail the result stream rather than

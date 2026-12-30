@@ -7,10 +7,10 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use futures_util::StreamExt;
 use vortex::array::VortexSessionExecute;
-use vortex::array::expr::{col, pack};
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::dtype::Nullability;
 use vortex::error::VortexError;
+use vortex::expr::{col, pack};
 use vortex::file::VortexFile;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
@@ -83,6 +83,20 @@ pub(crate) async fn project(
     indices: Option<&StrictSortedBuffer<u64>>,
     limit: u64,
 ) -> Result<RecordBatch, EngineError> {
+    let logical = Arc::new(schema);
+    let schema = if logical
+        .fields()
+        .iter()
+        .any(|f| f.metadata().contains_key("kivodb.variant_encoding"))
+    {
+        let physical = session
+            .arrow()
+            .to_arrow_schema(file.dtype())
+            .map_err(scan_error)?;
+        crate::storage::shredding::file_schema(&logical, &physical)
+    } else {
+        logical.clone()
+    };
     let scan = scan(file, &schema)?;
     let (scan, expected) = match indices {
         Some(ids) => (scan.with_row_indices(ids.clone()), ids.len() as u64),
@@ -97,13 +111,9 @@ pub(crate) async fn project(
     let mut chunks = Vec::new();
     let mut bytes = 0u64;
     while let Some(chunk) = stream.next().await {
-        let a = session
-            .arrow()
-            .execute_arrow(
-                chunk.map_err(scan_error)?,
-                Some(&target),
-                &mut session.create_execution_ctx(),
-            )
+        let a = chunk
+            .map_err(scan_error)?
+            .execute_arrow(Some(&target), &mut session.create_execution_ctx())
             .map_err(scan_error)?;
         bytes = bytes.saturating_add(a.get_array_memory_size() as u64);
         crate::domain::failure::bound("override projection", bytes, limit)?;
@@ -112,33 +122,42 @@ pub(crate) async fn project(
     let batch = if chunks.len() == 1 {
         chunks.pop().unwrap()
     } else {
-        arrow_select::concat::concat_batches(&Arc::new(schema), &chunks).map_err(corrupt)?
+        arrow_select::concat::concat_batches(&schema, &chunks).map_err(corrupt)?
     };
     if batch.num_rows() as u64 != expected {
         return Err(corrupt("short column projection"));
     }
-    Ok(batch)
+    if schema == logical {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(logical.fields())
+        .map(|(array, field)| {
+            crate::storage::shredding::decode(array.clone(), field).map_err(corrupt)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let decoded = RecordBatch::try_new(logical, columns).map_err(corrupt)?;
+    crate::domain::failure::bound(
+        "override projection",
+        decoded.get_array_memory_size() as u64,
+        limit,
+    )?;
+    Ok(decoded)
 }
 
-/// The extension-free Variant struct is the same unshredded wire shape as /3.
+/// Keep the Variant extension until file-local path selection has run.
 pub(crate) fn block_schema(def: &TableDef, id: u64, dense: bool) -> Result<Schema, EngineError> {
     let field = def
         .fields()
         .iter()
         .find(|f| f.id == id)
         .ok_or_else(|| corrupt("patch field"))?;
-    let value = if matches!(field.logical_type, LogicalType::Dynamic) {
-        if dense {
-            return Err(corrupt("dense Dynamic patch"));
-        }
-        Field::new(
-            format!("f_{id}"),
-            arrow_field(field).data_type().clone(),
-            field.nullable,
-        )
-    } else {
-        arrow_field(field).with_name(format!("f_{id}"))
-    };
+    if dense && matches!(field.logical_type, LogicalType::Dynamic) {
+        return Err(corrupt("dense Dynamic patch"));
+    }
+    let value = arrow_field(field).with_name(format!("f_{id}"));
     Ok(if dense {
         Schema::new(vec![value])
     } else {
@@ -174,20 +193,31 @@ pub(crate) fn block_values(
 ) -> Result<SparseValues, EngineError> {
     let start = block * crate::format::PATCH_ROWS;
     let size = rows.saturating_sub(start).min(crate::format::PATCH_ROWS);
-    let ordinals = if dense {
-        if batch.num_rows() as u64 != size {
-            return Err(corrupt("dense patch length"));
-        }
-        UInt64Array::from_iter_values(start..start + size)
-    } else {
-        let pos = sparse_positions(batch, size)?;
-        UInt64Array::from_iter_values(pos.iter().map(|p| start + u64::from(*p)))
-    };
+    if !dense {
+        return sparse_column(batch, block, rows, batch.column(1).clone());
+    }
+    if batch.num_rows() as u64 != size {
+        return Err(corrupt("dense patch length"));
+    }
     Ok(SparseValues {
-        ordinals,
-        values: batch.column(usize::from(!dense)).clone(),
+        ordinals: UInt64Array::from_iter_values(start..start + size),
+        values: batch.column(0).clone(),
     })
 }
+
+pub(super) fn sparse_column(
+    batch: &RecordBatch,
+    block: u64,
+    rows: u64,
+    values: ArrayRef,
+) -> Result<SparseValues, EngineError> {
+    let start = block * crate::format::PATCH_ROWS;
+    let size = rows.saturating_sub(start).min(crate::format::PATCH_ROWS);
+    let pos = sparse_positions(batch, size)?;
+    let ordinals = UInt64Array::from_iter_values(pos.iter().map(|p| start + u64::from(*p)));
+    Ok(SparseValues { ordinals, values })
+}
+
 pub(crate) struct SparseValues {
     ordinals: UInt64Array,
     values: ArrayRef,
@@ -282,10 +312,7 @@ fn projection_keeps_the_origin_failure() {
     let err = EngineError::MaintenanceDeadline {
         phase: "analytics reader",
     };
-    let external = VortexError::External(
-        Box::new(err),
-        Box::new(std::backtrace::Backtrace::disabled()),
-    );
+    let external = VortexError::external(err);
     assert!(matches!(
         scan_error(external),
         EngineError::MaintenanceDeadline {

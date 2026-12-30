@@ -9,6 +9,7 @@ use parquet_variant::{Variant, VariantMetadata};
 
 use super::{StorageError, bound, invalid};
 use crate::common::config::StorageLimits;
+use crate::domain::path::Shape;
 
 pub(crate) const EXTENSION: &str = "arrow.parquet.variant";
 
@@ -27,27 +28,18 @@ pub(crate) fn variant_field(name: &str, nullable: bool) -> Field {
         .into_iter()
         .map(|child| Field::new(child, DataType::Binary, false))
         .collect();
-    Field::new(name, DataType::Struct(children), nullable).with_metadata(
-        [
-            (EXTENSION_TYPE_NAME_KEY.to_owned(), EXTENSION.to_owned()),
-            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
-            (
-                "kivodb.variant_encoding".to_owned(),
-                "parquet.variant/1".to_owned(),
-            ),
-        ]
-        .into(),
-    )
+    Field::new(name, DataType::Struct(children), nullable).with_metadata([
+        (EXTENSION_TYPE_NAME_KEY, EXTENSION),
+        (EXTENSION_TYPE_METADATA_KEY, ""),
+        ("kivodb.variant_encoding", "parquet.variant/1"),
+    ])
 }
 
 /// The schema that Vortex receives for a pinned Arrow schema.
 ///
-/// Vortex stores a field with the Variant extension as `DType::Variant`, and
-/// Vortex 0.90 cannot export that type to Arrow once a column spans more than
-/// one row block. This mapping removes the extension keys, so Vortex stores
-/// the same `metadata` and `value` bytes as a plain struct. The pinned schema,
-/// kept in the file metadata, still carries the extension; readers attach it
-/// again by building their batch with that schema.
+/// Removing the extension keys preserves the plain struct layout used by
+/// existing files. Vortex would otherwise import the field as `DType::Variant`.
+/// Readers restore the extension from the pinned schema in the file metadata.
 pub(crate) fn storage_schema(schema: &Schema) -> Schema {
     let fields: Fields = schema.fields().iter().map(|f| storage_field(f)).collect();
     Schema::new_with_metadata(fields, schema.metadata().clone())
@@ -188,6 +180,7 @@ pub(super) struct Inspected<'m, 'v> {
     pub(super) value: Variant<'m, 'v>,
     pub(super) metadata: VariantMetadata<'m>,
     pub(super) nodes: usize,
+    pub(super) shape: Shape,
     pub(super) ordered_name_bytes: Option<usize>,
 }
 
@@ -228,14 +221,15 @@ pub(super) fn inspect_value<'m, 'v>(
     // Upstream's fallible constructor recursively validates values. Bound its
     // recursion and work first, since it has no public shallow fallible cursor.
     // Only framing is inspected here; upstream owns scalar/dictionary semantics.
-    let mut nodes = 0;
-    if preflight(value, &metadata, 0, &mut nodes, limits)? != value.len() {
+    let mut shape = Shape([0, 0, count as u64, name_bytes as u64, 0, 0]);
+    if preflight(value, &metadata, 0, &mut shape, limits)? != value.len() {
         return Err(invalid("trailing Variant value bytes"));
     }
     Ok(Inspected {
         value: Variant::try_new_with_metadata(metadata.clone(), value).map_err(invalid)?,
         metadata,
-        nodes,
+        nodes: shape.0[0] as usize,
+        shape,
         ordered_name_bytes: ordered.then_some(name_bytes),
     })
 }
@@ -244,12 +238,14 @@ fn preflight(
     value: &[u8],
     metadata: &VariantMetadata<'_>,
     depth: usize,
-    nodes: &mut usize,
+    shape: &mut Shape,
     limits: &StorageLimits,
 ) -> Result<usize, StorageError> {
     bound("Variant depth", depth, limits.max_depth)?;
-    *nodes = nodes.saturating_add(1);
-    bound("Variant nodes", *nodes, limits.max_variant_nodes)?;
+    shape.0[0] += 1;
+    shape.0[1] = shape.0[1].max(depth as u64);
+    let nodes = shape.0[0] as usize;
+    bound("Variant nodes", nodes, limits.max_variant_nodes)?;
     let header = *value
         .first()
         .ok_or_else(|| invalid("empty Variant value"))?;
@@ -278,6 +274,8 @@ fn preflight(
         if size > value.len() {
             return Err(invalid("truncated Variant scalar"));
         }
+        shape.0[4] = shape.0[4].max(size.saturating_sub(5) as u64);
+        shape.0[5] += size as u64;
         return Ok(size);
     }
     if kind == 1 {
@@ -290,6 +288,8 @@ fn preflight(
         if size > value.len() {
             return Err(invalid("truncated Variant string"));
         }
+        shape.0[4] = shape.0[4].max((size - 1) as u64);
+        shape.0[5] += size as u64;
         return Ok(size);
     }
     let object = kind == 2;
@@ -348,7 +348,7 @@ fn preflight(
         let child = body
             .get(start..end)
             .ok_or_else(|| invalid("invalid Variant child offset"))?;
-        let size = preflight(child, metadata, depth + 1, nodes, limits)?;
+        let size = preflight(child, metadata, depth + 1, shape, limits)?;
         spans.push((start, start + size));
     }
     if object {

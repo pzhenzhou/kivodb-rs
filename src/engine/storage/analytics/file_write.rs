@@ -255,6 +255,11 @@ pub struct PendingFileWrite<T> {
     result: oneshot::Receiver<Result<T, EngineError>>,
 }
 impl<T> PendingFileWrite<T> {
+    #[cfg(test)]
+    pub(crate) fn test_observer(result: oneshot::Receiver<Result<T, EngineError>>) -> Self {
+        Self { result }
+    }
+
     pub(crate) fn map<U: Send + 'static>(
         self,
         convert: impl FnOnce(T) -> Result<U, EngineError> + Send + 'static,
@@ -781,7 +786,9 @@ fn object_ref(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRe
 mod tests;
 
 mod encode;
-pub(crate) use encode::{RewritePolicy, admits};
+pub(crate) use encode::{EncodePurpose, RewritePolicy, admits};
+#[cfg(test)]
+pub(crate) use encode::{FILE_METADATA_BYTES, scratch_claim};
 mod upload;
 
 #[derive(Clone, Copy)]

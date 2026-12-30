@@ -23,7 +23,6 @@ use futures_util::{TryStreamExt, stream};
 use self::cache::{SealedRead, TailBlockKey, TailCache};
 use self::memory::TailMemory;
 use self::selection::Rows;
-use super::cpu_slots::QueryCpuSlots;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::CommitBody;
@@ -129,7 +128,6 @@ pub(super) fn scan(
     snapshot: Arc<QuerySnapshot>,
     registration: Arc<Registration>,
     tail_cache: Arc<TailCache>,
-    cpu_slots: Arc<QueryCpuSlots>,
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,
@@ -142,7 +140,6 @@ pub(super) fn scan(
         snapshot,
         registration,
         tail_cache,
-        cpu_slots,
         pages,
         projection,
         output: output.clone(),
@@ -180,10 +177,8 @@ pub(super) fn scan(
             if state.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            let _turn = state.cpu_slots.acquire(&state.registration).await?;
             let mem = state.memory.window();
             let Some(work) = next_work(&mut state, &mem)? else {
-                drop(_turn);
                 state
                     .coalescer
                     .finish_buffered_batch()
@@ -208,7 +203,6 @@ pub(super) fn scan(
             state.registration.record_tail_poll_us(
                 u64::try_from(chunk_started.elapsed().as_micros()).unwrap_or(u64::MAX),
             );
-            drop(_turn);
             if state.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
@@ -229,7 +223,6 @@ struct Scan {
     snapshot: Arc<QuerySnapshot>,
     registration: Arc<Registration>,
     tail_cache: Arc<TailCache>,
-    cpu_slots: Arc<QueryCpuSlots>,
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,

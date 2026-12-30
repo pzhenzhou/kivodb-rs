@@ -402,32 +402,6 @@ fn single_file_selection_round_trip_rejects_wrong_domain_and_preserves_shards() 
 }
 
 #[test]
-fn legacy_shard_marks_omitted_width_unknown() {
-    let old = layout();
-    let batch = Shard::build(&old, &[entry(1, 2, 10)]).unwrap().batch;
-    let mut meta = batch.schema().metadata().clone();
-    meta.insert("kivodb.format".into(), "analytics-zonemap-shard/1".into());
-    let n = batch.num_columns() - 5;
-    let schema = Arc::new(Schema::new_with_metadata(
-        batch.schema().fields()[..n].to_vec(),
-        meta,
-    ));
-    let saved = stored(
-        Shard::checked(RecordBatch::try_new(schema, batch.columns()[..n].to_vec()).unwrap())
-            .unwrap(),
-        1,
-    );
-    let mut fields = old.statistics.fields().to_vec();
-    fields.push(Arc::new(Field::new("max_bytes_2", DataType::UInt64, false)));
-    let current = Layout::new("t", "h", Arc::new(Schema::new(fields)), vec![]).unwrap();
-    let bytes = Bytes::from(saved.shard.encode(caps()).unwrap());
-    let decoded = Shard::decode(bytes, &saved.object, &current, caps(), 1).unwrap();
-    let directory = Directory::new(vec![stored(decoded, 2)]).unwrap();
-    assert_eq!(directory.maximum(2, None), u64::MAX);
-    assert_eq!(directory.maximum(2, Some("1")), u64::MAX);
-}
-
-#[test]
 fn split_wide_shard_by_bytes_keeps_original_order() {
     let layout = layout();
     let entries = (0..16).map(|n| entry(n, n, n + 1)).collect::<Vec<_>>();
@@ -458,71 +432,6 @@ fn split_wide_shard_by_bytes_keeps_original_order() {
         ids,
         entries.iter().map(|e| e.file.file_id()).collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn m9_legacy_patch_bindings_upgrade_without_object_rewrites() {
-    let layout = layout();
-    for version in [1, 2, 3] {
-        let mut file = entry(1, 1, 7);
-        if version == 3 {
-            file.patches = crate::format::FilePatches::new(
-                Some(object("data-old-fixed", ObjectKind::Data)),
-                vec![2].into(),
-                Some(object("data-old-dynamic", ObjectKind::Data)),
-            )
-            .unwrap();
-        }
-        let batch = Shard::build(&layout, std::slice::from_ref(&file))
-            .unwrap()
-            .batch;
-        let n = batch.num_columns() - if version == 3 { 2 } else { 5 };
-        let mut meta = batch.schema().metadata().clone();
-        meta.insert(
-            "kivodb.format".into(),
-            format!("analytics-zonemap-shard/{version}"),
-        );
-        let legacy = Arc::new(Schema::new_with_metadata(
-            batch.schema().fields()[..n].to_vec(),
-            meta,
-        ));
-        let old = stored(
-            Shard::checked(RecordBatch::try_new(legacy, batch.columns()[..n].to_vec()).unwrap())
-                .unwrap(),
-            1,
-        );
-        let decoded = Shard::decode(
-            old.shard.encode(caps()).unwrap().into(),
-            &old.object,
-            &layout,
-            caps(),
-            1,
-        )
-        .unwrap();
-        let bytes =
-            object_store::ObjectBytes::new(old.shard.encode(caps()).unwrap(), usize::MAX).unwrap();
-        let children = graph::children(&object_store::VerifiedBytes::hash(bytes), caps()).unwrap();
-        for binding in file.patches.objects() {
-            assert_eq!(
-                children
-                    .iter()
-                    .filter(|child| child.key.as_str() == binding.key())
-                    .count(),
-                1
-            );
-        }
-        let carried = decoded.entry(&layout, 0, 1024).unwrap();
-        assert_eq!(carried.patches, file.patches);
-        let rewritten = Shard::build(&layout, &[carried]).unwrap();
-        assert_eq!(
-            rewritten.entry(&layout, 0, 1024).unwrap().patches,
-            file.patches
-        );
-        assert_eq!(
-            rewritten.batch.schema().metadata()["kivodb.format"],
-            "analytics-zonemap-shard/4"
-        );
-    }
 }
 
 #[test]
@@ -604,11 +513,15 @@ fn m9_shared_patch_directory_checks_slots_and_independent_field_extents() {
         .downcast_ref::<BinaryArray>()
         .unwrap();
     let mut bytes = index.value(0).to_vec();
-    bytes[8] = 1; // Slot zero now has no binding.
+    bytes[44] = 1; // Slot zero now has no binding.
     let mut arrays = shard.batch.columns().to_vec();
     *arrays.last_mut().unwrap() = Arc::new(BinaryArray::from_vec(vec![&bytes]));
     let broken = RecordBatch::try_new(shard.batch.schema(), arrays).unwrap();
-    assert!(patches::decode(&broken, 0).is_err());
+    assert!(
+        Shard::checked(broken)
+            .and_then(|s| s.patch_bindings(0, 10))
+            .is_err()
+    );
 }
 
 #[test]
@@ -687,14 +600,14 @@ fn m9_mixed_directory_order_extents_and_gc() {
         .as_any()
         .downcast_ref::<BinaryArray>()
         .unwrap();
-    for offset in [9, 14, 54, 64] {
+    for offset in [9, 14, 34, 94, 114] {
         let mut bytes = index.value(0).to_vec();
         bytes[offset] ^= 1;
         let mut arrays = shard.batch.columns().to_vec();
         *arrays.last_mut().unwrap() = Arc::new(BinaryArray::from_vec(vec![&bytes]));
         let broken = RecordBatch::try_new(shard.batch.schema(), arrays).unwrap();
         assert!(matches!(
-            patches::decode(&broken, 0).and_then(bind),
+            Shard::checked(broken.clone()).and_then(|s| s.patch_bindings(0, 8193)),
             Err(FormatError::Corruption(_))
         ));
         let bytes =
@@ -703,6 +616,151 @@ fn m9_mixed_directory_order_extents_and_gc() {
         assert!(matches!(
             graph::children(&object_store::VerifiedBytes::hash(bytes), caps()),
             Err(crate::domain::error::EngineError::Corruption { .. })
+        ));
+    }
+}
+
+#[test]
+fn m9_patch_v5_roundtrip() {
+    use crate::domain::path::{CanonicalPath, Shape};
+    use crate::format::{FieldShape, PatchPack, Selector, Stream};
+    let path = CanonicalPath::new(vec!["a".into(), "β".into()], 64).unwrap();
+    let mut file = entry(1, 10, 20);
+    let mut proof = crate::format::PatchProof::default();
+    proof.fields.insert(
+        17,
+        FieldShape {
+            base: (Shape([1, 0, 0, 0, 0, 1]), 4),
+            ..Default::default()
+        },
+    );
+    proof
+        .members
+        .insert((17, path.clone()), Shape([3, 2, 2, 3, 0, 1]));
+    let mut p = PatchPack::new(
+        object("data-member", ObjectKind::Data),
+        17,
+        false,
+        1,
+        1,
+        (1, 1),
+        vec![(0, 0, 1)],
+    );
+    p = p.with_stream(Stream {
+        selector: Selector::Member(path.clone()),
+        codec: 2,
+        flags: 1,
+        slot: 0,
+        total: 1,
+    });
+    file.patches = file
+        .patches
+        .with_proof(Arc::new(proof))
+        .bind(vec![p], 10)
+        .unwrap();
+    let layout = layout();
+    let shard = Shard::build(&layout, std::slice::from_ref(&file)).unwrap();
+    let index = shard
+        .batch
+        .column_by_name("patch_index")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    let bytes = index.value(0);
+    assert_eq!(&bytes[..8], b"KPB5\x20\x00\x30\x00");
+    assert_eq!(bytes.len(), 32 + 168 + 60 + path.encoded().len() + 48);
+    assert_eq!(shard.entry(&layout, 0, 1024).unwrap().patches, file.patches);
+    for offset in [
+        0,
+        6,
+        8,
+        12,
+        16,
+        18,
+        20,
+        24,
+        26,
+        28,
+        200,
+        212,
+        bytes.len() - 40,
+        bytes.len() - 38,
+        bytes.len() - 22,
+        bytes.len() - 4,
+    ] {
+        let mut damaged = bytes.to_vec();
+        damaged[offset] ^= 128;
+        let mut columns = shard.batch.columns().to_vec();
+        *columns.last_mut().unwrap() = Arc::new(BinaryArray::from_vec(vec![&damaged]));
+        let batch = RecordBatch::try_new(shard.batch.schema(), columns).unwrap();
+        assert!(
+            Shard::checked(batch)
+                .and_then(|s| s.patch_bindings(0, 10))
+                .is_err(),
+            "offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn m9_path_clean_proofs() {
+    use crate::domain::path::CanonicalPath;
+    let key = |p: &str| CanonicalPath::new(p.split('.').map(str::to_owned).collect(), 64).unwrap();
+    let mut words = [0; 4];
+    bloom::include_path(&mut words, 7, &key("a.b.c"));
+    for p in ["a", "a.b", "a.b.c", "a.b.c.d"] {
+        assert!(bloom::overlaps(words, 7, &key(p)));
+    }
+    for p in ["a.d", "category", "a.b.d"] {
+        assert!(!bloom::overlaps(words, 7, &key(p)));
+    }
+    assert!(!bloom::overlaps(words, 8, &key("a.b.c")));
+    assert!(bloom::overlaps([u64::MAX; 4], 7, &key("category")));
+}
+
+#[test]
+fn m9_zonemap_unsupported_version_rejected() {
+    use crate::domain::error::EngineError;
+    let layout = layout();
+    let shard = Shard::build(&layout, &[entry(1, 0, 100)]).unwrap();
+    let encode = |version: &str| {
+        let mut schema = layout.shard.as_ref().clone();
+        schema.metadata.insert(
+            "kivodb.format",
+            format!("analytics-zonemap-shard/{version}"),
+        );
+        let batch = RecordBatch::try_new(Arc::new(schema), shard.batch.columns().to_vec()).unwrap();
+        codec::encode(&batch, caps()).unwrap()
+    };
+    let decode = |bytes: Vec<u8>| {
+        codec::decode_authenticated(bytes.into(), layout.shard.clone(), caps(), 4096)
+    };
+    for version in ["3", "4", "9"] {
+        let bytes = encode(version);
+        let err = decode(bytes.clone()).unwrap_err();
+        assert!(matches!(
+            err,
+            FormatError::Unsupported("zonemap shard format version")
+        ));
+        assert!(matches!(
+            crate::format::format_error(err),
+            EngineError::Unsupported { .. }
+        ));
+        let verified = object_store::VerifiedBytes::hash(
+            object_store::ObjectBytes::new(bytes, usize::MAX).unwrap(),
+        );
+        assert!(matches!(
+            graph::children(&verified, caps()),
+            Err(EngineError::Unsupported { .. })
+        ));
+    }
+    let mut truncated = encode("4");
+    truncated.pop();
+    for bytes in [truncated, encode("bad"), vec![0; 100]] {
+        assert!(matches!(
+            decode(bytes),
+            Err(FormatError::Corruption("zonemap IPC file"))
         ));
     }
 }

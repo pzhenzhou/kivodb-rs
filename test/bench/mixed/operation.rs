@@ -2,16 +2,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
 use kivodb::api::{
     Delete, EngineError, IndexTracker, OperationState, OperationTracker, Put, Reader, RecordCursor,
     Update, Visibility, Writer,
 };
 use kivodb::write::WriteTable;
+use tokio::sync::oneshot;
 use tokio::time::timeout_at;
 
 use crate::Result;
 use crate::settings::Policy;
-use crate::workload::{Generator, SchemaPhase};
+use crate::workload::{Generator, SchemaPhase, WriteBatch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mutation {
@@ -107,6 +109,7 @@ pub struct Completion {
 }
 
 pub struct ExecutionContext {
+    pub sample: Option<oneshot::Sender<Vec<RecordBatch>>>,
     pub table: WriteTable,
     pub generator: Arc<Generator>,
     pub deadline: Duration,
@@ -179,12 +182,21 @@ pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> C
                 let open_start = Instant::now();
                 let mut cursor = context.table.query(request).await?;
                 let opened = Instant::now();
+                let mut sample = context.sample.map(|send| (send, Vec::new()));
                 while let Some(batch) = cursor.next().await? {
                     output.first.get_or_insert_with(|| planned.elapsed());
                     output.rows += batch.num_rows() as u64;
                     output.bytes += batch.get_array_memory_size() as u64;
+                    if output.bytes > 65536 || output.rows > 4 {
+                        sample = None;
+                    } else if let Some((_, batches)) = &mut sample {
+                        batches.push(batch);
+                    }
                 }
                 let exhausted = Instant::now();
+                if let Some((send, batches)) = sample {
+                    let _ = send.send(batches);
+                }
                 let first = output.first.map(|elapsed| planned + elapsed);
                 output.engine_latency = Some(exhausted - submitted);
                 output.query = Some(RequestTrace {
@@ -238,6 +250,24 @@ pub(crate) fn apply_analytical_threads(
     }
 }
 
+impl WriteBatch {
+    pub async fn submit(
+        self,
+        table: &WriteTable,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<kivodb::api::PendingWrite, EngineError> {
+        match self {
+            Self::Delete(keys) => table.submit_delete(Delete { keys, timeout }).await,
+            Self::Update(records) => table.submit_update(Update { records, timeout }).await,
+            Self::Put(records) => table.submit_put(Put { records, timeout }).await,
+            Self::Paths(mut input) => {
+                input.timeout = timeout;
+                table.submit_update_paths(input).await
+            }
+        }
+    }
+}
+
 async fn execute_write(
     context: &ExecutionContext,
     op: Mutation,
@@ -254,7 +284,7 @@ async fn execute_write(
     let prep_start = Instant::now();
     let generator = context.generator.clone();
     let batch_ids = ids.to_vec();
-    let batch = tokio::task::spawn_blocking(move || generator.batch(&batch_ids, op, phase))
+    let batch = tokio::task::spawn_blocking(move || generator.prepare(&batch_ids, op, phase))
         .await
         .map_err(|err| format!("batch builder task failed: {err}"))??;
     output.preparation = Some(prep_start.elapsed());
@@ -270,26 +300,7 @@ async fn execute_write(
         output.timeout = true;
         return Err("write deadline expired before submission".into());
     }
-    let submit_result = match op {
-        Mutation::Delete => {
-            context
-                .table
-                .submit_delete(Delete::with_timeout(batch, remaining))
-                .await
-        }
-        Mutation::Update => {
-            context
-                .table
-                .submit_update(Update::with_timeout(batch, remaining))
-                .await
-        }
-        Mutation::Insert | Mutation::Correct => {
-            context
-                .table
-                .submit_put(Put::with_timeout(batch, remaining))
-                .await
-        }
-    };
+    let submit_result = batch.submit(&context.table, Some(remaining)).await;
     let ticket = match submit_result {
         Ok(ticket) => ticket,
         Err(error @ EngineError::AdmissionTimeout { .. }) => {

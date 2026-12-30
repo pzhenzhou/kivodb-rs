@@ -10,7 +10,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
 use datafusion::physical_expr::{PhysicalExpr, utils};
-use vortex::array::expr::{self, Expression, transform};
+use vortex::expr::{self, Expression, transform};
 use vortex::session::VortexSession;
 use vortex_datafusion::convert::{DefaultExpressionConverter, ExpressionConverter};
 
@@ -604,7 +604,7 @@ fn range_may_match<T: Ord>(min: T, max: T, op: BoundOp, target: T) -> bool {
     }
 }
 
-fn predicate_mask(
+pub(super) fn predicate_mask(
     expr: &Arc<dyn PhysicalExpr>,
     batch: &RecordBatch,
 ) -> Result<BooleanBuffer, EngineError> {

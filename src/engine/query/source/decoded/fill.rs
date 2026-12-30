@@ -10,10 +10,10 @@ use tokio::sync::OnceCell;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::StructArray;
 use vortex::array::arrays::struct_::StructArrayExt;
-use vortex::array::expr::pack;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
+use vortex::expr::pack;
 use vortex::file::VortexFile;
 use vortex::layout::scan::split_by::SplitBy;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
@@ -29,34 +29,6 @@ use crate::query::memory;
 
 type Elected = (usize, ColumnFill, FieldRead);
 type Filled = (usize, BorrowedColumn);
-
-/// Buffer headers, alignment, validity and view descriptors can dominate an
-/// encoded zero-length payload. Struct children have the same row domain.
-/// A variable-cardinality child needs its own certified length.
-fn conversion_space(dtype: &DataType, rows: usize) -> Option<usize> {
-    let header = 2048usize.saturating_add(rows.div_ceil(8));
-    match dtype {
-        DataType::Struct(fields) => fields.iter().try_fold(header, |size, field| {
-            Some(size.saturating_add(conversion_space(field.data_type(), rows)?))
-        }),
-        DataType::Utf8 | DataType::Utf8View | DataType::Binary | DataType::BinaryView => {
-            Some(header.saturating_add(rows.saturating_mul(16)))
-        }
-        DataType::Boolean => Some(header.saturating_add(rows.div_ceil(8))),
-        _ => dtype
-            .primitive_width()
-            .map(|w| header.saturating_add(rows.saturating_mul(w))),
-    }
-}
-
-// Only variable-width sizing inspects offsets, masks and dictionary codes.
-fn metadata_space(target: &DataType, rows: usize) -> usize {
-    if target.primitive_width().is_some() || target == &DataType::Boolean {
-        1024
-    } else {
-        rows * 96 + 1024
-    }
-}
 
 impl BaseScan {
     pub(super) async fn fill_elected(
@@ -155,10 +127,24 @@ impl BaseScan {
         let staging =
             MemoryConsumer::new("ordered block fill").register(self.reads.registration.memory());
         let _fill_timer = self.cache.column_fill(phase);
+        // Different SQL targets or residual paths can share one physical
+        // export. Keep each cache owner and its refusal independent.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut sources = std::collections::HashMap::new();
+        for (index, (_, _, read)) in fields.iter().enumerate() {
+            let group = *sources
+                .entry((&read.expr, read.field.data_type()))
+                .or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+            groups[group].push(index);
+        }
         let projection = pack(
-            fields
-                .iter()
-                .map(|(_, _, f)| (f.field.name().as_str(), f.expr.clone())),
+            groups.iter().map(|group| {
+                let read = &fields[group[0]].2;
+                (read.field.name().as_str(), read.expr.clone())
+            }),
             Nullability::NonNullable,
         );
         #[cfg(test)]
@@ -202,54 +188,76 @@ impl BaseScan {
             let record = chunk
                 .execute::<StructArray>(&mut ctx)
                 .map_err(from_vortex)?;
-            if record.iter_unmasked_fields().count() != fields.len() {
+            if record.iter_unmasked_fields().count() != groups.len() {
                 return Err(failure::corrupt("block projection width"));
             }
-            for (i, ((_, owner, read), input)) in
-                fields.iter().zip(record.iter_unmasked_fields()).enumerate()
-            {
-                let Some(column) = &mut columns[i] else {
+            for (group, input) in groups.iter().zip(record.iter_unmasked_fields()) {
+                if group.iter().all(|&i| columns[i].is_none()) {
                     continue;
-                };
+                }
                 let work = staging.new_empty();
+                let read = &fields[group[0]].2;
                 let target = read.field.data_type();
-                let limit = owner.payload_limit();
-                let accepted = (|| -> Result<bool, EngineError> {
-                    if work.try_grow(metadata_space(target, count)).is_err() {
-                        return Ok(false);
+                let export = (|| -> Result<Option<ArrayRef>, EngineError> {
+                    if work
+                        .try_grow(sizing::metadata_space(target, count))
+                        .is_err()
+                    {
+                        return Ok(None);
                     }
-                    let Some(bytes) =
-                        sizing::payload(input, target, self.executor.session(), &mut ctx)?
-                    else {
-                        return Ok(false);
+                    let Some(bytes) = sizing::payload(input, target, &mut ctx)? else {
+                        return Ok(None);
                     };
                     #[cfg(test)]
                     if crate::query::dynamic::probe::unknown_exact_size(_history) {
-                        return Ok(false);
+                        return Ok(None);
                     }
-                    let Some(headers) = conversion_space(target, count) else {
-                        return Ok(false);
+                    let Some(headers) = sizing::conversion_space(target, count) else {
+                        return Ok(None);
                     };
-                    if bytes.saturating_add(column.weight()) > limit
-                        || work
-                            .try_grow(bytes.saturating_add(headers).saturating_mul(4))
-                            .is_err()
+                    if group.iter().all(|&i| {
+                        let (_, owner, read) = &fields[i];
+                        columns[i].as_ref().is_none_or(|column| {
+                            read.extraction().is_none()
+                                && bytes.saturating_add(column.weight()) > owner.payload_limit()
+                        })
+                    }) || work
+                        .try_grow(bytes.saturating_add(headers).saturating_mul(4))
+                        .is_err()
                     {
-                        return Ok(false);
+                        return Ok(None);
                     }
-                    let a = self
-                        .executor
-                        .session()
-                        .arrow()
-                        .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
+                    let a = input
+                        .clone()
+                        .execute_arrow(Some(&read.field), &mut ctx)
                         .map_err(from_vortex)?;
-                    self.cache
-                        .append_column(column, &private_strings(a)?, phase, limit)
-                })();
-                match accepted {
-                    Ok(true) => {}
-                    Ok(false) | Err(EngineError::ResourceExhausted { .. }) => columns[i] = None,
-                    Err(e) => return Err(e),
+                    #[cfg(test)]
+                    self.cache.observations().decoded(&a);
+                    Ok(Some(a))
+                })()?;
+                for &i in group {
+                    let (Some(a), Some(column)) = (&export, &mut columns[i]) else {
+                        columns[i] = None;
+                        continue;
+                    };
+                    let (_, owner, read) = &fields[i];
+                    let charge = staging.new_empty();
+                    let accepted =
+                        super::materialize::for_cache(a.clone(), read, &charge, &self.cache, phase)
+                            .and_then(private_strings)
+                            .and_then(|array| {
+                                self.cache.append_column(
+                                    column,
+                                    &array,
+                                    phase,
+                                    owner.payload_limit(),
+                                )
+                            });
+                    match accepted {
+                        Ok(true) => {}
+                        Ok(false) | Err(EngineError::ResourceExhausted { .. }) => columns[i] = None,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             pos += count;
@@ -346,21 +354,22 @@ impl BaseScan {
             {
                 let stage = work.new_empty();
                 stage
-                    .try_grow(metadata_space(read.field.data_type(), count))
+                    .try_grow(sizing::metadata_space(read.field.data_type(), count))
                     .map_err(from_datafusion)?;
-                let session = self.executor.session();
-                let bytes =
-                    sizing::exact_payload(input, read.field.data_type(), session, &mut ctx)?
-                        .ok_or(EngineError::ResourceExhausted {
-                            resource: "selected column conversion",
-                        })?;
+                let bytes = sizing::exact_payload(input, read.field.data_type(), &mut ctx)?.ok_or(
+                    EngineError::ResourceExhausted {
+                        resource: "selected column conversion",
+                    },
+                )?;
                 stage
                     .try_grow(bytes.saturating_mul(4))
                     .map_err(from_datafusion)?;
-                let array = session
-                    .arrow()
-                    .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
+                let array = input
+                    .clone()
+                    .execute_arrow(Some(&read.field), &mut ctx)
                     .map_err(from_vortex)?;
+                #[cfg(test)]
+                self.cache.observations().decoded(&array);
                 chunks.push(super::materialize::exported(
                     array,
                     read,
@@ -389,9 +398,9 @@ impl BaseScan {
             return Ok(chunks.pop().unwrap());
         }
         let charge = work.new_empty();
-        let bytes = chunks.iter().fold(4096usize, |n, a| {
-            n.saturating_add(a.get_array_memory_size())
-        });
+        let bytes = chunks
+            .iter()
+            .fold(0usize, |n, a| n.saturating_add(a.get_array_memory_size()));
         charge
             .try_grow(bytes.saturating_mul(2))
             .map_err(from_datafusion)?;
@@ -404,5 +413,7 @@ impl BaseScan {
 #[cfg(test)]
 #[test]
 fn fill_reserves_view_descriptors_even_for_an_empty_string_payload() {
-    assert!(conversion_space(&DataType::Utf8, WINDOW).unwrap() >= WINDOW * 16);
+    for target in [DataType::Utf8, DataType::Utf8View] {
+        assert!(sizing::conversion_space(&target, WINDOW).unwrap() >= WINDOW * size_of::<u128>());
+    }
 }

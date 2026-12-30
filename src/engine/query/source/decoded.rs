@@ -10,18 +10,20 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::stream;
 use tokio::sync::OnceCell;
-use vortex::array::expr::{Expression, col, pack};
 use vortex::dtype::Nullability;
+use vortex::expr::{Expression, col, pack};
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
-use super::{BaseScan, FileScan, ScanOptions, sizing};
+use super::{BaseScan, FileScan, ScanOptions, patches, sizing};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::domain::path::CanonicalPath;
 use crate::query::access::ProjectionSlot;
 use crate::query::cache::columns::{BorrowedColumn, ColumnCache, ColumnKey};
 use crate::query::cache::observation::ColumnPhase;
 use crate::query::cache::strings;
 use crate::query::dynamic::extract::{self, ColumnExtraction};
+use crate::query::dynamic::projection::variant_physical_type;
 use crate::query::error::{from_datafusion, from_vortex, to_datafusion};
 use crate::query::memory;
 use crate::query::snapshot::{BLOCK_ROWS, BlockVisibility};
@@ -55,36 +57,13 @@ enum Materialization {
     Path(Arc<Field>, extract::VirtualDynamicColumn),
 }
 
-// Variant kernels consume offset-backed wire bytes. Internal shredded fields
-// do not use DataFusion view kernels; standalone string slots still do.
-fn variant_physical_type(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::BinaryView => DataType::Binary,
-        DataType::Utf8View => DataType::Utf8,
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|field| {
-                    Arc::new(
-                        field
-                            .as_ref()
-                            .clone()
-                            .with_data_type(variant_physical_type(field.data_type())),
-                    )
-                })
-                .collect(),
-        ),
-        _ => data_type.clone(),
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn variant_export_uses_compact_children_within_fill_budget() {
     use arrow_array::{BinaryViewArray, StringViewArray, StructArray};
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
     use vortex::session::VortexSession;
 
     let binary: ArrayRef = Arc::new(BinaryViewArray::from_iter(
@@ -113,29 +92,52 @@ fn variant_export_uses_compact_children_within_fill_budget() {
     let session = VortexSession::default();
     let encoded = session.arrow().from_arrow_array(input, true).unwrap();
     let mut ctx = session.create_execution_ctx();
-    let bytes = sizing::payload(&encoded, &target, &session, &mut ctx)
+    let bytes = sizing::payload(&encoded, &target, &mut ctx)
         .unwrap()
         .unwrap();
     let reservation = WINDOW * 96 + 1024 + bytes * 4;
-    let output = session
-        .arrow()
-        .execute_arrow(
-            encoded,
-            Some(&Field::new("v", target.clone(), true)),
-            &mut ctx,
-        )
+    let output = encoded
+        .execute_arrow(Some(&Field::new("v", target.clone(), true)), &mut ctx)
         .unwrap();
     assert_eq!(output.data_type(), &target);
     assert!(output.get_array_memory_size() <= reservation);
 }
 
 impl FieldRead {
+    fn extraction(&self) -> Option<&extract::VirtualDynamicColumn> {
+        match &self.materialization {
+            Materialization::Partial(v) | Materialization::Path(_, v) if !v.json_root() => Some(v),
+            _ => None,
+        }
+    }
+
+    fn cached(&self) -> std::borrow::Cow<'_, Self> {
+        if let Some(spec) = self.extraction() {
+            let mut read = self.clone();
+            read.resolve_path(spec);
+            std::borrow::Cow::Owned(read)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     fn fixed(&self, file: &FileScan) -> bool {
         file.visibility
             .file()
             .patches()
             .legacy(crate::format::LegacyPatch::Fixed)
             .is_some_and(|o| *o.digest() == self.key.digest)
+    }
+
+    fn output_type<'a>(&'a self, target: &'a DataType) -> &'a DataType {
+        match &self.materialization {
+            Materialization::Declared(field)
+                if field.metadata().contains_key("kivodb.variant_encoding") =>
+            {
+                field.data_type()
+            }
+            _ => target,
+        }
     }
 
     fn predicate_type(&self) -> &DataType {
@@ -207,10 +209,7 @@ impl BaseScan {
                                 [
                                     (
                                         "metadata",
-                                        vortex::array::expr::get_item(
-                                            "metadata",
-                                            col(name.as_str()),
-                                        ),
+                                        vortex::expr::get_item("metadata", col(name.as_str())),
                                     ),
                                     ("leaf", extract::vortex_leaf_expr(name, &spec.field_names)),
                                 ],
@@ -230,11 +229,28 @@ impl BaseScan {
                                 Materialization::Partial(spec.clone()),
                             )
                         }
-                        ColumnExtraction::Unshredded => (
-                            col(name.as_str()),
-                            stored_type.clone(),
-                            Materialization::Path(declared.clone(), spec.clone()),
-                        ),
+                        ColumnExtraction::Unshredded => {
+                            let (expr, dtype) = if let Some(expr) =
+                                crate::query::dynamic::projection::Paths::residual(actual, [spec])
+                            {
+                                let dtype = expr
+                                    .return_dtype(footer.footer.dtype())
+                                    .map_err(from_vortex)?;
+                                let field = self
+                                    .schemas
+                                    .arrow
+                                    .to_arrow_field(name, &dtype)
+                                    .map_err(from_vortex)?;
+                                (expr, field.data_type().clone())
+                            } else {
+                                (col(name.as_str()), stored_type.clone())
+                            };
+                            (
+                                expr,
+                                dtype,
+                                Materialization::Path(declared.clone(), spec.clone()),
+                            )
+                        }
                     }
                 }
             };
@@ -252,10 +268,16 @@ impl BaseScan {
                 physical = DataType::Utf8View;
             }
             let mut key = keys[index].clone();
-            key.target = physical.clone();
-            if matches!(materialization, Materialization::Path(..)) {
-                key.path.clear();
-                key.nested.clear();
+            if matches!(&materialization,Materialization::Path(_,v) if v.json_root())
+                || !matches!(
+                    materialization,
+                    Materialization::Path(..) | Materialization::Partial(_)
+                )
+            {
+                key.target = physical.clone();
+            }
+            if matches!(slot, ProjectionSlot::Virtual(v) if v.json_root()) {
+                debug_assert!(key.path.is_empty() && matches!(key.target, DataType::Struct(_)));
             }
             reads.push(FieldRead {
                 expr,
@@ -278,7 +300,9 @@ impl BaseScan {
         exact: Option<Exact>,
     ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
         #[cfg(test)]
-        if crate::query::dynamic::probe::reference(file.visibility.schema.identity()) {
+        if crate::query::dynamic::probe::reference(file.visibility.schema.identity())
+            || crate::query::dynamic::probe::force_residual(file.visibility.schema.identity())
+        {
             return Ok(None);
         }
         if rows.is_empty() || options.fetch == Some(0) {
@@ -299,13 +323,18 @@ impl BaseScan {
             .projection
             .with_inputs(&filter.inputs(), options.stored.fields().len());
         let slots = projection.slots_or_all(options.stored.fields().len());
+        // Complex overlaps use the streaming reducer, including predicate inputs.
+        if slots.iter().any(|s| {
+            matches!(s, ProjectionSlot::Virtual(v) if !v.json_root())
+                && patches::needs_document(&file.visibility, s, rows)
+        }) {
+            return Ok(None);
+        }
         let mut fields = options.output.fields().to_vec();
         for slot in &slots[output_slots.len()..] {
             fields.push(match slot {
                 ProjectionSlot::Real(index) => options.stored.field(*index).clone().into(),
-                ProjectionSlot::Virtual(spec) => {
-                    Arc::new(Field::new(&spec.name, spec.target_type.clone(), true))
-                }
+                ProjectionSlot::Virtual(spec) => Arc::new(spec.field()),
             });
         }
         let refs = file.visibility.file().patches();
@@ -364,9 +393,19 @@ impl BaseScan {
             Ok::<_, EngineError>(())
         };
         let (visible, ()) = futures_util::try_join!(self.block_visibility(file), footer)?;
-        let Some(reads) = self.fields(file, options, &slots, &slot_keys)? else {
+        let Some(mut reads) = self.fields(file, options, &slots, &slot_keys)? else {
             return Ok(None);
         };
+        // A patched JSON projection still owns a physical root. Materialize
+        // selected Variant rows and render only after the ordered overlays.
+        for (slot, read) in slots.iter().zip(&mut reads) {
+            if matches!(slot,ProjectionSlot::Virtual(v) if v.json_root())
+                && patches::needs_document(&file.visibility, slot, rows)
+                && let Materialization::Path(field, _) = &read.materialization
+            {
+                read.materialization = Materialization::Declared(field.clone());
+            }
+        }
         let plan =
             MemoryConsumer::new("physical block plan").register(self.reads.registration.memory());
         let bytes = reads.iter().fold(0usize, |n, r| {
@@ -477,13 +516,15 @@ impl BaseScan {
     }
 }
 
+type PatchKey = (u64, Option<CanonicalPath>);
+
 /// A cursor owns only the current block's leases and the file-scoped input state.
 struct Cursor {
     phases: [load::PhasePlan; 2],
     clean_block: bool,
     excluded: Vec<bool>,
     resolved: Vec<Option<FieldRead>>,
-    sparse_blocks: std::collections::BTreeMap<u64, Arc<super::columns::SparseInput>>,
+    sparse_blocks: std::collections::BTreeMap<PatchKey, Arc<super::columns::SparseInput>>,
     file: FileScan,
     input: Arc<OnceCell<vortex::file::VortexFile>>,
     cache: Arc<ColumnCache>,
@@ -536,7 +577,14 @@ impl Cursor {
         selection: Option<&selection::Selection>,
         work: &MemoryReservation,
     ) -> Result<ArrayRef, EngineError> {
-        let slot = &self.slots[i];
+        let deferred = match (&self.slots[i], &self.reads[i].materialization) {
+            (ProjectionSlot::Virtual(spec), Materialization::Declared(_)) if spec.json_root() => {
+                Some(spec)
+            }
+            _ => None,
+        };
+        let physical = deferred.map(|v| ProjectionSlot::Real(v.source_index));
+        let slot = physical.as_ref().unwrap_or(&self.slots[i]);
         let ordinals = range.start as u64..range.end as u64;
         let sparse = if self.needs_sparse(i) {
             Some(
@@ -546,10 +594,10 @@ impl Cursor {
                     .get()
                     .ok_or_else(|| failure::corrupt("unloaded sparse projection"))?,
             )
-        } else if self.resolved[i].is_some() {
+        } else if self.resolved[i].is_some() || !self.file.visibility.patched(slot) {
             None
         } else {
-            self.sparse_blocks.get(&self.reads[i].key.field)
+            self.sparse_blocks.get(&self.patch_key(i))
         };
         let persisted = if let Some(sparse) = sparse {
             #[cfg(test)]
@@ -557,6 +605,16 @@ impl Cursor {
                 self.file.visibility.schema.identity(),
                 "overlay",
             );
+            #[cfg(test)]
+            if matches!(slot, ProjectionSlot::Real(index)
+                if matches!(self.file.visibility.schema.fields()[*index].logical_type,
+                    crate::common::schema::LogicalType::Dynamic))
+            {
+                crate::query::dynamic::probe::root_overlay(
+                    self.file.visibility.schema.identity(),
+                    base.len(),
+                );
+            }
             let charge = work.new_empty();
             let merged = match selection {
                 Some(sel) => sparse.overlay(
@@ -582,7 +640,7 @@ impl Cursor {
         } else {
             base
         };
-        match selection {
+        let updated = match selection {
             Some(sel) => self
                 .file
                 .visibility
@@ -591,6 +649,10 @@ impl Cursor {
                 .file
                 .visibility
                 .replace_range(slot, persisted, ordinals),
+        }?;
+        match deferred {
+            Some(spec) => extract::extract_from_unshredded(&updated, spec),
+            None => Ok(updated),
         }
     }
 }
@@ -674,12 +736,13 @@ impl BaseScan {
         cursor.clean_block = patches
             .legacy(crate::format::LegacyPatch::Dynamic)
             .is_none()
-            && !cursor
-                .reads
-                .iter()
-                .any(|read| patches.block(read.key.field, block as u64).is_some());
+            && !cursor.reads.iter().any(|read| {
+                patches
+                    .packs()
+                    .any(|p| p.field() == read.key.field && p.span(block as u64).is_some())
+            });
         let mut ready = vec![None; cursor.reads.len()];
-        self.phase(cursor, &mut ready, ColumnPhase::Predicate)
+        self.phase(cursor, &mut ready, ColumnPhase::Predicate, 0)
             .await?;
         let mask = if cursor.filter.has_row_filter() {
             let columns = Windows::new(&ready, origin);
@@ -693,12 +756,14 @@ impl BaseScan {
         } else {
             visible
         };
-        if mask.count_set_bits() == 0 {
+        let surviving = mask.count_set_bits().min(cursor.remaining);
+        if surviving == 0 {
             return Ok(None);
         }
         #[cfg(test)]
         crate::query::dynamic::probe::pause_output(cursor.file.visibility.schema.identity()).await;
-        self.phase(cursor, &mut ready, ColumnPhase::Output).await?;
+        self.phase(cursor, &mut ready, ColumnPhase::Output, surviving)
+            .await?;
         Ok(Some(OutputBlock {
             windows: Windows::new(&ready[..cursor.output.fields().len()], origin),
             mask,
@@ -763,8 +828,8 @@ impl BaseScan {
                 column.output(
                     r.start,
                     &selected,
-                    cursor.cached_read(i),
-                    field.data_type(),
+                    &cursor.cached_read(i).cached(),
+                    cursor.reads[i].output_type(field.data_type()),
                     work,
                     &self.cache,
                     provenance,
@@ -798,7 +863,7 @@ impl BaseScan {
             let value = if let Some(column) = &columns.columns[i] {
                 materialize::all(
                     column.slice(rows.clone()),
-                    cursor.cached_read(i),
+                    &cursor.cached_read(i).cached(),
                     charge,
                     &self.cache,
                     ColumnPhase::Predicate,

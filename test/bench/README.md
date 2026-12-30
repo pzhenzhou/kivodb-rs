@@ -104,3 +104,95 @@ inserts and delayed completion positions. It does not replace original results.
 For this variant, the `random` selector means uniform new IDs in existing gaps;
 `hot` overwrite cases are omitted. Clock rollback and restart correctness stay
 with the existing operation-ID tests.
+
+# Dynamic field reads and Patch writes
+
+Use the existing `kivodb-bench` executable. The default workload is still
+device-rich. The independent [schema](workloads/dynamic-focus.sql) models
+events in a hybrid table. It clusters by timestamp and event ID and has a
+Bloom key on device ID. Site ID and event name complete the five static
+columns. Each Update assigns only the Dynamic `value`. Correct replaces a
+record.
+
+The [workload](workloads/dynamic-focus.toml) puts a 16-byte dense token,
+an eight-byte category, a mixed-type field and five 64-byte siblings in each
+document. Each sibling combines two independently salted MD5 hex strings.
+Every fifth `mixed_val` is
+nonnumeric text. Its BIGINT extraction returns NULL. Each event has one
+of 64 sparse paths (1.5625% per path). After activation, about one quarter
+of generated events also have one of the next 64 paths. The activation
+occurs halfway through the first mixed write round.
+
+Each query groups one hour of events by event name and returns at most
+four rows. Performance runs use the weights below. Smoke runs cycle
+through every query and policy. Windows can look back up to 24 hours.
+
+| Query | Weight | Measurement |
+|---|---:|---|
+| `dense` | 20 | Total token length |
+| `sparse` | 15 | Populated `attr_000` values |
+| `missing` | 10 | Count of absent values |
+| `mixed` | 15 | Numeric and nonnumeric counts |
+| `multi` | 20 | Token length plus numeric and sparse counts |
+| `dynamic-in` | 15 | Events in four categories |
+| `whole` | 5 | Total bytes after converting each document to JSON |
+
+Set `BIN` to the benchmark executable. From the repository root, use
+these common arguments for a three-million-row run. Supply the deployment's
+engine configuration with `--engine-config` for AWS performance runs.
+
+```sh
+set -- --schema test/bench/workloads/dynamic-focus.sql \
+    --workload test/bench/workloads/dynamic-focus.toml \
+    --preload-rows 3000000 --rows-per-event-hour 70000 \
+    --preload-batch-rows 1000 --batch-rows 100 --active-rows 200000
+
+"$BIN" "$@" --mode mixed --run-kind performance --engine-config "$ENGINE_CONFIG" \
+    --duration 12m --warmup-seconds 60 --steps 0.5,1.0 \
+    --read-qps 24 --write-batches-per-sec 120 \
+    --read-concurrency 12 --write-concurrency 16 \
+    --policies real_time,indexed,wait_indexed --hot-window-percent 70 \
+    --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2
+
+"$BIN" "$@" --mode cold-read --queries dense --policies indexed --hot-window-percent 100
+"$BIN" "$@" --mode warm-read --queries dense --policies indexed --hot-window-percent 100 \
+    --warmup-seconds 60 --read-qps 24
+"$BIN" "$@" --mode write --insert-weight 0 --update-weight 100 --correct-weight 0 --delete-weight 0
+```
+
+The three timed rounds use 0, 60 and 120 write batches per second.
+Each lasts 240 seconds. For scale tests, replace `--preload-rows` with
+`--row-steps 1000000,2000000,3000000`. Each target runs every configured
+step. There is no read-only baseline in that plan. Top-ups can increase
+the live row count. They cannot shrink it.
+
+The isolated examples default to loopback smoke. Both read modes close
+and reopen the drained database with fresh S3 clients and an empty engine
+cache. Recovery may read metadata. Cold mode runs one query. Warm mode
+runs an untimed warmup before measurement. All isolated modes run the nine
+correctness checks after the last measured drain. Set the hot window to
+100% for the latest hour and select a single query and policy for pairs.
+
+Use the read pool's `s3_transport.read.get_body_bytes` delta from `start`
+through `after_drain`. Independent invocations create separate databases.
+The paired test reopens one installed manifest per size for each query.
+It also checks actual result cells against the input for both hours.
+The whole-document query incurs JSON conversion CPU cost. Compare GET
+bytes separately from latency.
+
+The size checks divide raw Variant metadata plus value bytes and
+`preload.base_vortex_bytes` by `16 × preload rows`. The Base figure
+includes the static columns and file overhead. The driver inventories
+files only for workloads with `report_base_vortex_bytes = true`. The
+size target is 10–30×. The cold whole/dense GET target is at least 10×.
+These are calibration criteria, independent of the capacity verdict.
+
+Run the loopback checks with Docker available. Stop the fixture after
+both checks, including when a calibration criterion fails.
+
+```sh
+make e2e-up
+python3 -B test/bench/mixed/dynamic_smoke.py "$BIN" tmp/dynamic-smoke
+cargo test --locked --test kivodb_bench_tests same_manifest_dynamic_calibration -- --ignored --nocapture
+make e2e-down
+```

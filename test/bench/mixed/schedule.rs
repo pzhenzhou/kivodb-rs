@@ -10,6 +10,7 @@ use crate::workload::{Generator, SchemaPhase, mix};
 pub struct Clock {
     pub next: Instant,
     pub ordinal: u64,
+    pub max_requests: Option<u64>,
     rate: f64,
     arrival: Arrival,
     seed: u64,
@@ -21,6 +22,7 @@ impl Clock {
         Self {
             next: if rate == 0.0 { end } else { start },
             ordinal: 0,
+            max_requests: None,
             rate,
             arrival,
             seed,
@@ -46,6 +48,10 @@ impl Clock {
 
     pub fn advance(&mut self, end: Instant) {
         self.ordinal += 1;
+        if self.max_requests == Some(self.ordinal) {
+            self.next = end;
+            return;
+        }
         let max_offset = end.saturating_duration_since(self.start).as_secs_f64();
         let target = match self.arrival {
             Arrival::Steady => {
@@ -231,8 +237,8 @@ pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
                     read_rate: settings.read_qps * read_scale,
                     write_rate: step * settings.write_batches_per_sec,
                     duration: round_duration(index),
-                    is_mixed: true,
-                    mixed_index: Some(mixed_idx),
+                    is_mixed: settings.mode.is_mixed(),
+                    mixed_index: settings.mode.is_mixed().then_some(mixed_idx),
                     target_rows: if step_index == 0 { Some(target) } else { None },
                 });
                 next_round_id += 1;
@@ -241,7 +247,7 @@ pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
         }
         return plans;
     }
-    if settings.read_qps > 0.0 {
+    if settings.mode.read_only() || (settings.mode.is_mixed() && settings.read_qps > 0.0) {
         let index = plans.len();
         plans.push(RoundPlan {
             round_id: next_round_id,
@@ -252,6 +258,9 @@ pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
             mixed_index: None,
             target_rows: Some(settings.preload_rows),
         });
+        if settings.mode.read_only() {
+            return plans;
+        }
         next_round_id += 1;
     }
     for (step_index, step) in settings.steps.iter().enumerate() {
@@ -262,8 +271,8 @@ pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
             read_rate: settings.read_qps * read_scale,
             write_rate: step * settings.write_batches_per_sec,
             duration: round_duration(index),
-            is_mixed: true,
-            mixed_index: Some(step_index),
+            is_mixed: settings.mode.is_mixed(),
+            mixed_index: settings.mode.is_mixed().then_some(step_index),
             target_rows: None,
         });
         next_round_id += 1;

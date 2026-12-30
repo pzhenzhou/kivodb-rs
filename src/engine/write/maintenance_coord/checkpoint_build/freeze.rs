@@ -1,11 +1,12 @@
 //! Freeze one proposal against the current visible directories.
-use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
+
 use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidates, charge};
-use crate::checkpoint::analytics::{format_error, schedule_error};
+use crate::checkpoint::analytics::format_error;
 use crate::checkpoint::compaction::catalog::{Catalog, FileChange};
 use crate::checkpoint::{bound, corrupt};
 use crate::common::config::AnalyticsFormatLimits;
@@ -22,7 +23,7 @@ use crate::resources::Retained;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::{
     Coverage, DataFileRef, DirectoryKind, FileState, ObjectKind, ObjectRef, PageRef, SelectionMode,
-    SelectionRoot, SubtreeSummary, read, row_selection, selection_span,
+    SelectionRoot, SubtreeSummary, row_selection, selection_span,
 };
 use crate::visibility::ReadView;
 use crate::wal::{CommitBody, SchemaDefinition};
@@ -256,6 +257,41 @@ impl<S: DataObjects + 'static> Ready<S> {
         } else {
             None
         };
+        for i in 0..state.data.files.len() {
+            let file = &state.data.files[i];
+            let name = format!("metadata-{}", file.id);
+            if state.objects.contains_key(&name) {
+                continue;
+            }
+            let mut refs = Vec::with_capacity(1 + file.blooms.len());
+            let sparse_name = format!("sparse-{}", file.id);
+            let sparse_ref = state
+                .objects
+                .get(&sparse_name)
+                .cloned()
+                .ok_or_else(|| corrupt("missing uploaded sparse reference"))?;
+            refs.push((None, sparse_ref));
+            for (key, _) in &file.blooms {
+                let bloom_name = format!("bloom-{}-{key}", file.id);
+                let bloom_ref = state
+                    .objects
+                    .get(&bloom_name)
+                    .cloned()
+                    .ok_or_else(|| corrupt("missing uploaded bloom reference"))?;
+                refs.push((Some(*key), bloom_ref));
+            }
+            // This descriptor contains only object identities. Statistics and
+            // Bloom payloads stay in their binary artifacts.
+            self.issue_object(
+                state,
+                &name,
+                ObjectKind::FileMetadata,
+                serde_json::to_vec(&refs).map_err(corrupt)?,
+                caps,
+            )
+            .await?;
+        }
+        state.finish_uploads().await?;
         let mut statistics = Vec::new().into_iter();
         for i in 0..state.data.files.len() {
             if statistics.len() == 0 {
@@ -296,34 +332,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .get(&data_name)
                 .cloned()
                 .ok_or_else(|| corrupt("missing uploaded data reference"))?;
-            let mut refs = Vec::with_capacity(1 + file.blooms.len());
-            let sparse_name = format!("sparse-{}", file.id);
-            let sparse_ref = state
-                .objects
-                .get(&sparse_name)
-                .cloned()
-                .ok_or_else(|| corrupt("missing uploaded sparse reference"))?;
-            refs.push((None, sparse_ref));
-            for (key, _) in &file.blooms {
-                let bloom_name = format!("bloom-{}-{key}", file.id);
-                let bloom_ref = state
-                    .objects
-                    .get(&bloom_name)
-                    .cloned()
-                    .ok_or_else(|| corrupt("missing uploaded bloom reference"))?;
-                refs.push((Some(*key), bloom_ref));
-            }
-            // This descriptor contains only object identities. Statistics and
-            // Bloom payloads stay in their binary artifacts.
-            let metadata = self
-                .object(
-                    state,
-                    &format!("metadata-{}", file.id),
-                    ObjectKind::FileMetadata,
-                    serde_json::to_vec(&refs).map_err(corrupt)?,
-                    caps,
-                )
-                .await?;
+            let metadata = state.receipt(&format!("metadata-{}", file.id))?;
             let descriptor = Arc::new(
                 DataFileRef::new(
                     file.id.clone(),
@@ -369,6 +378,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                 file_state
             };
             let file_state = state.physical.bind(i, file_state, &state.objects)?;
+            let bindings = file_state.patches().clone().with_proof(file.proof.clone());
+            let file_state = file_state.with_patches(bindings);
             let statistics = statistics
                 .next()
                 .ok_or_else(|| corrupt("missing staged statistics"))?;
@@ -471,131 +482,213 @@ impl<S: DataObjects + 'static> Ready<S> {
             None => None,
         };
         let mut live = self.view.roots().overlays();
+        let deadline = state
+            .deadline
+            .ok_or_else(|| corrupt("selection deadline"))?;
+        let selection_cap = format.limits().selection_page;
+        let mut deferred = None;
         loop {
-            let entry;
-            let (key, overlay) = if let Some(hits) = &mut hits {
-                let Some(next) = hits.next(&previous, &self.config).await? else {
-                    break;
+            let mut jobs = Vec::new();
+            while jobs.len() < self.metadata_width() {
+                let next = if deferred.is_some() {
+                    deferred.take()
+                } else if let Some(hits) = &mut hits {
+                    hits.next(&previous, &self.config).await?
+                } else {
+                    live.next().map(|(k, o)| (k.clone(), o.clone()))
                 };
-                entry = next;
-                (&entry.0, &entry.1)
-            } else {
-                let Some(next) = live.next() else { break };
-                next
-            };
-            let file = previous
-                .files
-                .as_ref()
-                .ok_or_else(|| corrupt("missing file metadata"))?
-                .file(key)
-                .map_err(format_error)?
-                .ok_or_else(|| corrupt("overlay file absent from captured directory"))?;
-            if FileKey::from_file(file.data()) != *key {
-                return Err(corrupt("overlay FileID"));
-            }
-            bound(
-                "selection directory mutations",
-                overlay.page_numbers().len() as u64 * 512 + mutation_bytes,
-                self.config.memory_bytes,
-            )?;
-            let mut changes = BTreeMap::new();
-            for number in overlay.page_numbers() {
-                let (start, end) =
-                    selection_span(file.data().row_count(), number).map_err(format_error)?;
-                let prior = self
-                    .prior_deletions(&previous, &file, number, deadline)
-                    .await?;
-                if !prior.belongs_to(overlay.domain()) || prior.cardinality() > end - start {
-                    return Err(corrupt("deletion source domain"));
+                let Some((key, overlay)) = next else { break };
+                let file = previous
+                    .files
+                    .as_ref()
+                    .ok_or_else(|| corrupt("missing file metadata"))?
+                    .file(&key)
+                    .map_err(format_error)?
+                    .ok_or_else(|| corrupt("overlay file absent from captured directory"))?;
+                if FileKey::from_file(file.data()) != key {
+                    return Err(corrupt("overlay FileID"));
                 }
-                let mut positions = Vec::new();
-                let mut prior_count = 0;
-                let hidden = overlay.page_mask(number);
-                for ordinal in start..end {
-                    let deleted = prior.contains(ordinal).map_err(format_error)?;
-                    prior_count += u64::from(deleted);
-                    if deleted || hidden(ordinal - start).map_err(format_error)? {
-                        positions.push(ordinal);
+                bound(
+                    "selection directory mutations",
+                    overlay.page_numbers().len() as u64 * 512 + mutation_bytes,
+                    self.config.memory_bytes,
+                )?;
+
+                let legacy = file
+                    .patches()
+                    .legacy(crate::format::LegacyPatch::Dynamic)
+                    .is_some();
+                if legacy && !jobs.is_empty() {
+                    deferred = Some((key, overlay));
+                    break;
+                }
+                let extra = if jobs.is_empty() {
+                    0
+                } else {
+                    self.config.analytics_materialize_bytes() / 2
+                };
+                let lease = match self
+                    .decode_lease(format.limits().zonemap.decoded.saturating_add(extra))
+                {
+                    Ok(lease) => lease,
+                    Err(
+                        EngineError::ReservationRejected(_) | EngineError::ResourceExhausted { .. },
+                    ) if !jobs.is_empty() => {
+                        deferred = Some((key, overlay));
+                        break;
                     }
+                    Err(e) => return Err(e),
+                };
+                jobs.push(
+                    async move {
+                        let mut pages = self.selection_pages(Some(deadline), &file, lease).await?;
+                        if &row_selection::Domain::from_root(file.deleted()) != overlay.domain() {
+                            return Err(corrupt("deletion source domain"));
+                        }
+                        for number in overlay.page_numbers() {
+                            let (start, end) = selection_span(file.data().row_count(), number)
+                                .map_err(format_error)?;
+                            let cardinality = pages.cardinality(number);
+                            if cardinality > end - start {
+                                return Err(corrupt("deletion source domain"));
+                            }
+                            let mut positions = Vec::new();
+                            let mut prior_count = 0;
+                            let hidden = overlay.page_mask(number);
+                            {
+                                let prior = pages.page_mask(number);
+                                for ordinal in start..end {
+                                    let deleted = prior(ordinal - start);
+                                    prior_count += u64::from(deleted);
+                                    if deleted || hidden(ordinal - start).map_err(format_error)? {
+                                        positions.push(ordinal);
+                                    }
+                                }
+                            }
+                            if prior_count != cardinality {
+                                return Err(corrupt("deletion source page extent"));
+                            }
+                            let merged = row_selection::RowSelection::new(
+                                overlay.domain().clone(),
+                                row_selection::Membership::Positions(Arc::new(positions)),
+                            )
+                            .map_err(format_error)?;
+                            let page = row_selection::SelectionPage::from_selection(
+                                &merged,
+                                number,
+                                selection_cap,
+                            )
+                            .map_err(format_error)?
+                            .ok_or_else(|| corrupt("empty changed deletion page"))?;
+                            pages.replace(page);
+                        }
+
+                        let mut retire = Vec::new();
+                        let trimmed = if legacy {
+                            None
+                        } else {
+                            self.trim_sparse(
+                                None,
+                                deadline,
+                                &file,
+                                &overlay,
+                                &pages,
+                                self.cut.as_ref().map(|c| &c.columns),
+                                &mut retire,
+                            )
+                            .await?
+                        };
+                        Ok::<_, EngineError>((key, file, overlay, pages, legacy, trimmed, retire))
+                    }
+                    .boxed(),
+                );
+                if legacy {
+                    break;
                 }
-                if prior_count != prior.cardinality() {
-                    return Err(corrupt("deletion source page extent"));
-                }
-                let merged = row_selection::RowSelection::new(
-                    overlay.domain().clone(),
-                    row_selection::Membership::Positions(Arc::new(positions)),
-                )
-                .map_err(format_error)?;
-                let page = row_selection::SelectionPage::from_selection(
-                    &merged,
-                    number,
-                    format.limits().selection_page,
-                )
-                .map_err(format_error)?
-                .ok_or_else(|| corrupt("empty changed deletion page"))?;
-                changes.insert(number, page);
             }
-            let (object, cardinality) = self.selection_object(state, &file, changes).await?;
-            if cardinality == file.data().row_count() {
+            if jobs.is_empty() {
+                break;
+            }
+            let mut prepared = Vec::new();
+            for job in futures_util::future::join_all(jobs).await {
+                let (key, file, overlay, pages, legacy, mut trimmed, mut retire) = job?;
+                let (bytes, cardinality) = self.selection_bytes(&pages)?;
+                let name = format!("selection-{}", file.data().file_id());
+                self.issue_object(
+                    state,
+                    &name,
+                    ObjectKind::Selection,
+                    bytes,
+                    format.limits().zonemap,
+                )
+                .await?;
+                if legacy {
+                    state.finish_uploads().await?;
+                    trimmed = self
+                        .trim_sparse(
+                            Some(state),
+                            deadline,
+                            &file,
+                            &overlay,
+                            &pages,
+                            self.cut.as_ref().map(|c| &c.columns),
+                            &mut retire,
+                        )
+                        .await?;
+                }
+                prepared.push((key, file, name, cardinality, trimmed, retire));
+            }
+            state.finish_uploads().await?;
+            for (key, file, name, cardinality, trimmed, retire) in prepared {
+                let object = state.receipt(&name)?;
                 self.retire_selection(state, &file, None, &mut retired)
                     .await?;
-            } else {
-                let numbers: Vec<_> = overlay.page_numbers().collect();
-                self.retire_selection(state, &file, Some(&numbers), &mut retired)
-                    .await?;
+                for old in retire {
+                    retired.push(&self.writer, &old)?;
+                }
+                let mode = if cardinality == file.data().row_count() {
+                    SelectionMode::All
+                } else {
+                    SelectionMode::Flat(object)
+                };
+                let deleted = Arc::new(
+                    SelectionRoot::new(
+                        previous.identity.table_id.clone(),
+                        previous.identity.history_id.clone(),
+                        key.file_id().into(),
+                        file.data().row_count(),
+                        cardinality,
+                        mode,
+                    )
+                    .map_err(format_error)?,
+                );
+                let patches = if let Some(trimmed) = trimmed {
+                    let refs = trimmed.patches.clone();
+                    zonemap_entries.push(trimmed);
+                    refs
+                } else {
+                    file.patches().clone()
+                };
+                let file = FileState::new(
+                    &previous.identity.table_id,
+                    &previous.identity.history_id,
+                    file.data().clone(),
+                    deleted,
+                )
+                .map_err(format_error)?
+                .with_patches(patches);
+                charge(
+                    &mut mutation_bytes,
+                    key.encoded().len() as u64 + 4096,
+                    self.config.memory_bytes,
+                )?;
+                file_changes.push(FileChange {
+                    closing: None,
+                    key: key.clone(),
+                    value: Some(file),
+                    floor: None,
+                });
             }
-            let mode = if cardinality == file.data().row_count() {
-                SelectionMode::All
-            } else {
-                SelectionMode::Flat(object)
-            };
-            let deleted = Arc::new(
-                SelectionRoot::new(
-                    previous.identity.table_id.clone(),
-                    previous.identity.history_id.clone(),
-                    key.file_id().into(),
-                    file.data().row_count(),
-                    cardinality,
-                    mode,
-                )
-                .map_err(format_error)?,
-            );
-            let patches = if let Some(trimmed) = self
-                .trim_sparse(
-                    state,
-                    &file,
-                    overlay,
-                    &previous,
-                    self.cut.as_ref().map(|cut| &cut.columns),
-                    &mut retired,
-                )
-                .await?
-            {
-                let refs = trimmed.patches.clone();
-                zonemap_entries.push(trimmed);
-                refs
-            } else {
-                file.patches().clone()
-            };
-            let file = FileState::new(
-                &previous.identity.table_id,
-                &previous.identity.history_id,
-                file.data().clone(),
-                deleted,
-            )
-            .map_err(format_error)?
-            .with_patches(patches);
-            charge(
-                &mut mutation_bytes,
-                key.encoded().len() as u64 + 4096,
-                self.config.memory_bytes,
-            )?;
-            file_changes.push(FileChange {
-                closing: None,
-                key: key.clone(),
-                value: Some(file),
-                floor: None,
-            });
         }
         if let Some(cut) = &self.cut {
             self.publish_columns(
@@ -608,6 +701,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             )
             .await?;
         }
+        let mut segments = Vec::new();
         let mut revision_changes = Vec::new();
         let mut operation_changes = Vec::new();
         let mut covered = self.view.checkpoint_csn();
@@ -663,6 +757,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.segment(
                     state,
                     &mut records,
+                    &mut segments,
                     &mut revision_changes,
                     &mut operation_changes,
                     &mut mutation_bytes,
@@ -678,35 +773,30 @@ impl<S: DataObjects + 'static> Ready<S> {
             self.segment(
                 state,
                 &mut records,
+                &mut segments,
                 &mut revision_changes,
                 &mut operation_changes,
                 &mut mutation_bytes,
             )
             .await?;
         }
+        self.finish_segments(
+            state,
+            &mut segments,
+            &mut revision_changes,
+            &mut operation_changes,
+        )
+        .await?;
         operation_changes.sort_by(|a, b| a.key.cmp(&b.key));
         if operation_changes.windows(2).any(|w| w[0].key == w[1].key) {
             return Err(corrupt("operation result duplicate"));
         }
-        let operation_tree = self.tree(DirectoryKind::Operation, previous.operations.clone())?;
-        let keys: Vec<_> = operation_changes.iter().map(|m| m.key.clone()).collect();
-        if self
-            .scheduler
-            .lookup(
-                &operation_tree,
-                &keys,
-                state
-                    .deadline
-                    .ok_or_else(|| corrupt("missing publication deadline"))?,
-                &read::ReadCancellation::default(),
-            )
-            .await
-            .map_err(schedule_error)?
-            .iter()
-            .any(Option::is_some)
-        {
-            return Err(corrupt("operation already in base"));
-        }
+        let mut operation_tree =
+            self.tree(DirectoryKind::Operation, previous.operations.clone())?;
+        operation_tree.unique_insert = Some("operation already in base");
+        let operations = self
+            .directory(state, "operations", operation_tree, operation_changes)
+            .await?;
         let exact = if let Some(exact) = physical_exact {
             exact
         } else {
@@ -732,9 +822,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let files = self
             .file_metadata(state, &previous, zonemap_entries, &file_changes)
             .await?;
-        let operations = self
-            .directory(state, "operations", operation_tree, operation_changes)
-            .await?;
+
         let revisions = self
             .directory(
                 state,

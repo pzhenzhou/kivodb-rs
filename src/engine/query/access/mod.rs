@@ -8,7 +8,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
-use vortex::array::expr::Expression;
+use vortex::expr::Expression;
 
 pub(super) use self::prune::BloomReader;
 use self::prune::ZonemapStatistics;
@@ -332,6 +332,21 @@ impl Candidates {
 pub(super) enum ProjectionSlot {
     Real(usize),
     Virtual(VirtualDynamicColumn),
+}
+
+impl ProjectionSlot {
+    pub(super) fn member_path(&self) -> Option<crate::domain::path::CanonicalPath> {
+        match self {
+            Self::Virtual(spec) => spec.member_path(),
+            Self::Real(_) => None,
+        }
+    }
+
+    pub(super) fn matches_member(&self, path: &crate::domain::path::CanonicalPath) -> bool {
+        matches!(self, Self::Virtual(spec)
+            if !spec.declared_path && !spec.json_root()
+                && path.segments().eq(spec.field_names.iter().map(String::as_str)))
+    }
 }
 
 /// The columns that a base or Tail task reads.

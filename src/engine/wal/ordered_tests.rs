@@ -123,6 +123,7 @@ fn prepared_data_binds_late_decision_and_combined_record_limit() {
             unreachable!()
         };
         codec::DataInput {
+            path_effect: None,
             identity: identity(),
             schema_version: record.schema_version,
             operation_id,

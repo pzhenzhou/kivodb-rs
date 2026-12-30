@@ -6,9 +6,7 @@ pub(crate) mod probe;
 
 #[cfg(test)]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::{io, thread};
@@ -21,44 +19,74 @@ use crate::common::config::{
     CHECKPOINT_BLOCKING_THREADS, INDEX_BLOCKING_THREADS, KivoConfig, MAINTENANCE_BLOCKING_THREADS,
 };
 
-/// Linux nice value for checkpoint threads (CFS weight 655 vs 1024 at nice 0).
-/// Keeps foreground queries ahead under contention while guaranteeing >= 0.55 core
-/// on a 4-vCPU host so checkpoint progress does not diverge at 10k rows/s.
-const CHECKPOINT_NICE: i32 = 2;
+const CHECKPOINT_NICE_DELTA: i32 = 2;
+const MAINTENANCE_NICE_DELTA: i32 = 10;
 
-/// Linux nice value for background maintenance / compaction threads (CFS weight 110).
-const MAINTENANCE_NICE: i32 = 10;
+// A blocking worker can inherit the priority of an already lowered worker.
+// Use the coordinator's baseline and never raise a thread's priority.
+#[cfg(any(test, target_os = "linux"))]
+fn nice_target(baseline: i32, delta: i32, current: i32) -> Option<i32> {
+    const NICE_MAX: i32 = 19;
+    let target = (baseline + delta).min(NICE_MAX);
+    (current < target).then_some(target)
+}
 
-fn lower_thread_priority(runtime_name: &'static str, nice: i32) {
-    #[cfg(target_os = "linux")]
-    {
-        // Linux `setpriority(PRIO_PROCESS, 0, nice)` applies to the calling thread (`current`),
-        // covering both Tokio async workers and `spawn_blocking` threads without CAP_SYS_NICE.
-        const PRIO_PROCESS: std::ffi::c_int = 0;
-        unsafe extern "C" {
-            fn setpriority(
-                which: std::ffi::c_int,
-                who: u32,
-                prio: std::ffi::c_int,
-            ) -> std::ffi::c_int;
+#[cfg(target_os = "linux")]
+mod priority {
+    use std::ffi::c_int;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(target_env = "musl")]
+    type Which = c_int;
+    #[cfg(not(target_env = "musl"))]
+    type Which = std::ffi::c_uint;
+    const PRIO_PROCESS: Which = 0;
+
+    unsafe extern "C" {
+        fn __errno_location() -> *mut c_int;
+        fn getpriority(which: Which, who: u32) -> c_int;
+        fn setpriority(which: Which, who: u32, prio: c_int) -> c_int;
+    }
+
+    pub(super) fn current(runtime: &'static str) -> Option<i32> {
+        // SAFETY: errno belongs to this thread. PRIO_PROCESS with id zero
+        // reads its own nice value. A successful getpriority can return -1.
+        unsafe {
+            let errno = __errno_location();
+            *errno = 0;
+            let value = getpriority(PRIO_PROCESS, 0);
+            if value == -1 && *errno != 0 {
+                warn(runtime, None, io::Error::from_raw_os_error(*errno));
+                return None;
+            }
+            Some(value)
         }
+    }
+
+    pub(super) fn lower(runtime: &'static str, baseline: i32, delta: i32) {
+        if let Some(current) = current(runtime)
+            && let Some(target) = super::nice_target(baseline, delta, current)
+        {
+            // SAFETY: On Linux this changes only the calling thread's nice
+            // value. All arguments are integers with no lifetime requirements.
+            if unsafe { setpriority(PRIO_PROCESS, 0, target) } != 0 {
+                warn(runtime, Some(target), io::Error::last_os_error());
+            }
+        }
+    }
+
+    fn warn(runtime: &'static str, nice: Option<i32>, error: io::Error) {
         static WARNED: AtomicBool = AtomicBool::new(false);
-        // SAFETY: `setpriority` has no memory-safety preconditions and operates on the
-        // calling thread when `which == PRIO_PROCESS` and `who == 0` on Linux.
-        let rc = unsafe { setpriority(PRIO_PROCESS, 0, nice) };
-        if rc != 0 && !WARNED.swap(true, Ordering::Relaxed) {
+        if !WARNED.swap(true, Ordering::Relaxed) {
             log::warn!(
                 target: "kivodb::runtime",
-                runtime = runtime_name,
+                runtime,
                 nice,
-                error:display = io::Error::last_os_error();
+                error:display = error;
                 "unable to lower background runtime thread priority"
             );
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (runtime_name, nice);
     }
 }
 
@@ -155,9 +183,11 @@ impl RuntimeSet {
         thread::Builder::new()
             .name("kivodb-shutdown".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                let baseline = priority::current("kivodb-shutdown");
                 let mut runtimes = Vec::with_capacity(5);
                 let result: Result<Executors, io::Error> = (|| {
-                    for (name, workers, blocking, nice) in [
+                    for (name, workers, blocking, delta) in [
                         ("kivodb-write", groups.write, Some(blocking), None),
                         (
                             "kivodb-index",
@@ -169,13 +199,13 @@ impl RuntimeSet {
                             "kivodb-checkpoint",
                             groups.checkpoint,
                             Some(CHECKPOINT_BLOCKING_THREADS),
-                            Some(CHECKPOINT_NICE),
+                            Some(CHECKPOINT_NICE_DELTA),
                         ),
                         (
                             "kivodb-maintenance",
                             groups.maintenance,
                             Some(MAINTENANCE_BLOCKING_THREADS),
-                            Some(MAINTENANCE_NICE),
+                            Some(MAINTENANCE_NICE_DELTA),
                         ),
                         ("kivodb-read", groups.read, Some(read_blocking), None),
                     ] {
@@ -191,11 +221,12 @@ impl RuntimeSet {
                                 probe.read_threads.fetch_add(1, Ordering::Relaxed);
                             });
                         }
-                        if let Some(nice_value) = nice {
-                            builder.on_thread_start(move || {
-                                lower_thread_priority(name, nice_value);
-                            });
+                        #[cfg(target_os = "linux")]
+                        if let (Some(baseline), Some(delta)) = (baseline, delta) {
+                            builder.on_thread_start(move || priority::lower(name, baseline, delta));
                         }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = delta;
                         if let Some(limit) = blocking {
                             builder.max_blocking_threads(limit);
                         }
@@ -249,6 +280,55 @@ mod tests {
 
     use super::*;
     use crate::common::config::ThreadConfig;
+
+    #[test]
+    fn background_priority_respects_inheritance_and_nice_limit() {
+        assert_eq!(nice_target(0, CHECKPOINT_NICE_DELTA, 0), Some(2));
+        assert_eq!(nice_target(5, MAINTENANCE_NICE_DELTA, 5), Some(15));
+        assert_eq!(nice_target(-3, CHECKPOINT_NICE_DELTA, -3), Some(-1));
+        assert_eq!(nice_target(18, CHECKPOINT_NICE_DELTA, 18), Some(19));
+        assert_eq!(nice_target(5, CHECKPOINT_NICE_DELTA, 7), None);
+        assert_eq!(nice_target(5, CHECKPOINT_NICE_DELTA, 10), None);
+        assert_eq!(nice_target(19, MAINTENANCE_NICE_DELTA, 19), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn background_priority_does_not_compound_on_blocking_threads() {
+        fn observed_nice() -> i32 {
+            // SAFETY: Linux exposes errno for this thread. PRIO_PROCESS with
+            // id zero reads this thread's priority and takes no pointers.
+            unsafe {
+                let errno = libc::__errno_location();
+                *errno = 0;
+                let value = libc::getpriority(libc::PRIO_PROCESS, 0);
+                assert!(value != -1 || *errno == 0);
+                value
+            }
+        }
+
+        let baseline = observed_nice();
+        let runtimes = RuntimeSet::new(&KivoConfig::default()).unwrap();
+        let workers = &runtimes.executors;
+        for (handle, delta) in [
+            (&workers.read, 0),
+            (&workers.write, 0),
+            (&workers.index, 0),
+            (&workers.checkpoint, 2),
+            (&workers.maintenance, 10),
+        ] {
+            let (worker, blocking) = handle
+                .spawn(async {
+                    let worker = observed_nice();
+                    let blocking = tokio::task::spawn_blocking(observed_nice).await.unwrap();
+                    (worker, blocking)
+                })
+                .await
+                .unwrap();
+            let expected = (baseline + delta).min(19);
+            assert_eq!((worker, blocking), (expected, expected));
+        }
+    }
 
     #[tokio::test]
     async fn runtimes_have_distinct_identity_and_shutdown_joins_blocking_work() {

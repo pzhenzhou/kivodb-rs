@@ -201,7 +201,10 @@ fn frozen_pack_authenticates_footer_and_single_page_without_reading_others() {
     let footer_bytes = &bytes[end - footer_len..end];
     let footer_digest = object_store::digest(footer_bytes);
     let footer = arrow_ipc::root_as_footer(footer_bytes).unwrap();
-    assert_eq!(convert::fb_to_schema(footer.schema().unwrap()), *schema);
+    assert_eq!(
+        convert::try_fb_to_schema(footer.schema().unwrap()).unwrap(),
+        *schema
+    );
     let block = footer.recordBatches().unwrap().get(1);
     let start = block.offset() as usize;
     let stop = start + block.metaDataLength() as usize + block.bodyLength() as usize;

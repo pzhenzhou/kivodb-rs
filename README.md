@@ -100,20 +100,21 @@ WITH (
 
 ## Benchmark
 
-**Background compaction stayed enabled during warmup and all three rounds** of the `device-rich` benchmark (run `a891efc5` at `d19c3bf`). One AWS EC2 `m5.xlarge` (4 vCPUs, 16 GiB RAM, Amazon S3, `mimalloc`) sustained **12,000 write rows/s and 24 queries/s** in Round 3. The table grew from 4.20M to 6.60M active rows. The run covered 139 dynamic paths with zero errors, timeouts or unsent operations.
+**Background compaction stayed enabled during warmup and all three rounds** on one AWS EC2 `m5.xlarge` (4 vCPUs, 16 GiB RAM, Amazon S3, `mimalloc`) at commit `4d9270a`. Both benchmarks sustained **12,000 write rows/s and 24 queries/s** in Round 3 as each table grew from 4.20M to 6.60M active rows, completing all 60,480 operations with zero errors, timeouts or unsent operations.
 
-The table shows Round 3 end-to-end latency. The 24 queries/s span seven SQL families and three visibility modes. Each range shows the lowest and highest per-operation percentile. Each write batch contained 100 rows.
+The table shows Round 3 end-to-end latency. Each benchmark runs 24 queries/s across seven SQL families and three visibility modes, and 100-row write batches. Each range shows the lowest and highest per-operation percentile.
 
-| Operation | Load | p50 | p99 |
-| --- | --- | ---: | ---: |
-| Query (`indexed` / `real_time`) | Part of 24 QPS | `6.9–48.9 ms` | `23.6–124.0 ms` |
-| Query (`wait_indexed`) | Part of 24 QPS | `6.7–45.9 ms` | `26.5–107.4 ms` |
-| Write `insert` | 85% of batches | `6.4 ms` | `17.2 ms` |
-| Write `update` (partial) | 10% of batches | `4.9 ms` | `24.7 ms` |
-| Write `correct` (dynamic) | 3% of batches | `6.4 ms` | `17.2 ms` |
-| Write `delete` | 2% of batches | `4.6 ms` | `22.3 ms` |
+| Operation | `device-rich` (`b5d1ed09`) p50 / p99 | `dynamic-focus-path` (`2fb80712`) p50 / p99 |
+| --- | ---: | ---: |
+| Query (`indexed` / `real_time`) | `6.8–50.8` / `25.3–177.2 ms` | `11.2–58.4` / `24.5–258.9 ms` (`24.5–66.1 ms` excl. `whole`) |
+| Query (`wait_indexed`) | `7.5–52.1` / `28.5–177.4 ms` | `10.6–58.2` / `23.9–141.4 ms` (`23.9–62.4 ms` excl. `whole`) |
+| Write `insert` (85%) | `6.5` / `17.9 ms` | `7.1` / `14.8 ms` |
+| Write `update` (10%) | `5.0` / `25.1 ms` (static columns) | `5.6` / `15.2 ms` (`$.dense` path) |
+| Write `correct` (3%) | `6.6` / `18.8 ms` | `7.2` / `15.6 ms` |
+| Write `delete` (2%) | `4.6` / `22.3 ms` | `4.6` / `14.3 ms` |
 
-Round 3 host CPU averaged **48.4%** and peaked at **88.6%**. Peak RSS was **6.67 GiB** and peak local disk usage was **862.1 MiB**. After drain, **131 base Vortex files** remained. See the [benchmark report](docs/benchmark.md) for compaction activity, SQL, sizing and reproduction steps.
+- **`device-rich` (139 dynamic paths, static-column partial updates):** Round 3 host CPU averaged **51.2%** (peak **77.7%**), peak RSS was **6.99 GiB**, peak local disk was **879.3 MiB**, and **127 base Vortex files** remained after drain. See the [general benchmark report](docs/benchmark.md).
+- **`dynamic-focus-path` (136 dynamic paths, single-path `$.dense` updates):** Round 3 host CPU averaged **47.4%** (peak **74.1%**), peak RSS was **8.97 GiB**, peak local disk was **977.1 MiB**, and **135 base Vortex files** remained after drain. See the [dynamic column benchmark report](docs/dynamic-column-benchmark.md).
 
 ## Build
 
@@ -187,7 +188,8 @@ make e2e-clean
 - [Architecture and product scope](docs/architecture.md)
 - [Write path, WAL and checkpoints](docs/write-path.md)
 - [Read path, pruning and caching](docs/read-path.md)
-- [Benchmark results](docs/benchmark.md)
+- [Benchmark results (`device-rich`)](docs/benchmark.md)
+- [Dynamic column benchmark (`dynamic-focus-path`)](docs/dynamic-column-benchmark.md)
 
 ## License
 

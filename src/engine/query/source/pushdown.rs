@@ -101,14 +101,8 @@ impl Pushdown {
     pub(in crate::query) fn path_filter(
         &self,
         visibility: &FileVisibility,
-    ) -> Option<vortex::array::expr::Expression> {
+    ) -> Option<vortex::expr::Expression> {
         let predicate = self.dynamic_predicate.as_ref()?;
-        if visibility.schema.fields().iter().any(|f| {
-            f.logical_type == crate::common::schema::LogicalType::Dynamic
-                && visibility.field_patched(f.id)
-        }) {
-            return None;
-        }
         crate::query::dynamic::filter::for_file(predicate, visibility, self.dynamic_plan.as_deref())
     }
 
@@ -122,7 +116,7 @@ impl Pushdown {
         self
     }
 
-    pub(super) fn inputs(&self) -> Vec<usize> {
+    pub(super) fn inputs(&self) -> Vec<super::ProjectionSlot> {
         let mut columns = self
             .exact
             .iter()
@@ -131,7 +125,11 @@ impl Pushdown {
             .collect::<Vec<_>>();
         columns.sort_unstable();
         columns.dedup();
-        columns
+        crate::query::access::FileProjection::from_indices(
+            Some(&columns),
+            self.dynamic_plan.as_deref(),
+        )
+        .slots_or_all(0)
     }
 
     pub(super) fn field(&self, index: usize) -> &Arc<arrow_schema::Field> {
@@ -159,6 +157,12 @@ impl Pushdown {
         visibility: Option<&FileVisibility>,
     ) -> DataFusionResult<Applied> {
         let unchanged = |expr: &Arc<dyn PhysicalExpr>| {
+            #[cfg(test)]
+            if visibility
+                .is_some_and(|v| crate::query::dynamic::probe::force_residual(v.schema.identity()))
+            {
+                return false;
+            }
             !visibility.is_some_and(|v| {
                 utils::collect_columns(expr).iter().any(|column| {
                     v.schema

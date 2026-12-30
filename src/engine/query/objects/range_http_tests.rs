@@ -218,6 +218,10 @@ async fn b1_4_ignored_range_is_terminal_before_body() {
         );
         assert!(requests[0].contains("\r\nrange: bytes=3-8\r\n"));
         assert!(requests[0].contains("\r\nif-match: \"fixture\"\r\n"));
+        let sample = store.transport_sample();
+        assert_eq!(sample.get, 2);
+        assert_eq!(sample.get_body_bytes, MODEL.len() as u64);
+        assert_eq!(sample.sdk_transport_retries, 0);
         store.close().await;
     }
 }
@@ -246,6 +250,10 @@ async fn b1_4_whole_object_omits_range_and_accepts_200() {
         store.read_range(&pin, 0, pin.length, MODEL.len() - 1).await,
         Err(ObjectError::ResourceExhausted)
     ));
+    let sample = store.transport_sample();
+    assert_eq!(sample.get, 2);
+    assert_eq!(sample.get_body_bytes, 2 * MODEL.len() as u64);
+    assert_eq!(sample.body_errors, 0);
     let requests = endpoint.control.state.lock().unwrap().requests.clone();
     assert_eq!(requests.len(), 1);
     assert!(!requests[0].contains("\r\nrange:"));

@@ -13,6 +13,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use kivodb::api::QueryRequest;
 use kivodb::common::config::ArtifactCaps;
+use kivodb::common::schema::ValueMode;
 use kivodb::ddl::parse_create_table;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
@@ -20,6 +21,17 @@ use sha2::{Digest, Sha256};
 
 use crate::Result;
 use crate::operation::Mutation;
+
+#[path = "workload/path.rs"]
+pub(super) mod path;
+use path::UpdatePath;
+
+pub enum WriteBatch {
+    Put(RecordBatch),
+    Delete(RecordBatch),
+    Update(RecordBatch),
+    Paths(kivodb::api::UpdatePaths),
+}
 
 pub const HOUR_US: i64 = 3_600_000_000;
 pub const EPOCH_US: i64 = 1_735_689_600_000_000;
@@ -110,6 +122,11 @@ pub struct Workload {
     pub attributes: Vec<Attribute>,
     #[serde(default)]
     pub extra_paths: usize,
+    /// Per-row queue budget for workloads with large variable-width fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_row_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_base_vortex_bytes: bool,
     #[serde(default)]
     pub checks: Vec<Check>,
     #[serde(default)]
@@ -124,6 +141,8 @@ pub struct Workload {
     pub experiments: u64,
     #[serde(default)]
     pub update_columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_path: Option<UpdatePath>,
 }
 
 fn default_users() -> u64 {
@@ -148,7 +167,7 @@ fn extra_attr_kind(index: usize) -> &'static str {
 
 fn arrow_type_for_kind(kind: &str) -> Result<DataType> {
     match kind {
-        "BIGINT" => Ok(DataType::Int64),
+        "BIGINT" | "MIXED" => Ok(DataType::Int64),
         "VARCHAR" => Ok(DataType::Utf8),
         "DOUBLE" => Ok(DataType::Float64),
         "BOOLEAN" => Ok(DataType::Boolean),
@@ -165,6 +184,9 @@ pub struct Generator {
     frame: Arc<Schema>,
     columns: Vec<(String, Expr)>,
     attributes: Vec<Expr>,
+    update_attribute: Option<usize>,
+    path_update_rows: AtomicU64,
+    path_value_bytes: AtomicU64,
     wide: bool,
     pub physical_columns: usize,
     seen_paths: Vec<AtomicU64>,
@@ -227,6 +249,10 @@ impl Generator {
             return Err("invalid workload distribution or query identifiers".into());
         }
         let wide = source.contains("{{attributes}}");
+        let mixed = workload.attributes.iter().any(|a| a.kind == "MIXED");
+        if mixed && (wide || workload.columns.contains_key("value")) {
+            return Err("MIXED requires a generated Dynamic value".into());
+        }
         let mut declarations = Vec::with_capacity(workload.attributes.len() + workload.extra_paths);
         for attribute in &workload.attributes {
             if !attribute
@@ -235,12 +261,20 @@ impl Generator {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
                 || !matches!(
                     attribute.kind.as_str(),
-                    "BIGINT" | "VARCHAR" | "DOUBLE" | "BOOLEAN"
+                    "BIGINT" | "VARCHAR" | "DOUBLE" | "BOOLEAN" | "MIXED"
                 )
             {
                 return Err("invalid attribute name or type".into());
             }
-            declarations.push(format!("{} {}", attribute.name, attribute.kind));
+            declarations.push(format!(
+                "{} {}",
+                attribute.name,
+                if attribute.kind == "MIXED" {
+                    "BIGINT"
+                } else {
+                    &attribute.kind
+                }
+            ));
         }
         declarations.extend(
             (0..workload.extra_paths)
@@ -248,6 +282,9 @@ impl Generator {
         );
         let ddl = source.replace("{{attributes}}", &declarations.join(", "));
         let spec = parse_create_table(&ddl)?.spec;
+        if mixed && spec.value.mode != ValueMode::Dynamic {
+            return Err("MIXED requires a Dynamic value".into());
+        }
         for name in workload.columns.keys() {
             if name != "value" && !spec.columns.contains_key(name) {
                 return Err(format!("undeclared generator column {name}").into());
@@ -258,6 +295,11 @@ impl Generator {
                 return Err(format!("undeclared update_columns entry {name}").into());
             }
         }
+        let update_attribute = workload
+            .update_path
+            .as_ref()
+            .map(|path| path.bind(&workload, !wide && spec.value.mode == ValueMode::Dynamic))
+            .transpose()?;
         for name in spec.columns.keys() {
             if !workload.columns.contains_key(name)
                 && !(wide
@@ -316,6 +358,9 @@ impl Generator {
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             generated_rows: AtomicU64::new(0),
+            update_attribute,
+            path_update_rows: AtomicU64::new(0),
+            path_value_bytes: AtomicU64::new(0),
             named_attr_rows: (0..workload.attributes.len())
                 .map(|_| AtomicU64::new(0))
                 .collect(),
@@ -365,7 +410,9 @@ impl Generator {
         } else {
             self.physical_columns * 16 + self.workload.attributes.len() * 24 + 64
         };
-        batch_rows.saturating_mul(per_row).max(64)
+        batch_rows
+            .saturating_mul(per_row.max(self.workload.estimated_row_bytes.unwrap_or_default()))
+            .max(64)
     }
 
     pub fn path_sample(&self) -> Value {
@@ -390,7 +437,7 @@ impl Generator {
         } else {
             0.0
         };
-        json!({
+        let mut sample = json!({
             "distinct_generated_paths": self
                 .seen_paths
                 .iter()
@@ -405,7 +452,13 @@ impl Generator {
             "named_attributes": named_rates,
             "configured_experiment_variants": self.workload.experiments,
             "expected_experiment_match_fraction": experiment_match_fraction,
-        })
+        });
+        if let Some(path) = &self.workload.update_path {
+            sample["update_path"] = json!(path);
+            sample["path_update_rows"] = json!(self.path_update_rows.load(Ordering::Relaxed));
+            sample["path_value_bytes"] = json!(self.path_value_bytes.load(Ordering::Relaxed));
+        }
+        sample
     }
 
     pub fn window_counts(&self, end: i64) -> Option<QueryRequest> {
@@ -533,7 +586,12 @@ impl Generator {
             } else {
                 format!(
                     "try_variant_get(value, '$.{}', '{}')",
-                    attribute.name, attribute.kind
+                    attribute.name,
+                    if attribute.kind == "MIXED" {
+                        "BIGINT"
+                    } else {
+                        &attribute.kind
+                    }
                 )
             };
             sql = sql.replace(&format!("{{{{{}}}}}", attribute.name), &expr);
@@ -571,8 +629,16 @@ impl Generator {
     }
 
     pub fn batch(&self, ids: &[i64], op: Mutation, phase: SchemaPhase) -> Result<RecordBatch> {
+        match self.prepare(ids, op, phase)? {
+            WriteBatch::Put(rows) | WriteBatch::Delete(rows) | WriteBatch::Update(rows) => Ok(rows),
+            WriteBatch::Paths(_) => Err("path edits require a typed write request".into()),
+        }
+    }
+
+    pub fn prepare(&self, ids: &[i64], op: Mutation, phase: SchemaPhase) -> Result<WriteBatch> {
         let corrected = matches!(op, Mutation::Correct | Mutation::Update);
-        let keys_only = matches!(op, Mutation::Delete);
+        let keys_only =
+            op == Mutation::Delete || (op == Mutation::Update && self.update_attribute.is_some());
         let partial_update =
             matches!(op, Mutation::Update) && !self.workload.update_columns.is_empty();
         let probe_extra_id = self.probe_extra_id();
@@ -675,7 +741,16 @@ impl Generator {
             self.payload(&frame, &samples, &event_samples, phase, &mut columns)?;
         }
         let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
-        Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+        let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
+        match op {
+            Mutation::Delete => Ok(WriteBatch::Delete(rows)),
+            Mutation::Insert | Mutation::Correct => Ok(WriteBatch::Put(rows)),
+            Mutation::Update => match (self.update_attribute, &self.workload.update_path) {
+                (Some(index), Some(path)) => self.path_write(path, index, rows, &frame, ids),
+                (None, None) => Ok(WriteBatch::Update(rows)),
+                _ => Err("unbound update_path".into()),
+            },
+        }
     }
 
     fn payload(
@@ -728,6 +803,9 @@ impl Generator {
                 }
                 let scalar = ScalarValue::try_from_array(&array, row)?;
                 let value = match scalar {
+                    ScalarValue::Int64(Some(val)) if attribute.kind == "MIXED" && val % 5 == 0 => {
+                        Value::from(format!("text{val}"))
+                    }
                     ScalarValue::Int64(Some(val)) => Value::from(val),
                     ScalarValue::Utf8(Some(val)) => Value::from(val),
                     ScalarValue::Boolean(Some(val)) => Value::from(val),
@@ -860,22 +938,13 @@ impl Generator {
             }
         }
 
-        let variant_fields: Fields = ["metadata", "value"]
-            .into_iter()
-            .map(|name| Field::new(name, DataType::Binary, false))
-            .collect();
+        let variant_fields = variant_fields();
         let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
-            .with_metadata(
-                [
-                    (
-                        "ARROW:extension:name".into(),
-                        "arrow.parquet.variant".into(),
-                    ),
-                    ("ARROW:extension:metadata".into(), String::new()),
-                    ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
-                ]
-                .into(),
-            );
+            .with_metadata([
+                ("ARROW:extension:name", "arrow.parquet.variant"),
+                ("ARROW:extension:metadata", ""),
+                ("kivodb.variant_encoding", "parquet.variant/1"),
+            ]);
         if self.wide || (self.attributes.is_empty() && extra_count == 0) {
             columns.push((
                 variant_field,
@@ -888,25 +957,35 @@ impl Generator {
                 .into_iter()
                 .map(|object| Value::Object(object).to_string()),
         );
-        let encoded =
-            parquet_variant_compute::json_to_variant(&(Arc::new(json_strings) as ArrayRef))?;
-        let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
-            .into_iter()
-            .map(|child| {
-                let cast = arrow_cast::cast(child, &DataType::Binary)?;
-                let binary = cast
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .ok_or("variant binary")?;
-                Ok(Arc::new(BinaryArray::new(
-                    binary.offsets().clone(),
-                    binary.values().clone(),
-                    None,
-                )) as ArrayRef)
-            })
-            .collect::<Result<_>>()?;
-        let struct_array = StructArray::new(variant_fields, children, None);
-        columns.push((variant_field, Arc::new(struct_array)));
+        columns.push((variant_field, encode_variant(json_strings, variant_fields)?));
         Ok(())
     }
+}
+
+fn variant_fields() -> Fields {
+    ["metadata", "value"]
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Binary, false))
+        .collect()
+}
+
+fn encode_variant(json_strings: StringArray, variant_fields: Fields) -> Result<ArrayRef> {
+    let encoded = parquet_variant_compute::json_to_variant(&(Arc::new(json_strings) as ArrayRef))?;
+    let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
+        .into_iter()
+        .map(|child| {
+            let cast = arrow_cast::cast(child, &DataType::Binary)?;
+            let binary = cast
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or("variant binary")?;
+            Ok(Arc::new(BinaryArray::new(
+                binary.offsets().clone(),
+                binary.values().clone(),
+                None,
+            )) as ArrayRef)
+        })
+        .collect::<Result<_>>()?;
+    let struct_array = StructArray::new(variant_fields, children, None);
+    Ok(Arc::new(struct_array))
 }

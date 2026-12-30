@@ -72,7 +72,6 @@ pub(crate) fn decode_authenticated(
 pub(crate) struct StoredPage {
     range: Range<usize>,
     decoded: u64,
-    legacy: Option<SchemaRef>,
 }
 impl StoredPage {
     pub(crate) fn reservation(&self) -> u64 {
@@ -85,31 +84,7 @@ impl StoredPage {
         schema: SchemaRef,
     ) -> Result<RecordBatch, FormatError> {
         let data = bytes.slice(self.range);
-        let Some(old) = self.legacy else {
-            return page::decode_batch(data, schema);
-        };
-        let batch = page::decode_batch(data, old)?;
-        let unknown = std::sync::Arc::new(arrow_array::UInt64Array::from(vec![
-            u64::MAX;
-            batch.num_rows()
-        ])) as arrow_array::ArrayRef;
-        let columns = schema
-            .fields()
-            .iter()
-            .map(|field| {
-                batch
-                    .column_by_name(field.name())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if field.name().starts_with("max_bytes_") {
-                            unknown.clone()
-                        } else {
-                            arrow_array::new_null_array(field.data_type(), batch.num_rows())
-                        }
-                    })
-            })
-            .collect();
-        RecordBatch::try_new(schema, columns).map_err(|_| bad())
+        page::decode_batch(data, schema)
     }
 }
 
@@ -122,6 +97,30 @@ pub(crate) fn inspect(
 ) -> Result<(Range<usize>, u64), FormatError> {
     let page = stored_page(bytes, schema, caps, max_rows)?;
     Ok((page.range, page.decoded))
+}
+
+pub(super) fn check_version(wire: arrow_ipc::Schema<'_>) -> Result<(), FormatError> {
+    let mut formats = wire
+        .custom_metadata()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.key() == Some("kivodb.format"));
+    let Some(format) = formats.next() else {
+        return Ok(());
+    };
+    if formats.next().is_some() {
+        return Err(bad());
+    }
+    if let Some(version) = format
+        .value()
+        .and_then(|s| s.strip_prefix("analytics-zonemap-shard/"))
+        && version != "5"
+        && !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(FormatError::Unsupported("zonemap shard format version"));
+    }
+    Ok(())
 }
 
 pub(crate) fn stored_page(
@@ -155,48 +154,13 @@ pub(crate) fn stored_page(
         return Err(bad());
     }
     let wire = footer.schema().ok_or_else(bad)?;
-    let version = wire.custom_metadata().and_then(|m| {
-        m.iter()
-            .find(|kv| kv.key() == Some("kivodb.format"))
-            .and_then(|kv| kv.value())
-    });
-    let legacy = if schema
+    if schema
         .metadata()
         .get("kivodb.format")
-        .is_some_and(|s| s == "analytics-zonemap-shard/4")
-        && matches!(
-            version,
-            Some(
-                "analytics-zonemap-shard/1"
-                    | "analytics-zonemap-shard/2"
-                    | "analytics-zonemap-shard/3"
-            )
-        ) {
-        let mut metadata = schema.metadata().clone();
-        metadata.insert("kivodb.format".into(), version.unwrap().into());
-        let fields = schema
-            .fields()
-            .iter()
-            .take(
-                schema.fields().len()
-                    - if version == Some("analytics-zonemap-shard/3") {
-                        2
-                    } else {
-                        5
-                    },
-            )
-            .filter(|f| {
-                version != Some("analytics-zonemap-shard/1") || !f.name().starts_with("max_bytes_")
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        Some(std::sync::Arc::new(
-            arrow_schema::Schema::new_with_metadata(fields, metadata),
-        ))
-    } else {
-        None
-    };
-    let schema = legacy.as_ref().unwrap_or(schema);
+        .is_some_and(|s| s == "analytics-zonemap-shard/5")
+    {
+        check_version(wire)?;
+    }
     ipc_schema::check_schema(wire, schema).map_err(|_| bad())?;
     let blocks = footer.recordBatches().ok_or_else(bad)?;
     if blocks.len() != 1 {
@@ -219,17 +183,12 @@ pub(crate) fn stored_page(
         return Err(FormatError::ResourceExhausted("zonemap rows"));
     }
     let bound = preflight::admit(message, schema, shape, caps.encoded, caps.decoded)?;
-    let decoded = bound.decoded.saturating_add(if legacy.is_some() {
-        shape.rows as u64 * 256 + 4096
-    } else {
-        0
-    });
+    let decoded = bound.decoded;
     if decoded > caps.decoded {
         return Err(FormatError::ResourceExhausted("zonemap decoded bytes"));
     }
     Ok(StoredPage {
         range: start..end,
         decoded,
-        legacy,
     })
 }

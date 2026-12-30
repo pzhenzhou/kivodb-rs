@@ -121,8 +121,10 @@ specified columns of a live row at its existing location. The local WAL
 records these sparse effects at I. Immutable column tiles accompany Q and
 the real-time extension through I. Checkpoints consolidate changes through
 their cut. A manifest can retain a Base file and publish immutable Fixed
-and Dynamic column patches at the original ordinals. The unit of replacement
-is one field in an 8,192-row Base block. A shard binds each block to the
+and Dynamic column patches at the original ordinals. `Update` replaces
+each supplied field, including the complete Dynamic value. `UpdatePaths`
+changes named object members of one Dynamic field. The directory binds
+each field or member in an 8,192-row Base block to the
 original data, a sparse replacement over the original data, or a complete
 Fixed block. An object can hold multiple blocks. Published views keep
 their object references until the last reader releases them. Installation rebinds
@@ -184,15 +186,16 @@ never proves safety to delete.
 ## Resource isolation policy
 
 Reads, writes, indexing, checkpoints, and maintenance share host CPU, memory,
-and local disk. KivoDB isolates them so heavy scans or compaction cannot starve
-checkpoints, and write bursts cannot exhaust query memory.
+and local disk. Foreground reads, writes, and indexing take priority. Advancing
+checkpoints take priority over optional compaction.
 
-- **CPU isolation**: Five dedicated async runtimes (`read`, `write`, `index`,
-  `checkpoint`, `maintenance`) each bound their blocking pools. On Linux,
-  `checkpoint` runs at slightly lower OS priority and `maintenance` at much
-  lower priority, while `read`, `write`, and `index` keep default priority.
-  Foreground queries and `Q` progress stay ahead under contention without
-  starving `C` progress.
+- **CPU isolation**: Each of the five async runtimes has a bounded blocking
+  pool. The OS schedules their workers. SQL scans reserve no CPU for
+  checkpoints. On Linux, foreground workers inherit host priority. Checkpoint
+  and maintenance workers target nice values of 2 and 10 above the runtime
+  coordinator's initial nice value, respectively, capped at 19. This applies
+  to async and blocking workers. A worker that already has lower priority
+  keeps it. These preferences do not guarantee a CPU share.
 - **Static memory and disk partitioning**: When operators set
   `resources.memory_limit` or `resources.local_disk_space`, startup derives
   five static memory partitions (maintenance, write buffer, wait queue, query

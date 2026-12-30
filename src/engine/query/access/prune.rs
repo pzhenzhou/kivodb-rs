@@ -76,11 +76,21 @@ impl ZonemapStatistics<'_> {
     fn values(&self, column: &LogicalColumn, kind: Statistic) -> Option<ArrayRef> {
         if let Some(path) = self.columns.dynamic.get(&column.name) {
             let unknown = path.null_scalar(kind)?;
+            let member = path.member();
             return ScalarValue::iter_to_array(self.files.iter().map(|f| {
                 if self.dynamic.is_some_and(|id| {
-                    self.containers
-                        .get(f.id)
-                        .is_some_and(|c| self.updates.touches(c, id))
+                    let shard = &self.snapshot.directory.shards[f.position.shard].shard;
+                    (shard.block_field(f.position.row, id)
+                        && shard
+                            .patch_bindings(f.position.row, f.rows)
+                            .map_or(true, |refs| {
+                                refs.packs()
+                                    .any(|p| p.field() == id && refs.depends(p, member.as_ref()))
+                            }))
+                        || self
+                            .containers
+                            .get(f.id)
+                            .is_some_and(|c| self.updates.affects(c, id, member.as_ref()))
                 }) {
                     return unknown.clone();
                 }

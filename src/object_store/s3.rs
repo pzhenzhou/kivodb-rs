@@ -1,4 +1,9 @@
 mod maintenance;
+mod telemetry;
+#[cfg(test)]
+mod telemetry_tests;
+use telemetry::TransportMetrics;
+pub use telemetry::TransportSample;
 #[cfg(test)]
 mod sibling_tests;
 
@@ -6,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use object_store_client::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store_client::{
     ClientOptions, GetOptions, GetRange, ObjectStore, PutMode, RetryConfig, UpdateVersion,
@@ -86,6 +91,7 @@ impl Drop for Entered {
 /// Single PUTs and owned outputs are bounded; multipart is not enabled.
 pub struct S3Store {
     backend: AmazonS3,
+    metrics: Arc<TransportMetrics>,
     http: Arc<object_store_client::client::HttpClient>,
     // The resolved builder freezes environment configuration before siblings exist.
     // It contains no connector, so a sibling cannot inherit a connection pool.
@@ -123,7 +129,9 @@ impl S3Store {
             .with_connect_timeout(limits.timeout)
             .with_allow_http(true);
         use object_store_client::client::{HttpClient, HttpConnector, ReqwestConnector};
+        let metrics = Arc::new(TransportMetrics::default());
         let http = HttpClient::new(ClassifiedHttp {
+            metrics: metrics.clone(),
             inner: ReqwestConnector::default()
                 .connect(&client)
                 .map_err(|e| ObjectError::Configuration(e.to_string()))?,
@@ -135,7 +143,7 @@ impl S3Store {
             .with_client_options(client.clone())
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_retry(RetryConfig {
-                max_retries: 0,
+                max_retries: telemetry::SDK_RETRIES,
                 retry_timeout: limits.timeout,
                 ..RetryConfig::default()
             });
@@ -183,6 +191,7 @@ impl S3Store {
         let bucket_url = format!("{}/?versioning", bucket_endpoint.trim_end_matches('/'));
         Ok(Self {
             backend,
+            metrics,
             http: Arc::new(http),
             builder,
             client_options: client,
@@ -209,11 +218,18 @@ impl S3Store {
         })
     }
 
+    /// Sample only this connection pool. Each sibling owns independent counters.
+    pub fn transport_sample(&self) -> TransportSample {
+        self.metrics.sample()
+    }
+
     /// Build an independent connection pool with the same resolved configuration.
     /// All siblings share request limits, byte limits, admission, and Close drain.
     pub fn sibling(&self) -> Result<Self, ObjectError> {
         use object_store_client::client::{HttpClient, HttpConnector, ReqwestConnector};
+        let metrics = Arc::new(TransportMetrics::default());
         let http = HttpClient::new(ClassifiedHttp {
+            metrics: metrics.clone(),
             inner: ReqwestConnector::default()
                 .connect(&self.client_options)
                 .map_err(|e| ObjectError::Configuration(e.to_string()))?,
@@ -227,6 +243,7 @@ impl S3Store {
             .map_err(|e| ObjectError::Configuration(e.to_string()))?;
         Ok(Self {
             backend,
+            metrics,
             http: Arc::new(http),
             builder: self.builder.clone(),
             client_options: self.client_options.clone(),
@@ -383,7 +400,10 @@ impl S3Store {
             let mut body = Vec::new();
             body.try_reserve_exact(length)
                 .map_err(|_| ObjectError::ResourceExhausted)?;
-            let mut stream = result.into_stream();
+            let mut transfer = self.metrics.body();
+            let mut stream = result
+                .into_stream()
+                .inspect(|chunk| transfer.observe(chunk));
             while let Some(chunk) = stream
                 .try_next()
                 .await
@@ -461,7 +481,10 @@ impl S3Store {
         let mut body = Vec::new();
         body.try_reserve_exact(length as usize)
             .map_err(|_| ObjectError::ResourceExhausted)?;
-        let mut stream = result.into_stream();
+        let mut transfer = self.metrics.body();
+        let mut stream = result
+            .into_stream()
+            .inspect(|chunk| transfer.observe(chunk));
         while let Some(chunk) = stream.try_next().await.map_err(|e| classify(e, false))? {
             if chunk.len() > limit.saturating_sub(body.len()) {
                 return Err(ObjectError::ResourceExhausted);
@@ -573,7 +596,10 @@ impl S3Store {
             return Err(ObjectError::Conflict("immutable object length".into()));
         }
         let version = self.version_tag(result.meta.e_tag.clone(), result.meta.version.clone())?;
-        let mut stream = result.into_stream();
+        let mut transfer = self.metrics.body();
+        let mut stream = result
+            .into_stream()
+            .inspect(|chunk| transfer.observe(chunk));
         let mut hash = Sha256::new();
         let mut received = 0_u64;
         while let Some(chunk) = stream.try_next().await.map_err(|e| classify(e, false))? {
@@ -812,6 +838,7 @@ fn is_aws_metadata_host(host: Option<&str>) -> bool {
 
 #[derive(Debug)]
 struct ClassifiedHttp {
+    metrics: Arc<TransportMetrics>,
     inner: object_store_client::client::HttpClient,
     allow_http: bool,
 }
@@ -849,7 +876,13 @@ impl object_store_client::client::HttpService for ClassifiedHttp {
                 ));
             }
             let ranged = request.headers().contains_key("range");
-            let response = self.inner.execute(request).await?;
+            let attempt = (!is_aws_metadata_host(request.uri().host()))
+                .then(|| self.metrics.dispatch(&request));
+            let response = self.inner.execute(request).await;
+            if let Some(attempt) = attempt {
+                attempt.finish(response.as_ref().ok().map(|r| r.status().as_u16()));
+            }
+            let response = response?;
             if ranged && response.status().is_success() && response.status().as_u16() != 206 {
                 return Err(HttpError::new(HttpErrorKind::Unknown, RangeIgnored));
             }

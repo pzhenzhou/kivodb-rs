@@ -89,6 +89,7 @@ fn pin(definition: &TableDef) -> RunPin {
                 csn,
                 schema_version: definition.schema_version(),
                 body: CommitBody::Data {
+                    path_effect: None,
                     effect_digest: None,
                     operation_id: format!("revision-{csn}"),
                     request_digest: [0; 32],

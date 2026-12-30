@@ -12,6 +12,10 @@ use crate::storage::analytics::{
     DirectoryKind, PageRef, PageSchema, pack, page_schema, read, schema_identity,
 };
 
+pub(super) struct CompletedRoot {
+    root: Option<Arc<PageRef>>,
+    _lease: Arc<crate::resources::Lease>,
+}
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) fn binding(&self, kind: DirectoryKind) -> Result<PageSchema, EngineError> {
         let comparator = match kind {
@@ -70,7 +74,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         mut changes: Vec<Mutation>,
     ) -> Result<Option<Arc<PageRef>>, EngineError> {
         if let Some(root) = state.roots.get(name) {
-            return Ok(root.clone());
+            return Ok(root.root.clone());
         }
         if !state.packs.contains_key(name) {
             changes.sort_by(|a, b| a.key.cmp(&b.key));
@@ -111,8 +115,15 @@ impl<S: DataObjects + 'static> Ready<S> {
             .ok_or_else(|| corrupt("pack proposal"))?
             .finish_protected(&self.writer, state.deadline, Some(&self.output))
             .await?;
-        let root = packed.root.clone();
-        state.roots.insert(name.into(), root.clone());
+        let (root, lease) = packed.into_root();
+        state.roots.insert(
+            name.into(),
+            CompletedRoot {
+                root: root.clone(),
+                _lease: lease,
+            },
+        );
+        state.packs.remove(name);
         Ok(root)
     }
 }

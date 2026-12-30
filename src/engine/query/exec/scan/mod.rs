@@ -27,7 +27,6 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::description::ScanDescription;
-use super::cpu_slots::QueryCpuSlots;
 use super::tail;
 use super::tail_cache::TailCache;
 use crate::domain::error::EngineError;
@@ -44,7 +43,6 @@ pub(in crate::query) struct ScanContext {
     pub schema: SchemaRef,
     pub base: BaseScan,
     pub tail_cache: Arc<TailCache>,
-    pub cpu_slots: Arc<QueryCpuSlots>,
     /// Keeps the Vortex runtime alive while a plan exists.
     pub _executor: Arc<QueryExecutor>,
     /// Maximum number of scan partitions for this query.
@@ -200,8 +198,7 @@ async fn run(
         ScanTask::Base { file, rows } => {
             file.start(&context.base.reads);
             let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
-            let registration = context.base.reads.registration.clone();
-            let stream = context
+            context
                 .base
                 .range(
                     &file,
@@ -216,8 +213,7 @@ async fn run(
                     &tail_filter,
                     task_context,
                 )
-                .await?;
-            Ok(context.cpu_slots.gate_stream(stream, registration))
+                .await
         }
         ScanTask::Tail(pages) => {
             context.base.reads.registration.record_tail_task();
@@ -225,7 +221,6 @@ async fn run(
                 context.snapshot.clone(),
                 context.base.reads.registration.clone(),
                 context.tail_cache.clone(),
-                context.cpu_slots.clone(),
                 pages,
                 projection,
                 output,
@@ -383,12 +378,31 @@ impl ExecutionPlan for ScanExec {
             active: 0,
             longest: 0,
         };
+        // Keep one pending range per partition. Each block still observes
+        // cancellation and the remaining fetch before it opens any input.
+        let mut pending: Option<ScanTask> = None;
+        let fields = self.projection.clone();
+        let filter = self.tail_filter.clone();
         let batches = stream::iter(std::iter::from_fn(move || {
-            if reads.is_cancelled() {
-                None
-            } else {
-                queue.next(limit)
+            if reads.is_cancelled() || queue.remaining(limit) == Some(0) {
+                return None;
             }
+            let continuing = pending.is_some();
+            let mut task = pending.take().or_else(|| queue.next(limit))?;
+            if let ScanTask::Base { file, rows } = &mut task
+                && (continuing || file.mixed_windows(&fields, Some(&filter), rows))
+            {
+                let width = crate::format::PATCH_ROWS;
+                let end = rows.start.saturating_add(width - rows.start % width);
+                if end < rows.end {
+                    pending = Some(ScanTask::Base {
+                        file: file.clone(),
+                        rows: end..rows.end,
+                    });
+                    rows.end = end;
+                }
+            }
+            Some(task)
         }))
         .then(move |task| {
             run(
@@ -529,10 +543,7 @@ impl PendingScan {
             scan.properties().scheduling_type
         );
         assert_eq!(self.fetch(), scan.fetch());
-        assert_eq!(
-            self.supports_limit_pushdown(),
-            scan.supports_limit_pushdown()
-        );
+        assert_eq!(self.limit_behavior(), scan.limit_behavior());
         let args = StatisticsArgs::new();
         assert_eq!(
             self.statistics_from_inputs(&[], &args)?,

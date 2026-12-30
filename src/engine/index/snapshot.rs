@@ -568,8 +568,13 @@ impl IndexSnapshot {
         Ok(overlay)
     }
 
-    pub(crate) fn physical_bytes(&self, inputs: &[crate::storage::analytics::FileState]) -> u64 {
-        let mut bytes = Self::ROOT_BYTES;
+    pub(crate) fn physical_bytes(
+        &self,
+        inputs: &[crate::storage::analytics::FileState],
+        outputs: Option<&[crate::storage::analytics::FileState]>,
+    ) -> u64 {
+        let mut bytes =
+            Self::ROOT_BYTES.saturating_add(self.updates.member_remap_bytes(inputs, outputs));
         for f in inputs {
             let key = crate::format::page::FileKey::from_file(f.data());
             let masks = self.overlay.get(&key).map_or(0, |overlay| {
@@ -896,15 +901,8 @@ impl IndexSnapshot {
                 CommitBody::Data {
                     mutations, payload, ..
                 } => {
-                    if let Some(batch) = payload
-                        && mutations
-                            .first()
-                            .is_some_and(|m| m.kind == MutationKind::Patch)
-                    {
-                        rev_entry_cost =
-                            builder
-                                .roots
-                                .patch(def, dirs, mutations, batch, builder.limit)?;
+                    if record.is_patch() {
+                        rev_entry_cost = builder.roots.patch(def, dirs, record, builder.limit)?;
                         rows += mutations.len() as u64;
                         rev_rows = mutations.len() as u64;
                     } else {

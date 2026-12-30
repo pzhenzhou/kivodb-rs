@@ -399,6 +399,42 @@ impl WriteTable {
 
     fn append_recovery(&self, record: CommitRecord, private: bool) -> Result<(), EngineError> {
         if let CommitBody::Data {
+            path_effect: Some(effect),
+            payload,
+            mutations,
+            effect_digest,
+            result,
+            ..
+        } = &record.body
+        {
+            let config = &self.inner.service.config;
+            if payload
+                .as_ref()
+                .is_some_and(|batch| input::input_bytes(batch) > config.write.index_workspace_bytes)
+            {
+                return Err(EngineError::ResourceExhausted {
+                    resource: "path replay workspace",
+                });
+            }
+            let def = &self.inner.definition;
+            input::assignment::verify_paths(def, effect, payload.as_ref(), &config.dynamic)
+                .map_err(crate::checkpoint::corrupt)?;
+            if result.affected_rows != mutations.len() as u64
+                || *effect_digest
+                    != Some(
+                        input::assignment::path_digest(
+                            def,
+                            effect,
+                            mutations,
+                            payload.as_ref(),
+                            false,
+                        )
+                        .map_err(crate::checkpoint::corrupt)?,
+                    )
+            {
+                return Err(crate::checkpoint::corrupt("path replay mismatch"));
+            }
+        } else if let CommitBody::Data {
             payload: Some(batch),
             mutations,
             request_digest,
@@ -452,6 +488,7 @@ impl WriteTable {
             }
         }
         if let CommitBody::Data {
+            path_effect: None,
             payload: None,
             mutations,
             effect_digest: Some(effect),
@@ -483,10 +520,35 @@ impl WriteTable {
         let config = &self.inner.service.config;
         let (raw, state, workspace) = match &record.body {
             CommitBody::Data {
-                payload, mutations, ..
+                payload,
+                mutations,
+                path_effect,
+                ..
             } => {
-                let raw = runs::raw_bytes(payload.as_ref(), mutations);
-                let (state, scratch) = if let Some(batch) = payload
+                let raw = runs::raw_bytes(payload.as_ref(), mutations)
+                    .saturating_add(path_effect.as_ref().map_or(0, |p| p.retained()));
+                let (state, scratch) = if let Some(effect) = path_effect {
+                    // Replay must see the same predecessor coordinates as Q.
+                    if private && self.replay_pending()? > 0 {
+                        self.index_recovery()?;
+                    }
+                    let view = self
+                        .inner
+                        .publication
+                        .lock()
+                        .map_err(|_| crate::write::failed())?
+                        .index
+                        .view
+                        .clone();
+                    let credit = view.roots().replay_member_credit(
+                        &self.inner.definition,
+                        view.directories().map(AsRef::as_ref),
+                        effect,
+                        mutations,
+                        config.write.index_workspace_bytes,
+                    )?;
+                    mutation::path_cost(credit, payload.as_ref(), mutations, &config.write)
+                } else if let Some(batch) = payload
                     && mutations
                         .first()
                         .is_some_and(|m| m.kind == crate::wal::MutationKind::Patch)

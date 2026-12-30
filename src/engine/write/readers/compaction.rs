@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use vortex::array::VortexSessionExecute;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::stream::SendableArrayStream;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec, VortexFile};
@@ -160,9 +160,7 @@ impl<S: MetadataObjects> VortexReadAt for Positioned<S> {
                 reader.range(&object, range, budget, deadline).await
             }
             .await
-            .map_err(|e| {
-                VortexError::External(Box::new(e), Box::new(std::backtrace::Backtrace::capture()))
-            })?;
+            .map_err(VortexError::external)?;
             let bytes = Bytes::from_owner(LeasedBytes(read, lease));
             let buffer = if alignment.is_ptr_aligned(bytes.as_ptr()) {
                 ByteBuffer::from_bytes_aligned(bytes, alignment)
@@ -275,7 +273,11 @@ pub(in crate::write) async fn project_block<S: MetadataObjects>(
     let range = pack
         .span(block)
         .ok_or_else(|| corrupt("missing block span"))?;
-    let schema = columns::block_schema(&reader.schema, pack.field(), pack.dense())?;
+    let schema = if pack.stream().selector == crate::format::Selector::Fixed {
+        columns::block_schema(&reader.schema, pack.field(), pack.dense())?
+    } else {
+        pack.member_schema()
+    };
     project_columns(
         reader,
         source,
@@ -398,14 +400,9 @@ impl SparseCursor {
             return Ok(None);
         };
         use arrow_array::cast::AsArray;
-        let array = self
-            .session
-            .arrow()
-            .execute_arrow(
-                batch.map_err(scan_error)?,
-                Some(&self.target),
-                &mut self.session.create_execution_ctx(),
-            )
+        let array = batch
+            .map_err(scan_error)?
+            .execute_arrow(Some(&self.target), &mut self.session.create_execution_ctx())
             .map_err(scan_error)?;
         let batch = RecordBatch::from(array.as_struct());
         let ords = batch
@@ -493,14 +490,8 @@ impl Projection {
                 .ok_or_else(|| corrupt("short compaction column"))?
                 .map_err(scan_error)?;
             let target = Field::new("", DataType::Struct(self.schema.fields().clone()), false);
-            let array = self
-                .session
-                .arrow()
-                .execute_arrow(
-                    chunk,
-                    Some(&target),
-                    &mut self.session.create_execution_ctx(),
-                )
+            let array = chunk
+                .execute_arrow(Some(&target), &mut self.session.create_execution_ctx())
                 .map_err(scan_error)?;
             if array.is_empty() {
                 return Err(corrupt("empty compaction column"));
@@ -525,6 +516,7 @@ impl Projection {
 // current block of each patched field under the input workspace lease.
 #[derive(Default)]
 struct PatchWindow {
+    members: std::collections::BTreeMap<u64, crate::storage::analytics::member_stream::Rows>,
     block: Option<u64>,
     bytes: u64,
     columns: Vec<(u64, columns::SparseValues)>,
@@ -536,6 +528,9 @@ impl PatchWindow {
         base: arrow_array::ArrayRef,
         ordinals: &[u64],
     ) -> Result<arrow_array::ArrayRef, EngineError> {
+        if let Some(rows) = self.members.get(&field) {
+            return rows.apply(base, ordinals);
+        }
         match self.columns.iter().find(|(id, _)| *id == field) {
             Some((_, patch)) => patch.apply(base, ordinals),
             None => Ok(base),
@@ -552,6 +547,7 @@ impl PatchWindow {
         if self.block == Some(block) {
             return bound("override projection", self.bytes, budget);
         }
+        self.members.clear();
         self.columns.clear();
         self.bytes = 0;
         self.block = Some(block);
@@ -562,6 +558,17 @@ impl PatchWindow {
                 .saturating_add(saved.get_array_memory_size() as u64)
                 .saturating_add(saved.num_rows() as u64 * 8 + 512);
             bound("override projection", self.bytes, budget)?;
+            if pack.stream().selector != crate::format::Selector::Fixed {
+                pack.decode_members(
+                    self.members.entry(pack.field()).or_default(),
+                    &saved,
+                    block,
+                    r.file.data().row_count(),
+                    r.snapshot.checkpoint,
+                    r.file.patches().residual_validator(),
+                )?;
+                continue;
+            }
             self.columns.push((
                 pack.field(),
                 columns::block_values(&saved, block, r.file.data().row_count(), pack.dense())?,

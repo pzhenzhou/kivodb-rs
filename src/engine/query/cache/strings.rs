@@ -11,6 +11,24 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::error;
 use crate::storage::{self, Provenance};
+
+/// Arrow 60 charges the entire variadic arena for a sliced view. Detaching
+/// copies the selected descriptors plus only the payload they reference.
+pub(in crate::query) fn slice_bytes(data: &ArrayData) -> Result<usize, EngineError> {
+    fn arenas(data: &ArrayData) -> usize {
+        match data.data_type() {
+            DataType::Utf8View | DataType::BinaryView => data
+                .buffers()
+                .iter()
+                .skip(1)
+                .map(|buffer| buffer.capacity())
+                .sum(),
+            _ => data.child_data().iter().map(arenas).sum(),
+        }
+    }
+    Ok(data.get_slice_memory_size().map_err(failure::corrupt)? - arenas(data))
+}
+
 /// Detach one string result under the producing query's memory reservation.
 pub(in crate::query) fn canonical(
     array: ArrayRef,
@@ -28,14 +46,18 @@ pub(in crate::query) fn canonical(
         .sum::<usize>();
     let owner = charge.new_empty();
     owner
-        .try_grow(bytes.saturating_add((view.len() + 1) * 5 + 192))
+        .try_grow(
+            bytes
+                .saturating_add(size_of::<arrow_array::StringArray>())
+                .saturating_add(arrow_buffer::bit_util::round_upto_multiple_of_64(
+                    (view.len() + 1) * size_of::<i32>(),
+                ))
+                .saturating_add(view.len().div_ceil(8)),
+        )
         .map_err(error::from_datafusion)?;
     let compact = arrow_cast::cast(array.as_ref(), &DataType::Utf8).map_err(failure::corrupt)?;
     let actual = compact.get_array_memory_size();
-    if actual > owner.size() {
-        return Err(failure::corrupt("canonical output exceeded reservation"));
-    }
-    owner.shrink(owner.size() - actual);
+    owner.try_resize(actual).map_err(error::from_datafusion)?;
     let owner = Arc::new(AssertUnwindSafe(owner));
     let data = if let Some(provenance) = provenance {
         provenance

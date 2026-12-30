@@ -23,6 +23,10 @@ pub(crate) fn variable(ty: &LogicalType) -> bool {
 const NODE: u64 = 512;
 const ELEMENT: u64 = 48;
 
+pub(crate) fn document(width: u64) -> u64 {
+    3 * (NODE + ELEMENT) + 2 * width
+}
+
 pub(crate) fn contribution(array: &ArrayRef, start: usize, end: usize) -> u64 {
     let span = |offsets: &[i32]| (offsets[end] - offsets[start]) as u64;
     let children = match array.data_type() {
@@ -149,6 +153,37 @@ pub(crate) fn admit_sparse_patch(
     bytes <= writer.file_bytes
         && super::file_write::admits(&shape, writer)
         && bytes.saturating_add(384 + 2 * def.limits().max_key_bytes as u64)
+            <= config.checkpoint.analytics_materialize_bytes()
+}
+
+pub(crate) fn admit_path(
+    def: &TableDef,
+    id: u64,
+    width: u64,
+    config: &crate::common::config::KivoConfig,
+    omitted: impl Fn(u64) -> u64,
+) -> bool {
+    let mut bytes = 3 * (NODE + ELEMENT) + document(width);
+    for field in def.fields().iter().filter(|f| f.id != id) {
+        bytes = bytes.saturating_add(if variable(&field.logical_type) {
+            omitted(field.id)
+        } else {
+            fixed(&field.logical_type)
+        });
+    }
+    let shape = DataInput {
+        retained_input: bytes,
+        array_elements: 0,
+        array_nodes: 3,
+        depth: 2,
+    };
+    let writer = &config.analytics_write;
+    bytes <= writer.file_bytes
+        && super::file_write::admits(&shape, writer)
+        && bytes
+            .saturating_mul(2)
+            .saturating_add(document(width))
+            .saturating_add(384 + 2 * def.limits().max_key_bytes as u64)
             <= config.checkpoint.analytics_materialize_bytes()
 }
 

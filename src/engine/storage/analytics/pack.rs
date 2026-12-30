@@ -59,6 +59,11 @@ pub struct PackedCandidate {
     pub new_pages: Vec<Arc<PageRef>>,
     pub replaced: Vec<Arc<PageRef>>,
 }
+impl PackedCandidate {
+    pub(crate) fn into_root(self) -> (Option<Arc<PageRef>>, Arc<crate::resources::Lease>) {
+        (self.root, self._metadata_lease)
+    }
+}
 impl PackProposal {
     pub fn new(mut candidate: Candidate) -> Result<Self, FormatError> {
         fn reachable(link: &Link, ids: &mut std::collections::BTreeSet<LocalRef>) {

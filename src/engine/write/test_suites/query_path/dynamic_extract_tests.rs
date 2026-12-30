@@ -1049,3 +1049,248 @@ async fn m9_persisted_sparse_assigned_document_masks_complete_shredded_paths_in_
     );
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_virtual_matches_reference_through_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::write::publication_tests::configured(&dir);
+    cfg.compaction.enabled = false;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.analytics_write.shred_max_fields = 8;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "json_virtual".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let values = (0..512)
+        .map(|i| Some(json!({"z":i,"x":"\\\"","float":1.5,"items":[i,null,{}]})))
+        .collect::<Vec<_>>();
+    let rev = put(&table, (0..512).collect(), encoded_json(&values)).await;
+    table.await_indexed(rev).await.unwrap();
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    for persisted in [false, true] {
+        if persisted {
+            checkpoint(&table).await;
+        }
+        for sql in [
+            "SELECT id,variant_to_json(value) AS doc FROM telemetry ORDER BY id",
+            "SELECT sum(octet_length(variant_to_json(value))) FROM telemetry",
+        ] {
+            trace.reference(true);
+            let expected = run(&table, sql).await.unwrap();
+            trace.unshred_calls();
+            trace.reference(false);
+            let actual = run(&table, sql).await.unwrap();
+            assert_eq!(rows_matrix(&actual), rows_matrix(&expected));
+            assert_eq!(trace.unshred_calls(), 0);
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_json_root_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::write::publication_tests::configured(&dir);
+    cfg.compaction.enabled = false;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.analytics_write.shred_max_fields = 8;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "json_filtered".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let values = (0..512)
+        .map(|i| Some(json!({"k":i,"nested":{"f":1.5},"a":[i,null]})))
+        .collect::<Vec<_>>();
+    let rev = put(&table, (0..512).collect(), encoded_json(&values)).await;
+    table.await_indexed(rev).await.unwrap();
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    for route in ["tail", "base", "stream"] {
+        if route == "base" {
+            checkpoint(&table).await;
+        }
+        for sql in [
+            "SELECT id, count(*) AS events, sum(octet_length(variant_to_json(value))) AS bytes FROM telemetry WHERE id >= 17 AND id < 27 GROUP BY id ORDER BY id LIMIT 4",
+            "SELECT id, variant_to_json(value) AS doc FROM telemetry WHERE id >= 17 AND id < 27 ORDER BY id LIMIT 5",
+        ] {
+            trace.reference(true);
+            let expected = run(&table, sql).await.unwrap();
+            trace.unshred_calls();
+            trace.reference(false);
+            trace.force_residual(route == "stream");
+            let actual = run(&table, sql).await.unwrap();
+            assert_eq!(
+                rows_matrix(&actual),
+                rows_matrix(&expected),
+                "{route} {sql}"
+            );
+            assert_eq!(trace.unshred_calls(), 0, "{route} {sql}");
+            let (rendered, residual) = trace.json_rows();
+            assert_eq!(rendered, 10, "{route} {sql}");
+            if route == "stream" {
+                assert_eq!(residual, 10, "{sql}");
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_json_virtual_predicates() {
+    use arrow_array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
+    use arrow_schema::{DataType, Field, Schema};
+
+    use crate::api::{PathEdit, Put, QueryRequest, Reader, UpdatePaths, Writer};
+    use crate::catalog::{CreateOptions, TableSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::write::publication_tests::configured(&dir);
+    cfg.compaction.enabled = false;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.checkpoint.rows_per_file = 16384;
+    cfg.checkpoint.max_rows = 32768;
+    cfg.checkpoint.memory_bytes = 64 << 20;
+    cfg.write.maintenance_bytes += 64 << 20;
+    cfg.analytics_write.shred_max_fields = 8;
+    cfg.query.cache.disk_bytes = 0;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "json_paths".into())
+        .await
+        .unwrap();
+    let spec: TableSpec = serde_json::from_value(json!({
+        "name":"dynamic_events", "columns":{"event_id":{"type":"int64"},"timestamp":{"type":"timestamp_us_utc"},"event_name":{"type":"utf8"}},
+        "keys":{"pk":["event_id"],"time":["timestamp"]},"primary_key":"pk","sort_key":"time","partition_key":"pk","value":{"mode":"dynamic","nullable":true}
+    })).unwrap();
+    let receipt = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "events".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&receipt.identity).unwrap();
+    let times =
+        |v: Vec<i64>| Arc::new(TimestampMicrosecondArray::from(v).with_timezone("UTC")) as ArrayRef;
+    for start in (0..8192).step_by(128) {
+        let ids = start..start + 128;
+        let values = ids
+            .clone()
+            .map(|i| {
+                let category = if i % 64 < 2 { "checkout" } else { "other" };
+                Some(json!({"category":category,"dense":"before","nested":[i,null,{}]}))
+            })
+            .collect::<Vec<_>>();
+        let time = times(ids.clone().collect());
+        let records = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("event_id", DataType::Int64, false),
+                Field::new("timestamp", time.data_type().clone(), false),
+                Field::new("event_name", DataType::Utf8, false),
+                crate::storage::variant_field("value", true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids.clone())),
+                time,
+                Arc::new(StringArray::from_iter_values(
+                    ids.map(|i| if i % 2 == 0 { "error" } else { "info" }),
+                )),
+                encoded_json(&values),
+            ],
+        )
+        .unwrap();
+        let token = table.put(Put::new(records)).await.unwrap();
+        table.await_indexed(token.commit_point()).await.unwrap();
+    }
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let sql = r#"SELECT event_id, "timestamp", variant_to_json(value) AS document FROM dynamic_events
+        WHERE "timestamp" >= $1 AND "timestamp" < $2 AND event_name = 'error'
+        AND try_variant_get(value,'$.category','VARCHAR') IN ('checkout','transfer','purchase','register')
+        ORDER BY "timestamp" DESC LIMIT 100"#;
+    let query = async |start, end| {
+        let mut request = QueryRequest::new(sql);
+        request.params = vec![times(vec![start]), times(vec![end])];
+        let mut cursor = table.query(request).await.unwrap();
+        rows_matrix(&super::drain(&mut cursor).await.unwrap())
+    };
+    for route in ["tail", "clean", "base", "runtime", "refusal", "stream"] {
+        if route == "clean" {
+            checkpoint(&table).await;
+            assert_eq!(table.checkpoint_sample().shredded_data_files, 1);
+        }
+        let update = match route {
+            "tail" => Some(128),
+            "base" => Some(192),
+            "runtime" => Some(256),
+            _ => None,
+        };
+        if let Some(key) = update {
+            let commit = table
+                .update_paths(UpdatePaths {
+                    keys: RecordBatch::try_from_iter([(
+                        "event_id",
+                        Arc::new(Int64Array::from(vec![key])) as ArrayRef,
+                    )])
+                    .unwrap(),
+                    field: "value".into(),
+                    edits: vec![PathEdit::SetPath {
+                        path: vec!["dense".into()],
+                        values: Arc::new(StringArray::from(vec![route])),
+                    }],
+                    timeout: None,
+                })
+                .await
+                .unwrap();
+            table.await_indexed(commit.commit_point()).await.unwrap();
+            if route == "base" {
+                checkpoint(&table).await;
+                assert_eq!(table.checkpoint_sample().shredded_data_files, 1);
+            }
+        }
+        trace.reference(true);
+        let expected = query(64, 576).await;
+        assert_eq!(expected.len(), 8, "{route}");
+        let contains = |s: &str| expected.iter().any(|row| row[2].to_string().contains(s));
+        assert!(contains("tail"), "{route}");
+        if !matches!(route, "tail" | "clean") {
+            assert!(contains("base"), "{route}");
+        }
+        if matches!(route, "runtime" | "refusal" | "stream") {
+            assert!(contains("runtime"), "{route}");
+        }
+        trace.reference(false);
+        trace.force_residual(route == "stream");
+        trace.json_rows();
+        trace.root_work();
+        trace.sparse_work();
+        if route == "refusal" {
+            trace.refuse_patch_once();
+        }
+        for _ in 0..2 {
+            assert_eq!(query(64, 576).await, expected, "{route}");
+            let (rendered, residual) = trace.json_rows();
+            assert_eq!(rendered, 8, "{route}");
+            if route == "stream" {
+                assert_eq!(residual, 8);
+            }
+            let (overlay, fills) = trace.root_work();
+            assert!(fills.is_empty(), "{route}");
+            if matches!(route, "base" | "runtime" | "refusal") {
+                assert_eq!(overlay, 8, "{route}");
+            }
+        }
+        // Each conjunct has matches in the window, but their intersection is empty.
+        assert!(query(65, 128).await.is_empty(), "{route}");
+        assert_eq!(trace.json_rows(), (0, 0), "{route}");
+        assert_eq!(trace.root_work(), (0, vec![]), "{route}");
+        if route == "refusal" {
+            let work = trace.sparse_work();
+            assert!(
+                work.contains(&"patch-refusal") && work.contains(&"stream"),
+                "{work:?}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}

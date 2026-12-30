@@ -116,13 +116,30 @@ impl ScanDescription {
     }
 
     pub(super) fn pushdown(&self, table: &TableDef) -> Pushdown {
+        // The streaming adapter needs an explicit residual even when DataFusion
+        // keeps its own filter above the scan.
+        let mut exact = self.exact.clone();
+        if self
+            .dynamic
+            .as_ref()
+            .is_some_and(|plan| plan.columns().iter().any(|c| c.json_root()))
+            && let Some(filter) = &self.predicate
+        {
+            for part in utils::split_conjunction(filter) {
+                if predicate::exact(part, &self.relation, self.relation.fields().len())
+                    && !exact.contains(part)
+                {
+                    exact.push(part.clone());
+                }
+            }
+        }
         Pushdown::new(
             self.predicate.as_ref(),
             table,
             &self.relation,
             self.dynamic.clone(),
         )
-        .with_exact(self.exact.clone(), self.relation.clone())
+        .with_exact(exact, self.relation.clone())
     }
 
     pub(super) fn absorb(
@@ -199,7 +216,7 @@ impl ScanDescription {
         Ok(Some(updated))
     }
 
-    // DataFusion 55.2 exposes this extraction through its deprecated public wrapper.
+    // DataFusion 56 exposes this extraction through its deprecated public wrapper.
     #[allow(deprecated)]
     pub(super) fn properties(&self, partitions: usize) -> Result<PlanProperties> {
         if self.exact.is_empty() {

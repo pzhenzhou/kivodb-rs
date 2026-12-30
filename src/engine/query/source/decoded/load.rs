@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
+use super::resolved::BlockLoad;
 use super::{BaseScan, Cursor, FieldRead};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -18,6 +19,7 @@ impl BaseScan {
         cursor: &mut Cursor,
         ready: &mut [Option<BorrowedColumn>],
         phase: ColumnPhase,
+        surviving: usize,
     ) -> Result<(), EngineError> {
         if cursor.clean_block {
             return self.clean_phase(cursor, ready, phase).await;
@@ -30,7 +32,7 @@ impl BaseScan {
                 continue;
             }
             legacy |= cursor.needs_sparse(i);
-            let read = cursor.block_read(i);
+            let (read, load) = cursor.block_read(i, surviving);
             if !predicate
                 && let Some(j) = cursor
                     .predicate
@@ -39,6 +41,28 @@ impl BaseScan {
                     .position(|(j, p)| *p && cursor.cached_read(j).key == read.key)
             {
                 ready[i] = ready[j].clone();
+            } else if matches!(load, BlockLoad::ReadyOnly) {
+                match cursor
+                    .cache
+                    .ready(Arc::new(read.key), self.reads.registration.memory())
+                {
+                    Ok(Some(value)) => ready[i] = Some(value),
+                    Ok(None) | Err(EngineError::ResourceExhausted { .. }) => {
+                        // Output gathers the clean rows first. Reset the binding
+                        // so Cursor::overlay applies persisted edits before Q.
+                        match self.load_patch(cursor, i).await {
+                            Ok(()) => {
+                                cursor.resolved[i] = None;
+                                physical.push((i, cursor.reads[i].clone()));
+                            }
+                            // Leave the binding pending. Once owners have drained,
+                            // the streaming path still needs the immutable edits.
+                            Err(EngineError::ResourceExhausted { .. }) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 physical.push((i, read));
             }
@@ -100,7 +124,11 @@ impl BaseScan {
             };
             let sparse = field.key.sparse.is_some();
             match read {
-                ColumnRead::Ready(value) => values[i] = Some(value),
+                ColumnRead::Ready(value) => {
+                    #[cfg(test)]
+                    self.cache.observations().column_hit();
+                    values[i] = Some(value);
+                }
                 ColumnRead::Wait(wait) if sparse => resolved_waits.push((i, wait)),
                 ColumnRead::Wait(wait) => waits.push((i, wait)),
                 ColumnRead::Fill(owner) if sparse => {
@@ -135,7 +163,17 @@ impl BaseScan {
                     Err(EngineError::ResourceExhausted { .. }) => continue,
                     Err(error) => return Err(error),
                 }
-                match self.resolve_column(cursor, slot, owner, column, phase) {
+                match cursor
+                    .resolve_column(
+                        &self.reads.registration,
+                        &self.cache,
+                        slot,
+                        owner,
+                        column,
+                        phase,
+                    )
+                    .await
+                {
                     Ok(value) => values[i] = value,
                     Err(EngineError::ResourceExhausted { .. }) => {}
                     Err(e) => return Err(e),
@@ -243,7 +281,11 @@ impl BaseScan {
                 .cache
                 .acquire_shared(key.clone(), self.reads.registration.memory())
             {
-                Ok(Some(ColumnRead::Ready(column))) => ready[*slot] = Some(column),
+                Ok(Some(ColumnRead::Ready(column))) => {
+                    #[cfg(test)]
+                    self.cache.observations().column_hit();
+                    ready[*slot] = Some(column);
+                }
                 Ok(Some(ColumnRead::Wait(wait))) => waits.push((*slot, wait)),
                 Ok(Some(ColumnRead::Fill(owner))) => owners.push((*slot, owner, field.clone())),
                 Ok(None) | Err(EngineError::ResourceExhausted { .. }) => {}

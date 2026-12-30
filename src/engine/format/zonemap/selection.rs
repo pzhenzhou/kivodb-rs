@@ -18,7 +18,7 @@ fn schema() -> Arc<Schema> {
             Field::new("number", DataType::UInt64, false),
             Field::new("payload", DataType::Binary, false),
         ],
-        [("kivodb.format".into(), "analytics-file-selection/1".into())].into(),
+        [("kivodb.format", "analytics-file-selection/1")],
     ))
 }
 

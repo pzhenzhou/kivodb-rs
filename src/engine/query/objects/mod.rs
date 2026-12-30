@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::VortexResult;
-use vortex::io::VortexReadAt;
+use vortex::io::{CoalesceConfig, VortexReadAt};
 
 use super::error::to_vortex;
 use super::registry::Registration;
@@ -78,6 +78,9 @@ impl ReadRetry {
             }
             if Instant::now() >= deadline {
                 return Err(read_error(ReadError::Deadline));
+            }
+            if attempt > 1 {
+                registration.record_read_retry();
             }
             let result = fetch().await;
             if registration.is_cancelled() {
@@ -219,6 +222,7 @@ pub(super) struct FileReader {
     object: Arc<ObjectRef>,
     reads: QueryReads,
     single_attempt: bool,
+    adjacent: bool,
 }
 
 impl FileReader {
@@ -227,19 +231,27 @@ impl FileReader {
             object,
             reads,
             single_attempt: false,
+            adjacent: false,
         }
     }
 
-    pub(super) fn segment(object: Arc<ObjectRef>, reads: QueryReads) -> Self {
+    pub(super) fn segment(object: Arc<ObjectRef>, reads: QueryReads, adjacent: bool) -> Self {
         Self {
             object,
             reads,
             single_attempt: true,
+            adjacent,
         }
     }
 }
 
 impl VortexReadAt for FileReader {
+    fn coalesce_config(&self) -> Option<CoalesceConfig> {
+        // Merge adjacent patch segments only. Never bridge unrelated payloads.
+        self.adjacent
+            .then(|| CoalesceConfig::new(0, CoalesceConfig::in_memory().max_size))
+    }
+
     fn concurrency(&self) -> usize {
         self.reads.concurrency
     }
@@ -352,6 +364,7 @@ mod tests {
             })
             .await;
         assert_eq!((calls.load(Ordering::Relaxed), result.ok()), (1, Some(7)));
+        assert_eq!(registration.metrics_sample().query_read_retry_attempts, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -438,6 +451,7 @@ async fn checksum_and_transient_failures_share_attempts_and_deadline() {
         )
         .await;
     assert_eq!(result.unwrap(), 3);
+    assert_eq!(registration.metrics_sample().query_read_retry_attempts, 2);
     calls.set(0);
     let deadline = retry.deadline();
     let result = retry
@@ -460,4 +474,5 @@ async fn checksum_and_transient_failures_share_attempts_and_deadline() {
         Err(EngineError::Object(ObjectError::Transient(_)))
     ));
     assert_eq!(calls.get(), 1);
+    assert_eq!(registration.metrics_sample().query_read_retry_attempts, 2);
 }

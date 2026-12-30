@@ -62,6 +62,7 @@ async fn delete(table: &WriteTable, model: &mut BTreeSet<i64>, keys: Vec<i64>) {
         csn,
         schema_version: table.inner.definition.schema_version(),
         body: CommitBody::Data {
+            path_effect: None,
             effect_digest: None,
             operation_id: format!("delete-{csn}"),
             request_digest: [0; 32],

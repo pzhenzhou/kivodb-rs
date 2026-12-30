@@ -69,7 +69,6 @@ struct Entry {
     spill: Mutex<BTreeMap<PathBuf, Weak<dyn SpillFile>>>,
     cancel: Cancel,
     progress: Mutex<Progress>,
-    attained_cpu_ns: AtomicU64,
 }
 
 /// The cancellation mark in two forms that `set` changes together: a watch
@@ -233,7 +232,6 @@ impl Registry {
                 state: QueryState::Queued,
                 error: None,
             }),
-            attained_cpu_ns: AtomicU64::new(0),
         });
         {
             let mut entries = self.entries.lock().map_err(|_| poisoned())?;
@@ -372,18 +370,6 @@ impl Registration {
         self.metrics.partition(polls, active, longest);
     }
 
-    pub(in crate::query) fn record_slot_wait(&self, wait: Duration) {
-        self.metrics.slot_wait(wait);
-    }
-
-    pub(in crate::query) fn attained_cpu_ns(&self) -> u64 {
-        self.entry.attained_cpu_ns.load(Ordering::Relaxed)
-    }
-
-    pub(in crate::query) fn record_attained_cpu_ns(&self, ns: u64) {
-        self.entry.attained_cpu_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
     pub(crate) fn record_admitted(&self, waited: Duration) {
         self.metrics.admitted(waited);
     }
@@ -422,6 +408,10 @@ impl Registration {
 
     pub(super) fn record_scan_open(&self, input: ScanInput) {
         self.metrics.scan_open(input);
+    }
+
+    pub(super) fn record_read_retry(&self) {
+        self.metrics.read_retry();
     }
 
     pub(crate) fn record_scan_segment_request(&self) {
@@ -566,7 +556,6 @@ impl Drop for Registration {
         self.registry
             .active
             .send_modify(|active| *active = active.saturating_sub(1));
-        self.metrics.cpu_turns(self.attained_cpu_ns());
         self.metrics.finished(self.entry.started.elapsed(), error);
     }
 }

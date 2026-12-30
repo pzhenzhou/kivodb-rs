@@ -17,18 +17,18 @@ use crate::write::{failed, input, worker};
 
 impl Writer for WriteTable {
     fn try_submit_put(&self, input: Put) -> Result<PendingWrite, EngineError> {
-        self.try_submit(input.records, None)
+        self.try_submit(input.records, None, None)
             .inspect_err(|error| self.log_rejection("try_submit_put -> try_submit", error))
     }
 
     async fn submit_put(&self, input: Put) -> Result<PendingWrite, EngineError> {
-        self.submit_async(input.records, None, input.timeout)
+        self.submit_async(input.records, None, None, input.timeout)
             .await
             .inspect_err(|error| self.log_rejection("submit_put -> submit", error))
     }
 
     fn try_submit_delete(&self, input: crate::api::Delete) -> Result<PendingWrite, EngineError> {
-        self.try_submit(input.keys, Some(crate::write::mutation::Kind::Delete))
+        self.try_submit(input.keys, Some(crate::write::mutation::Kind::Delete), None)
             .inspect_err(|error| self.log_rejection("try_submit_delete -> try_submit", error))
     }
 
@@ -36,6 +36,7 @@ impl Writer for WriteTable {
         self.submit_async(
             input.keys,
             Some(crate::write::mutation::Kind::Delete),
+            None,
             input.timeout,
         )
         .await
@@ -43,18 +44,49 @@ impl Writer for WriteTable {
     }
 
     fn try_submit_update(&self, input: crate::api::Update) -> Result<PendingWrite, EngineError> {
-        self.try_submit(input.records, Some(crate::write::mutation::Kind::Update))
-            .inspect_err(|error| self.log_rejection("try_submit_update -> try_submit", error))
+        self.try_submit(
+            input.records,
+            Some(crate::write::mutation::Kind::Update),
+            None,
+        )
+        .inspect_err(|error| self.log_rejection("try_submit_update -> try_submit", error))
     }
 
     async fn submit_update(&self, input: crate::api::Update) -> Result<PendingWrite, EngineError> {
         self.submit_async(
             input.records,
             Some(crate::write::mutation::Kind::Update),
+            None,
             input.timeout,
         )
         .await
         .inspect_err(|error| self.log_rejection("submit_update -> submit", error))
+    }
+
+    fn try_submit_update_paths(
+        &self,
+        input: crate::api::UpdatePaths,
+    ) -> Result<PendingWrite, EngineError> {
+        self.try_submit(
+            input.keys,
+            Some(crate::write::mutation::Kind::Delete),
+            Some((input.field, input.edits)),
+        )
+        .inspect_err(|e| self.log_rejection("try_submit_update_paths", e))
+    }
+
+    async fn submit_update_paths(
+        &self,
+        input: crate::api::UpdatePaths,
+    ) -> Result<PendingWrite, EngineError> {
+        self.submit_async(
+            input.keys,
+            Some(crate::write::mutation::Kind::Delete),
+            Some((input.field, input.edits)),
+            input.timeout,
+        )
+        .await
+        .inspect_err(|e| self.log_rejection("submit_update_paths", e))
     }
 
     async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
@@ -85,10 +117,29 @@ impl WriteTable {
         &self,
         records: &arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
+        members: Option<(String, Vec<crate::api::PathEdit>)>,
     ) -> Result<PreparedSubmit, EngineError> {
         self.available()?;
         let config = &self.inner.service.config;
-        let retained = input::input_bytes(records);
+        let request = members
+            .map(|(field, edits)| {
+                input::assignment::Paths::bind(
+                    &self.inner.definition,
+                    field,
+                    edits,
+                    records.num_rows(),
+                    &config.dynamic,
+                )
+            })
+            .transpose()?;
+        let path_bytes = request.as_ref().map_or(0, |p| p.bytes());
+        let path_credit = if let Some(p) = &request {
+            let view = self.read_view()?;
+            p.revision_credit(&view.roots().updates(), records.num_rows())
+        } else {
+            0
+        };
+        let retained = input::input_bytes(records).saturating_add(path_bytes);
         if retained > config.dynamic.max_input_bytes as u64 {
             return Err(EngineError::ReservationRejected(Arc::new(
                 ResourceRejection {
@@ -104,16 +155,20 @@ impl WriteTable {
         if records.num_rows() == 0 || records.num_rows() > config.dynamic.max_rows {
             return Err(input::invalid("empty or oversized write batch"));
         }
-        let columns = match input::Columns::bind(&self.inner.definition, records.schema_ref(), kind)
-        {
-            Ok(columns) => columns,
-            Err(error) => {
-                // A malformed batch within the input limits still costs one rate token.
-                self.inner.service.admission.check()?;
-                return Err(error);
-            }
-        };
-        let shape = input::shape(&self.inner.definition, records, retained)?;
+        let mut columns =
+            match input::Columns::bind(&self.inner.definition, records.schema_ref(), kind) {
+                Ok(columns) => columns,
+                Err(error) => {
+                    // A malformed batch within the input limits still costs one rate token.
+                    self.inner.service.admission.check()?;
+                    return Err(error);
+                }
+            };
+        columns.1 = request;
+        let mut shape = input::shape(&self.inner.definition, records, retained)?;
+        if let Some(request) = &columns.1 {
+            request.measure(&mut shape)?;
+        }
         let key_fields = self
             .inner
             .definition
@@ -157,7 +212,8 @@ impl WriteTable {
             self.inner.service.config.write.index_retained_bytes,
             self.inner.service.config.write.retained_bytes,
         );
-        let masks = crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64);
+        let masks = crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64)
+            .saturating_add(path_credit);
         let q_state = q_state.saturating_add(masks);
         let q_work = q_work.saturating_add((records.num_rows() as u64).saturating_mul(64));
         let mut global = Claim::global(
@@ -244,7 +300,7 @@ impl WriteTable {
             crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64)
         };
         Ok(PreparedSubmit {
-            remap,
+            remap: remap.saturating_add(path_credit),
             columns,
             raw_bytes: retained,
             bytes,
@@ -257,9 +313,10 @@ impl WriteTable {
         &self,
         records: arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
+        members: Option<(String, Vec<crate::api::PathEdit>)>,
     ) -> Result<PendingWrite, EngineError> {
         let demand = self.inner.service.pressure.enter();
-        let prepared = self.prepare_submit(&records, kind)?;
+        let prepared = self.prepare_submit(&records, kind, members)?;
         let mut resources = self.inner.service.resources.lock();
         let mut gate = self
             .inner
@@ -312,16 +369,17 @@ impl WriteTable {
         &self,
         records: arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
+        members: Option<(String, Vec<crate::api::PathEdit>)>,
         timeout: Option<Duration>,
     ) -> Result<PendingWrite, EngineError> {
         let started = Instant::now();
         let effective_timeout =
             timeout.unwrap_or(self.inner.service.config.write.admission_timeout);
         if effective_timeout.is_zero() {
-            return self.try_submit(records, kind);
+            return self.try_submit(records, kind, members);
         }
         let demand = self.inner.service.pressure.enter();
-        let prepared = self.prepare_submit(&records, kind)?;
+        let prepared = self.prepare_submit(&records, kind, members)?;
         {
             let gate = self
                 .inner
@@ -352,6 +410,7 @@ impl WriteTable {
                 waiter.acquire().await?
             }
         };
+        let mut suffix_waited = false;
         let (accepted, receiver) = loop {
             let mut retired = {
                 let mut gate = self
@@ -383,6 +442,10 @@ impl WriteTable {
                     break (accepted, receiver);
                 }
             };
+            if !suffix_waited {
+                crate::common::metrics::Pressure::Suffix.add(1);
+                suffix_waited = true;
+            }
             // The write-credit lease bounds waiters. No table lock or
             // operation ID is held while accepted indexing drains.
             let remaining = effective_timeout.saturating_sub(started.elapsed());
@@ -410,7 +473,7 @@ impl WriteTable {
         receiver: watch::Receiver<Option<Result<CommitResult, EngineError>>>,
         records: arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
-        columns: input::Columns,
+        mut columns: input::Columns,
         bytes: u64,
     ) -> Result<PendingWrite, EngineError> {
         // Arrow does not expose the allocation backing a custom buffer. Copy
@@ -421,6 +484,9 @@ impl WriteTable {
             "accepted bytes",
         )
         .and_then(|arrays| {
+            if let Some(paths) = &mut columns.1 {
+                paths.detach(bytes)?;
+            }
             arrow_array::RecordBatch::try_new(records.schema(), arrays).map_err(input::invalid)
         });
         let records = match detached {

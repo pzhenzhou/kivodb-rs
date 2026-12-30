@@ -440,6 +440,7 @@ pub(in crate::write) struct PrefetchedMutation {
 }
 
 pub(in crate::write) struct Prepared {
+    pub(in crate::write) member_cells: usize,
     pub(in crate::write) accepted: Arc<Accepted>,
     pub(in crate::write) size_hint: u64,
     pub(in crate::write) payload: PutPayload,

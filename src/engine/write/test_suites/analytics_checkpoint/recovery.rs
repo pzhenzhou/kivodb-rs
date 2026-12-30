@@ -122,6 +122,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
             csn: delete,
             schema_version: definition.schema_version(),
             body: CommitBody::Data {
+                path_effect: None,
                 operation_id: "delete".into(),
                 effect_digest: None,
                 request_digest: [8; 32],

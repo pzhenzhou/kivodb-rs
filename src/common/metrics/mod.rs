@@ -50,3 +50,61 @@ pub fn orphan_diagnostics() -> (u64, u64, u64, u64) {
         LOST_RECORDS.load(Ordering::Relaxed),
     )
 }
+
+/// Process totals. A queued admission records only its first blocker.
+/// Automatic checkpoint requests include coalesced requests.
+#[derive(Clone, Copy, Debug)]
+pub struct PressureSample {
+    pub wait_fifo: u64,
+    pub wait_accepted_requests: u64,
+    pub wait_accepted_bytes: u64,
+    pub wait_raw: u64,
+    pub wait_q_history: u64,
+    pub wait_q_global: u64,
+    pub wait_credit: u64,
+    pub wait_suffix: u64,
+    pub urgent_checkpoints: u64,
+    pub normal_checkpoints: u64,
+    pub resolved_root_fill_rows: u64,
+}
+
+pub(crate) enum Pressure {
+    Fifo,
+    AcceptedRequests,
+    AcceptedBytes,
+    Raw,
+    History,
+    Global,
+    Credit,
+    Suffix,
+    Urgent,
+    Normal,
+    RootRows,
+}
+static PRESSURE: [AtomicU64; Pressure::RootRows as usize + 1] =
+    [const { AtomicU64::new(0) }; Pressure::RootRows as usize + 1];
+
+impl Pressure {
+    pub(crate) fn add(self, amount: u64) {
+        PRESSURE[self as usize].fetch_add(amount, Ordering::Relaxed);
+    }
+}
+
+/// Read the counters independently. They do not form a transaction.
+pub fn pressure_sample() -> PressureSample {
+    use Pressure::*;
+    let read = |kind: Pressure| PRESSURE[kind as usize].load(Ordering::Relaxed);
+    PressureSample {
+        wait_fifo: read(Fifo),
+        wait_accepted_requests: read(AcceptedRequests),
+        wait_accepted_bytes: read(AcceptedBytes),
+        wait_raw: read(Raw),
+        wait_q_history: read(History),
+        wait_q_global: read(Global),
+        wait_credit: read(Credit),
+        wait_suffix: read(Suffix),
+        urgent_checkpoints: read(Urgent),
+        normal_checkpoints: read(Normal),
+        resolved_root_fill_rows: read(RootRows),
+    }
+}

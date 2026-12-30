@@ -560,7 +560,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
         if compacting && !exact_rewrite {
             compaction::request(table, compaction::Request::Automatic).map(|_| ())
         } else {
-            checkpointing::request_build(table).map(|_| ())
+            checkpointing::request_build(table).map(|_| {
+                use crate::common::metrics::Pressure;
+                let trigger = if backlog_driving {
+                    Pressure::Urgent
+                } else {
+                    Pressure::Normal
+                };
+                trigger.add(1);
+            })
         }
     } else {
         Ok(())

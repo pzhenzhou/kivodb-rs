@@ -381,6 +381,7 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
                 csn,
                 schema_version: definition.schema_version(),
                 body: CommitBody::Data {
+                    path_effect: None,
                     operation_id: "delete-2".into(),
                     effect_digest: None,
                     request_digest: [2; 32],

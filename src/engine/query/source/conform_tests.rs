@@ -217,9 +217,7 @@ fn w4_conform_rejects_noncanonical_types_without_copying() {
     );
     for changed in [
         fields[0].clone().with_nullable(true),
-        fields[0]
-            .clone()
-            .with_metadata([("external".into(), "child".into())].into()),
+        fields[0].clone().with_metadata([("external", "child")]),
     ] {
         corrupt(
             Arc::new(StructArray::new(
@@ -243,9 +241,7 @@ fn w4_conform_rejects_noncanonical_types_without_copying() {
     for changed in [
         element.clone().with_name("physical"),
         element.clone().with_nullable(true),
-        element
-            .clone()
-            .with_metadata([("external".into(), "item".into())].into()),
+        element.clone().with_metadata([("external", "item")]),
     ] {
         corrupt(
             Arc::new(ListArray::new(

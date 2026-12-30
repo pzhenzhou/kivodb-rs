@@ -6,9 +6,9 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use tokio::runtime::Handle;
 use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
-use vortex::array::expr::col;
 use vortex::array::{IntoArray, VortexSessionExecute};
 use vortex::buffer::Buffer;
+use vortex::expr::col;
 use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
 use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
@@ -61,12 +61,12 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
     let sparse = DictArray::new(codes(&selected), values.clone()).into_array();
     let ctx = &mut session.create_execution_ctx();
     assert!(
-        sizing::payload(&sparse, &DataType::Utf8, &session, ctx)
+        sizing::payload(&sparse, &DataType::Utf8, ctx)
             .unwrap()
             .is_none()
     );
     assert!(
-        sizing::exact_payload(&sparse, &DataType::Utf8, &session, ctx)
+        sizing::exact_payload(&sparse, &DataType::Utf8, ctx)
             .unwrap()
             .is_some()
     );

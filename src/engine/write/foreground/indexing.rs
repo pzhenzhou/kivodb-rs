@@ -492,6 +492,12 @@ fn publish(
         sample.revisions += built.revisions as u64;
         sample.mutations += built.rows;
         sample.input_bytes += built.bytes;
+        let map_bytes = view
+            .roots
+            .updates()
+            .member_map_charge()
+            .saturating_sub(previous.roots.updates().member_map_charge());
+        sample.member_map_bytes = sample.member_map_bytes.saturating_add(map_bytes);
         sample.cpu += built.cpu;
         sample.dispatch += dispatch;
         sample.max_microbatch = sample.max_microbatch.max(built.revisions);

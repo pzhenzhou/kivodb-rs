@@ -52,8 +52,31 @@ impl Path {
         })
     }
 
+    pub(in crate::query) fn member(&self) -> Option<crate::domain::path::CanonicalPath> {
+        let mut keys = Vec::new();
+        let mut input = self.key.as_slice();
+        while !input.is_empty() {
+            let n = u16::from_le_bytes(input.split_off(..2)?.try_into().ok()?) as usize;
+            keys.push(std::str::from_utf8(input.split_off(..n)?).ok()?.to_owned());
+        }
+        crate::domain::path::CanonicalPath::new(keys, 64).ok()
+    }
+
     pub(in crate::query) fn complete(&self, snapshot: &Snapshot, file: &str) -> bool {
         bounds(snapshot, file, &self.key, self.kind).is_some()
+    }
+
+    /// A wider SQL integer can read a complete, narrower signed leaf.
+    pub(super) fn narrower_integer(&self, snapshot: &Snapshot, file: &str) -> Option<DataType> {
+        let candidates: &[DataType] = match self.target {
+            DataType::Int64 => &[DataType::Int32, DataType::Int16, DataType::Int8],
+            DataType::Int32 => &[DataType::Int16, DataType::Int8],
+            _ => return None,
+        };
+        candidates.iter().find_map(|ty| {
+            let tag = statistics::physical_tag(ty)?;
+            bounds(snapshot, file, &self.key, tag).map(|_| ty.clone())
+        })
     }
 
     pub(in crate::query) fn null_scalar(&self, statistic: Statistic) -> Option<ScalarValue> {

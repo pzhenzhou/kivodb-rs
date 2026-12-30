@@ -21,7 +21,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{TryStreamExt, stream};
 
 pub(in crate::query) use super::pk_fetch::KeyHit;
 use super::pk_fetch::RowFetch;
@@ -245,43 +245,30 @@ impl ExecutionPlan for PkLookupExec {
                 MemoryLimit::Finite(bytes) => bytes as u64,
                 MemoryLimit::Infinite | MemoryLimit::Unknown => u64::MAX,
             };
-            let hits = {
-                let _turn = context
-                    .cpu_slots
-                    .acquire(&context.base.reads.registration)
-                    .await?;
-                KeyLookup::new(
-                    &context.snapshot,
-                    output_bytes,
-                    context.base.reads.registration.clone(),
-                    charge.clone(),
-                )
-                .lookup(&keys.keys)
-                .await?
-            };
+            let hits = KeyLookup::new(
+                &context.snapshot,
+                output_bytes,
+                context.base.reads.registration.clone(),
+                charge.clone(),
+            )
+            .lookup(&keys.keys)
+            .await?;
             let stream = RowFetch {
                 context: &context,
                 projection: &projection,
                 output: &schema,
             }
             .fetch(hits, task_context, |_| ())
-            .await?
-            .map_ok(|(batch, _)| batch);
-            let stream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), stream));
-            let stream = context
-                .cpu_slots
-                .gate_stream(stream, context.base.reads.registration.clone());
-            let stream = stream.map(move |batch| {
+            .await?;
+            Ok::<_, EngineError>(stream.map_ok(move |(batch, _)| {
                 let _owners = (&charge, &context, &keys);
                 batch
-            });
-            Ok::<SendableRecordBatchStream, EngineError>(Box::pin(RecordBatchStreamAdapter::new(
-                schema, stream,
-            )))
+            }))
         };
-        Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
+        let stream = RecordBatchStreamAdapter::new(
             self.schema.clone(),
             stream::once(batch).map_err(to_datafusion).try_flatten(),
-        ))))
+        );
+        Ok(make_cooperative(Box::pin(stream)))
     }
 }

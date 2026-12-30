@@ -31,7 +31,6 @@ pub(crate) async fn cancellation_between_pages(service: &QueryService, snapshot:
         context.snapshot.clone(),
         context.base.reads.registration.clone(),
         context.tail_cache.clone(),
-        context.cpu_slots.clone(),
         pages.into(),
         FileProjection::from_indices(None, None),
         context.schema.clone(),

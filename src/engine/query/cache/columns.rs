@@ -81,6 +81,16 @@ impl ColumnCache {
         self.acquire_shared(Arc::new(key.clone()), pool)
     }
 
+    /// Sparse selections may reuse a complete physical root but must
+    /// neither elect an owner nor subscribe to another query's fill.
+    pub(in crate::query) fn ready(
+        &self,
+        key: Arc<ColumnKey>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<BorrowedColumn>, EngineError> {
+        self.store.borrow_column(&CacheKey::Column(key), pool)
+    }
+
     /// Callers deduplicate aliases and complete owned fills before joining waiters.
     pub(in crate::query) fn acquire_shared(
         self: &Arc<Self>,
@@ -428,6 +438,14 @@ mod tests {
             .acquire(&keys[0], crate::query::tests::registration().memory())
             .unwrap()
             .unwrap();
+        let registration = crate::query::tests::registration();
+        assert!(
+            cache
+                .ready(Arc::new(keys[0].clone()), registration.memory())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registration.memory().reserved(), 0);
         let ColumnRead::Wait(wait) = cache
             .acquire(&keys[0], crate::query::tests::registration().memory())
             .unwrap()

@@ -173,6 +173,7 @@ fn storage(error: crate::storage::StorageError) -> EngineError {
 
 #[derive(Clone)]
 pub(crate) struct LocalFile {
+    pub proof: Arc<crate::format::PatchProof>,
     pub closing: ClosingReason,
     pub floor: CanonicalFloor,
     pub id: String,
@@ -438,6 +439,21 @@ pub(crate) async fn encode_block<
         let encoded_file = data.clone();
         let statistics = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
+                let mut proof = crate::format::PatchProof::default();
+                for field in definition
+                    .fields()
+                    .iter()
+                    .filter(|f| f.logical_type == crate::common::schema::LogicalType::Dynamic)
+                {
+                    let values = logical
+                        .column_by_name(&field.name)
+                        .ok_or_else(|| crate::checkpoint::corrupt("missing Dynamic base"))?;
+                    let shape = proof.fields.entry(field.id).or_default();
+                    for i in 0..values.len() {
+                        let (s, w) = crate::storage::members::stored_shape(values, i)?;
+                        shape.base = (shape.base.0.join(s), shape.base.1.max(w));
+                    }
+                }
                 let stats = super::metadata::statistics(
                     &definition,
                     &logical,
@@ -458,7 +474,10 @@ pub(crate) async fn encode_block<
                     1,
                 )
                 .map_err(super::format_error)?;
-                Ok(ArtifactBytes { bytes, metadata })
+                Ok(ArtifactBytes {
+                    bytes,
+                    metadata: (metadata, Arc::new(proof)),
+                })
             })?
             .wait()
             .await?;
@@ -515,8 +534,9 @@ pub(crate) async fn encode_block<
             length: data_length,
             data: Some(data),
             statistics: statistics.file,
-            statistics_block: statistics.metadata.0,
-            statistics_bytes: statistics.metadata.1,
+            proof: statistics.metadata.1,
+            statistics_block: statistics.metadata.0.0,
+            statistics_bytes: statistics.metadata.0.1,
             sparse: Some(sparse),
             blooms,
             cluster_min: file_rows[0].cluster.clone(),
@@ -591,6 +611,7 @@ mod tests {
                 csn: 1,
                 schema_version: 1,
                 body: CommitBody::Data {
+                    path_effect: None,
                     operation_id: "op-1".into(),
                     request_digest: [0; 32],
                     effect_digest: None,

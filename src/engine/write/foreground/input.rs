@@ -250,9 +250,25 @@ fn decoded_key_type(
 }
 
 /// Top-level input columns in declaration order. Binding reads only the schema.
-pub(super) struct Columns(Vec<(usize, usize)>);
+pub(super) struct Columns(Vec<(usize, usize)>, pub(super) Option<assignment::Paths>);
 
 impl Columns {
+    fn normalize_partial(
+        &self,
+        batch: RecordBatch,
+        definition: &TableDef,
+        limits: &DynamicLimits,
+    ) -> Result<ValidatedBatch, EngineError> {
+        let validated = ValidatedBatch::try_new(batch).map_err(invalid)?;
+        let dynamic =
+            |&(i, _): &(usize, usize)| definition.fields()[i].logical_type == LogicalType::Dynamic;
+        if self.0.iter().any(dynamic) {
+            validated.normalize_dynamic(limits).map_err(dynamic_error)
+        } else {
+            Ok(validated)
+        }
+    }
+
     pub(super) fn bind(
         def: &TableDef,
         schema: &Schema,
@@ -293,7 +309,7 @@ impl Columns {
         if kind == Some(Kind::Update) && !has_patch {
             return Err(invalid("Update needs a non-key column"));
         }
-        Ok(Self(columns))
+        Ok(Self(columns, None))
     }
 }
 
@@ -870,14 +886,7 @@ pub(super) fn partial(
     {
         return Err(invalid("empty or oversized mutation input"));
     }
-    let validated = ValidatedBatch::try_new(batch).map_err(invalid)?;
-    let dynamic =
-        |&(i, _): &(usize, usize)| definition.fields()[i].logical_type == LogicalType::Dynamic;
-    let validated = if bindings.0.iter().any(dynamic) {
-        validated.normalize_dynamic(limits).map_err(dynamic_error)?
-    } else {
-        validated
-    };
+    let validated = bindings.normalize_partial(batch, definition, limits)?;
     let batch = validated.batch();
     let mut fields = Vec::new();
     let mut columns = Vec::new();

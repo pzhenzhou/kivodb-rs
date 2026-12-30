@@ -52,7 +52,11 @@ pub(super) async fn prepare(
     }
     let root = live.roots.clone();
     let mapping = relocation.mapping.clone();
-    let shape = super::on_cpu(table, move || root.physical_bytes(&mapping.inputs)).await?;
+    let destinations = relocation.outputs.clone();
+    let shape = super::on_cpu(table, move || {
+        root.physical_bytes(&mapping.inputs, Some(&destinations))
+    })
+    .await?;
     let outputs = relocation.outputs.iter().fold(0u64, |total, file| {
         let pages = file
             .data()
@@ -206,6 +210,6 @@ pub(super) async fn catch_up(
 pub(super) fn installed(budget: &PhysicalCompletionBudget, view: &ReadView) {
     budget.lease.shrink(
         "index handoff",
-        view.roots.physical_bytes(&budget.relocation.outputs),
+        view.roots.physical_bytes(&budget.relocation.outputs, None),
     );
 }

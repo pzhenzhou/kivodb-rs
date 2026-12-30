@@ -27,7 +27,7 @@ use crate::storage::analytics::file_write::{
     self, ArtifactBytes, DataObjects, EncodedFile, FileWriter,
 };
 use crate::storage::analytics::tree::scheduler::Scheduler;
-use crate::storage::analytics::{ObjectKind, ObjectRef, PageRef, pack};
+use crate::storage::analytics::{ObjectKind, ObjectRef, pack};
 use crate::visibility::ReadView;
 pub(crate) use crate::write::proposal::{
     Backend, Bundle, Frozen, Proposal, ProposalMode, Relocation,
@@ -131,7 +131,9 @@ pub(crate) struct Builder<S: DataObjects> {
     pub scheduler: Arc<Scheduler>,
     pub deletions: Arc<dyn DeletionSource>,
 }
+mod window;
 struct FreezeState {
+    uploads: window::Uploads,
     physical: rebase::Physical,
     commit_lease: Option<crate::checkpoint::compaction::catalog::CommitLease>,
     exact: Option<Arc<crate::directory::checkpoint::PendingVersion>>,
@@ -140,7 +142,7 @@ struct FreezeState {
     artifacts: BTreeMap<String, Arc<EncodedFile>>,
     objects: BTreeMap<String, Arc<ObjectRef>>,
     packs: BTreeMap<String, pack::PackProposal>,
-    roots: BTreeMap<String, Option<Arc<PageRef>>>,
+    roots: BTreeMap<String, directory::CompletedRoot>,
     frozen: Option<Frozen>,
     deadline: Option<Instant>,
     page_work: Option<Arc<WorkLimit>>,
@@ -383,56 +385,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         bytes: Vec<u8>,
         caps: ArtifactCaps,
     ) -> Result<Arc<ObjectRef>, EngineError> {
-        if let Some(object) = state.objects.get(name) {
-            return Ok(object.clone());
-        }
-        let encoded = if let Some(encoded) = state.artifacts.get(name) {
-            encoded.clone()
-        } else {
-            bound(
-                "checkpoint artifact bytes",
-                bytes.len() as u64,
-                caps.encoded,
-            )?;
-            if matches!(kind, ObjectKind::Schema | ObjectKind::FileMetadata) {
-                bound(
-                    "checkpoint control metadata decoded bytes",
-                    (bytes.len() as u64).saturating_mul(32).saturating_add(4096),
-                    caps.decoded,
-                )?;
-            }
-            let encoded = self
-                .writer
-                .encode_artifact(caps.encoded, caps.decoded, move || {
-                    Ok(ArtifactBytes {
-                        bytes,
-                        metadata: (),
-                    })
-                })?
-                .wait()
-                .await?
-                .file;
-            state.artifacts.insert(name.into(), encoded.clone());
-            encoded
-        };
-        let object = self
-            .writer
-            .upload_object_owned(
-                encoded,
-                self.key(name)?,
-                kind,
-                Some(
-                    state
-                        .deadline
-                        .ok_or_else(|| corrupt("missing publication deadline"))?,
-                ),
-                Some(self.output.clone()),
-            )?
-            .wait()
-            .await?;
-        state.objects.insert(name.into(), object.clone());
-        state.artifacts.remove(name);
-        Ok(object)
+        self.issue_object(state, name, kind, bytes, caps).await?;
+        state.finish_uploads().await?;
+        state.receipt(name)
     }
 }
 impl<S: DataObjects + 'static> Proposal for Ready<S> {
@@ -550,11 +505,15 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
             let _freeze_timer = table_ref.as_ref().map(|table| {
                 crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.freeze_us)
             });
-            let work = self.freeze_inner(state, head);
+            state.finish_uploads().await?;
+            let work: BoxFuture<'_, _> = Box::pin(self.freeze_inner(state, head));
             let frozen = match self.round.job() {
-                Some(job) => job.run(work).await?,
-                None => work.await?,
+                Some(job) => job.run(work).await,
+                None => work.await,
             };
+            let drained = state.finish_uploads().await;
+            let frozen = frozen?;
+            drained?;
             state.frozen = Some(frozen.clone());
             Ok(frozen)
         })

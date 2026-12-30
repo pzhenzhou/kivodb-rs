@@ -11,16 +11,16 @@ fn codec_rejects_unknown_formats_and_incomplete_ipc_with_valid_crc() {
     let record = fixtures().remove(0);
     let original = codec::encode(&identity(), &record, &config).unwrap();
     let mut unknown = original.clone();
-    unknown[8..10].copy_from_slice(&5u16.to_le_bytes());
+    unknown[8..10].copy_from_slice(&6u16.to_le_bytes());
     checksum(&mut unknown);
     assert!(matches!(
         codec::decode(&identity(), 1, &unknown, &config),
         Err(WalError::UnsupportedVersion {
             format: "envelope",
-            version: 5
+            version: 6
         })
     ));
-    for version in [3u16, 4] {
+    for version in [3u16, 4, 5] {
         unknown[8..10].copy_from_slice(&version.to_le_bytes());
         checksum(&mut unknown);
         assert!(matches!(

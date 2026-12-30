@@ -381,6 +381,7 @@ async fn result_only_checkpoint_recovers_without_any_retained_entries() {
                     csn: 1,
                     schema_version: 1,
                     body: CommitBody::Data {
+                        path_effect: None,
                         operation_id: "original_rejection".into(),
                         effect_digest: None,
                         request_digest: [9; 32],

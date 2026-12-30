@@ -372,6 +372,10 @@ pub(super) fn packing_config(dir: &tempfile::TempDir) -> KivoConfig {
     c
 }
 
+pub(crate) fn compaction_charge(table: &WriteTable) -> u64 {
+    table.inner.service.resources.used("compaction state")
+}
+
 pub(crate) async fn clear_read_cache(table: &WriteTable) {
     crate::query::cache_tests::clear(&table.inner.service.queries).await;
 }

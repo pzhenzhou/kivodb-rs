@@ -212,7 +212,9 @@ pub(in crate::query) async fn bind(
     #[cfg(not(test))]
     let rewrite_dynamic = true;
     let plan = if rewrite_dynamic {
-        provider.bind_dynamic_plan(plan).map_err(from_datafusion)?
+        provider
+            .bind_dynamic_plan(plan, &runtime.memory_pool, &state, table_def)
+            .map_err(from_datafusion)?
     } else {
         plan
     };

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use datafusion::sql::parser::{DFParser, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::{
     ColumnDef, ColumnOption, CreateTable, CreateTableOptions, Expr, Ident, IndexColumn,
-    ObjectNamePart, SqlOption, Statement as SqlStatement, TableConstraint, Value,
+    ObjectNamePart, OrderBySort, SqlOption, Statement as SqlStatement, TableConstraint, Value,
     WrappedCollection,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -535,7 +535,12 @@ fn parse_index_columns(
                 "operator classes are not supported on key `{context}`"
             )));
         }
-        if column.column.options.asc == Some(false) {
+        if matches!(column.column.options.sort, Some(OrderBySort::Using(_))) {
+            return Err(CatalogError::Unsupported(format!(
+                "USING ordering is not supported on key `{context}`"
+            )));
+        }
+        if matches!(column.column.options.sort, Some(OrderBySort::Desc)) {
             return Err(CatalogError::Unsupported(format!(
                 "DESC ordering is not supported on key `{context}`; KivoDB keys are ascending"
             )));

@@ -83,7 +83,9 @@ impl S3Store {
             .as_str()
             .parse()
             .map_err(|e| ObjectError::Configuration(format!("delete URI: {e}")))?;
-        AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut request, None);
+        AwsAuthorizer::new(&credential, "s3", &self.region)
+            .try_authorize(&mut request, None)
+            .map_err(|error| classify(error, false))?;
         // ObjectStoreExt::delete uses the SDK's bulk endpoint. That decoder
         // assumes missing result items succeeded. Use a single-object response
         // with an explicit physical-deletion contract instead.
@@ -177,7 +179,9 @@ impl MaintenanceObjects for S3Store {
                     .bucket_url
                     .parse()
                     .map_err(|e| ObjectError::Configuration(format!("bucket URL: {e}")))?;
-                AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut request, None);
+                AwsAuthorizer::new(&credential, "s3", &self.region)
+                    .try_authorize(&mut request, None)
+                    .map_err(|error| classify(error, false))?;
                 let response = self
                     .http
                     .execute(request)

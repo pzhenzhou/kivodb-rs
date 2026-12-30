@@ -11,9 +11,16 @@ Example:
   compare_bench.py tmp/task/base/report.json tmp/task/cand/report.json
 """
 import argparse
+import copy
 import json
 from pathlib import Path
 import sys
+
+DELIVERY = ('ram', 'shared', 'disk', 'origin')
+TRANSPORT = ('get', 'put', 'head', 'delete', 'list', 'other', 'get_body_bytes',
+             'put_attempt_bytes', 'put_success_bytes', 'http_4xx', 'http_429',
+             'http_5xx', 'transport_errors', 'body_errors', 'sdk_transport_retries')
+SETTINGS_PATHS = {'schema', 'workload', 'output', 'local_root', 'engine_config'}
 
 ROUND_METRICS = [
     ('queries_per_s', True),
@@ -44,6 +51,12 @@ STAGE_DELTA_METRICS = [
     ('index_base_lookup_us', False),
     ('index_exact_work_wait_us', False),
     ('checkpoint_sort_winners_us', False),
+    ('checkpoint_cut_endpoint_us', False),
+    ('checkpoint_prepare_columns_us', False),
+    ('checkpoint_sort_other_us', False),
+    ('query_read_retry_attempts', False),
+    *((f's3_{key}', False) for key in TRANSPORT),
+    *((f'cache_delivery_{key}_bytes', key == 'ram') for key in DELIVERY),
     ('checkpoint_data_encode_us', False),
     ('checkpoint_upload_files_us', False),
     ('checkpoint_overlay_rebase_us', False),
@@ -73,9 +86,9 @@ def numeric_total(value):
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        return value
     if isinstance(value, list) and value and all(isinstance(x, (int, float)) for x in value):
-        return float(sum(value))
+        return sum(value)
     return None
 
 
@@ -92,7 +105,7 @@ def fmt_change(before, after, higher_is_better=False):
     cell = f'{left} -> {right}'
     if before is None or after is None:
         return cell
-    old, new = float(before), float(after)
+    old, new = before, after
     if old == new:
         return f'{cell} (1.00x)'
     if higher_is_better:
@@ -100,12 +113,63 @@ def fmt_change(before, after, higher_is_better=False):
     return f'{cell} ({old / new:.2f}x)' if new > 0 else cell
 
 
+def counter(boundary, field):
+    if field.startswith('s3_'):
+        pools = boundary.get('s3_transport', {})
+        return numeric_total([pool.get(field[3:]) for pool in pools.values()])
+    if field.startswith('cache_delivery_'):
+        index = DELIVERY.index(field.removeprefix('cache_delivery_').removesuffix('_bytes'))
+        owners = boundary.get('cache_delivery_bytes', {})
+        return numeric_total([v[index] if len(v) > index else None for v in owners.values()])
+    return numeric_total(boundary.get(field))
+
+
 def boundary_delta(round_obj, field):
-    start = numeric_total(round_obj.get('start', {}).get(field))
-    after = numeric_total(round_obj.get('after_drain', {}).get(field))
-    if start is None or after is None:
+    if field == 'checkpoint_sort_other_us':
+        parts = [boundary_delta(round_obj, 'checkpoint_' + name + '_us')
+                 for name in ('sort_winners', 'cut_endpoint', 'prepare_columns')]
+        if None in parts:
+            return None
+        remaining = parts[0] - parts[1] - parts[2]
+        return remaining if remaining >= 0 else None
+    start = counter(round_obj.get('start', {}), field)
+    after = counter(round_obj.get('after_drain', {}), field)
+    if start is None or after is None or after < start:
         return None
-    return max(0.0, after - start)
+    return after - start
+
+
+def normalized_engine_config(report):
+    """Match the benchmark hash input, including the configured S3 namespace."""
+    config = copy.deepcopy(report.get('engine_config'))
+    if not isinstance(config, dict):
+        return config
+    for path in ('wal.dir', 'checkpoint.directory', 'query.cache.disk_dir', 'query.spill.dir'):
+        parent = config
+        *parts, key = path.split('.')
+        for part in parts:
+            parent = parent.get(part) if isinstance(parent, dict) else None
+        if isinstance(parent, dict):
+            parent.pop(key, None)
+    s3 = config.get('s3')
+    if isinstance(s3, dict) and isinstance(s3.get('prefix'), str) and report.get('run_id'):
+        stem, separator, tail = s3['prefix'].rstrip('/').rpartition('/')
+        if tail == report['run_id']:
+            s3['prefix'] = stem + separator
+    return config
+
+
+MISSING = object()
+
+
+def differences(left, right, key):
+    if isinstance(left, dict) and isinstance(right, dict):
+        for name in sorted(left.keys() | right.keys()):
+            yield from differences(left.get(name, MISSING), right.get(name, MISSING), f'{key}.{name}')
+    elif type(left) is not type(right) or json.dumps(left, sort_keys=True) != json.dumps(right, sort_keys=True):
+        def show(value):
+            return '<missing>' if value is MISSING else json.dumps(value, sort_keys=True)
+        yield f'{key} differs ({show(left)} vs {show(right)})'
 
 
 def check_compatibility(before, after):
@@ -113,7 +177,27 @@ def check_compatibility(before, after):
     for key in ('run_kind', 'schema_sha256', 'workload_sha256'):
         if before.get(key) != after.get(key):
             warnings.append(f'{key} differs ({before.get(key)} vs {after.get(key)})')
+    for key in ('engine_config', 'settings'):
+        values = []
+        for report in (before, after):
+            value = report.get(key)
+            if key == 'engine_config':
+                value = normalized_engine_config(report)
+            elif isinstance(value, dict):
+                value = {k: v for k, v in value.items() if k not in SETTINGS_PATHS}
+            values.append(value)
+        if not all(isinstance(v, dict) for v in values):
+            warnings.append(f'{key} unavailable or invalid. Cannot verify compatibility.')
+        warnings.extend(differences(*values, key))
     return warnings
+
+
+def latency_cells(before, after):
+    cells = [fmt_change(before.get('latency', {}).get(key), after.get('latency', {}).get(key))
+             for key in ('p50_us', 'p90_us', 'p95_us', 'p99_us')]
+    cells.append(fmt_change(before.get('engine_latency', {}).get('p99_us'),
+                            after.get('engine_latency', {}).get('p99_us')))
+    return ' | '.join(cells)
 
 
 def main():
@@ -169,24 +253,33 @@ def main():
         if op_prefixes:
             op_names = [op for op in op_names if any(op.startswith(p) for p in op_prefixes)]
         if op_names:
-            print('\n| Operation | completed_in_load (+) | failures (unsent/timeout/adm/err) | p50_us | p99_us | engine p99_us |')
-            print('| --- | --- | --- | --- | --- | --- |')
+            print('\n| Operation | completed_in_load (+) | failures (unsent/timeout/adm/err) | p50_us | p90_us | p95_us | p99_us | engine p99_us |')
+            print('| --- | --- | --- | --- | --- | --- | --- | --- |')
             for op in op_names:
                 ob = ops_b.get(op, {})
                 oa = ops_a.get(op, {})
                 comp = fmt_change(ob.get('completed_in_load'), oa.get('completed_in_load'), True)
                 fail_b = '/'.join(str(ob.get(k, 0)) for k in ('unsent', 'timeouts', 'admission_timeouts', 'errors'))
                 fail_a = '/'.join(str(oa.get(k, 0)) for k in ('unsent', 'timeouts', 'admission_timeouts', 'errors'))
-                p50 = fmt_change(ob.get('latency', {}).get('p50_us'), oa.get('latency', {}).get('p50_us'))
-                p99 = fmt_change(ob.get('latency', {}).get('p99_us'), oa.get('latency', {}).get('p99_us'))
-                ep99 = fmt_change(ob.get('engine_latency', {}).get('p99_us'), oa.get('engine_latency', {}).get('p99_us'))
-                print(f'| {op} | {comp} | {fail_b} -> {fail_a} | {p50} | {p99} | {ep99} |')
+                print(f'| {op} | {comp} | {fail_b} -> {fail_a} | {latency_cells(ob, oa)} |')
+
+        qb, qa = rb.get('query_aggregates', {}), ra.get('query_aggregates', {})
+        queries = sorted(set(qb) | set(qa))
+        if op_prefixes:
+            queries = [q for q in queries if f'query/{q}'.startswith(tuple(op_prefixes))]
+        if queries:
+            print('\n| Query (all policies) | Samples | p50_us | p90_us | p95_us | p99_us | engine p99_us |')
+            print('| --- | --- | --- | --- | --- | --- | --- |')
+            for q in queries:
+                ob, oa = qb.get(q, {}), qa.get(q, {})
+                counts = [fmt_number(v.get('latency', {}).get('samples')) for v in (ob, oa)]
+                print(f'| {q} | {counts[0]} -> {counts[1]} | {latency_cells(ob, oa)} |')
 
         stage_rows = []
         for name, higher in STAGE_DELTA_METRICS:
             db = boundary_delta(rb, name) if rb else None
             da = boundary_delta(ra, name) if ra else None
-            if (db or 0) == 0 and (da or 0) == 0:
+            if db is None and da is None:
                 continue
             label = f'{name} (+)' if higher else name
             stage_rows.append(f'| {label} | {fmt_change(db, da, higher)} |')
@@ -195,6 +288,10 @@ def main():
             print('| --- | --- |')
             for row in stage_rows:
                 print(row)
+            print('\nSort winners includes endpoint and column preparation. '
+                  'Other includes dispatch, cut or sort, and overlay rebase. '
+                  'Freeze can include uploads and exact-directory work. '
+                  'HTTP 429 is included in 4xx. S3 totals span all pools.')
 
 
 if __name__ == '__main__':

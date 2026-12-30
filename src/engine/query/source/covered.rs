@@ -9,7 +9,7 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use futures_util::StreamExt;
 use tokio::task;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::file::VortexFile;
 use vortex::session::VortexSession;
 
@@ -85,13 +85,9 @@ pub(super) async fn ordinals(
         if registration.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let arrow = session
-            .arrow()
-            .execute_arrow(
-                batch.map_err(error::from_vortex)?,
-                Some(&target),
-                &mut session.create_execution_ctx(),
-            )
+        let arrow = batch
+            .map_err(error::from_vortex)?
+            .execute_arrow(Some(&target), &mut session.create_execution_ctx())
             .map_err(error::from_vortex)?;
         let root = arrow
             .as_any()

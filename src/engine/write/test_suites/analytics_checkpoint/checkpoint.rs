@@ -407,6 +407,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
             csn: 2,
             schema_version: 1,
             body: CommitBody::Data {
+                path_effect: None,
                 operation_id: "condition".into(),
                 effect_digest: None,
                 request_digest: [7; 32],
@@ -426,6 +427,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
             csn: 3,
             schema_version: 1,
             body: CommitBody::Data {
+                path_effect: None,
                 operation_id: "put".into(),
                 effect_digest: None,
                 request_digest,
@@ -447,6 +449,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
             csn: 4,
             schema_version: 1,
             body: CommitBody::Data {
+                path_effect: None,
                 operation_id: "delete".into(),
                 effect_digest: None,
                 request_digest: [8; 32],

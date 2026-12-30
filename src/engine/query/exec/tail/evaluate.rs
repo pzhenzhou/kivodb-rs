@@ -175,27 +175,12 @@ impl<'a> Window<'a> {
                     }
                     return self.mem.detach(&result);
                 }
-                self.assemble(&parts)
+                self.mem.assemble(&parts)
             }
             Source::Sealed(work, cache) => self
                 .sealed_read(work, cache, reg)
                 .column(index)?
                 .select(&self.rows, self.mem, self.multiple),
-        }
-    }
-
-    fn assemble(&self, parts: &[ArrayRef]) -> Result<ArrayRef, EngineError> {
-        let bytes = parts.iter().try_fold(0usize, |sum, a| {
-            memory::value_bytes(a).map(|n| sum.saturating_add(n))
-        })?;
-        let owner = self.mem.reserve(memory::allocation(bytes, &parts[0]))?;
-        let result = memory::concat(parts)?;
-        if memory::copies_values(result.data_type()) {
-            self.mem.own(result, owner)
-        } else {
-            // Nested concat or byte views may share several record or staging owners.
-            // Detach this escaping field before releasing those input reservations.
-            self.mem.detach(&result)
         }
     }
 
@@ -232,15 +217,13 @@ impl<'a> Window<'a> {
                         self.mem.own(one.clone(), owner)?
                     }
                 } else {
-                    self.assemble(&parts)?
+                    self.mem.assemble(&parts)?
                 };
                 (array, self.rows.count() as u64)
             }
-            Source::Sealed(work, cache) => self.sealed_read(work, cache, reg).virtual_column(
-                spec,
-                &self.rows,
-                self.rows.count(),
-            )?,
+            Source::Sealed(work, cache) => self
+                .sealed_read(work, cache, reg)
+                .virtual_column(spec, &self.rows)?,
         };
         if extracted_rows > 0 {
             reg.record_tail_dynamic_extract(extracted_rows);

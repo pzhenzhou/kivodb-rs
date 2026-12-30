@@ -15,7 +15,7 @@ use super::pk_fetch::RowFetch;
 use crate::common::identity::TableHistory;
 use crate::common::schema::{LogicalType, TableDef};
 use crate::domain::error::EngineError;
-use crate::index::EncodedKey;
+use crate::index::{EncodedKey, MemberPlan};
 use crate::query::access::FileProjection;
 use crate::query::error::from_datafusion;
 use crate::query::memory::GrantedQueryPool;
@@ -26,6 +26,8 @@ use crate::storage::ValidatedBatch;
 
 /// Input ordinals identify distinct keys even after physical fetch grouping.
 pub(crate) struct MutationProjection {
+    pub path_credit: MemberPlan,
+    pub paths: Option<(crate::domain::path::PathEffect, Option<RecordBatch>)>,
     pub fields: Vec<MutationField>,
     pub patch: ValidatedBatch,
     pub slots: Vec<usize>,
@@ -133,9 +135,22 @@ impl QueryService {
                 }
                 let base_files = distinct_base_files.len() as u64;
                 drop(distinct_base_files);
-                let (matches, retained_bytes) = if let Some(update) = update {
+                let (matches, retained_bytes) = if let Some(mut update) = update {
                     let slots: Vec<_> = distinct.values().copied().collect();
-                    let patch = patch_fields(&snapshot, &update, &service.config, &hits);
+                    let patch = if let Some((effect, values)) = &mut update.paths {
+                        (effect.bound, update.path_credit) = path_bound(
+                            &snapshot,
+                            effect,
+                            values.as_ref(),
+                            &service.config,
+                            &hits,
+                            &slots,
+                            &update.slots,
+                        )?;
+                        Some(Vec::new())
+                    } else {
+                        patch_fields(&snapshot, &update, &service.config, &hits)
+                    };
                     if matches!(&patch,Some(fields) if fields.is_empty()) {
                         let mut present = vec![None; update.slots.len()];
                         for ((slot, key), hit) in slots.into_iter().zip(keys).zip(hits) {
@@ -573,6 +588,163 @@ impl QueryService {
             .await
             .map_err(crate::checkpoint::worker_error)?
     }
+}
+
+/// Only the pinned exact directory, resident shard proof and Arrow owners
+/// participate in deciding a path edit. A missing proof cannot request a fetch.
+fn path_bound(
+    snapshot: &QuerySnapshot,
+    effect: &crate::domain::path::PathEffect,
+    values: Option<&RecordBatch>,
+    config: &crate::common::config::KivoConfig,
+    hits: &[KeyHit],
+    slots: &[usize],
+    occurrences: &[usize],
+) -> Result<(Option<[u64; 7]>, MemberPlan), EngineError> {
+    use crate::domain::failure::corrupt;
+    use crate::domain::path::Shape;
+    use crate::index::Container;
+    use crate::storage::members::stored_shape;
+    let view = snapshot.view();
+    let def = view.schema();
+    let field = def
+        .fields()
+        .iter()
+        .find(|f| f.id == effect.field)
+        .ok_or_else(|| corrupt("Dynamic field"))?;
+    let dirs = view.directories();
+    let files = dirs.and_then(|d| d.files.as_ref());
+    if let Some(f) = files
+        && !f.directory.is_empty()
+        && (dirs.is_none_or(|d| d.exact.is_none()) || f.has_uncovered_files().map_err(corrupt)?)
+    {
+        return Err(corrupt("incomplete exact path coverage"));
+    }
+    let updates = view.roots().updates();
+    let mut by_slot = BTreeMap::<usize, Vec<usize>>::new();
+    for (i, &slot) in occurrences.iter().enumerate() {
+        by_slot.entry(slot).or_default().push(i);
+    }
+    let mut contexts = BTreeSet::new();
+    let mut cached = None;
+    let mut joint = Shape::default();
+    let mut width = 0;
+    let mut positions = Vec::with_capacity(hits.len());
+    for (hit, slot) in hits.iter().zip(slots) {
+        let (c, row) = match hit {
+            KeyHit::Absent => continue,
+            KeyHit::Tail(v) => {
+                let loc = v.location.ok_or_else(|| corrupt("Tail row"))?;
+                (Container::Tail(loc.csn), loc.row)
+            }
+            KeyHit::Base(l) => (Container::Base(l.file.clone()), l.ordinal),
+        };
+        positions.push((c, row, *slot));
+    }
+    let mut prior = BTreeMap::new();
+    let credit = updates.member_plan(
+        field.id,
+        &effect.edits,
+        positions.iter().map(|(c, row, _)| (c.clone(), *row)),
+        &mut prior,
+    )?;
+    for (c, row, slot) in positions {
+        let mut maxima = BTreeMap::new();
+        let (origin, raw) = if let Some((array, index, _)) = updates.root(field.id, &c, row) {
+            stored_shape(array, index)?
+        } else {
+            match &c {
+                Container::Tail(csn) => {
+                    let record = view
+                        .tail()
+                        .record(*csn)
+                        .ok_or_else(|| corrupt("Tail predecessor"))?;
+                    let crate::domain::record::CommitBody::Data {
+                        payload: Some(batch),
+                        ..
+                    } = &record.record.body
+                    else {
+                        return Err(corrupt("Tail payload"));
+                    };
+                    stored_shape(
+                        batch
+                            .column_by_name(&field.name)
+                            .ok_or_else(|| corrupt("Tail Dynamic"))?,
+                        row as usize,
+                    )?
+                }
+                Container::Base(file) => {
+                    let files = files.ok_or_else(|| corrupt("Base directory"))?;
+                    let pos = files
+                        .directory
+                        .position(file.file_id())
+                        .ok_or_else(|| corrupt("Base location"))?;
+                    let location = (pos.shard, pos.row);
+                    if !matches!(&cached,Some((prev,_)) if *prev==location) {
+                        let proof = files.directory.shards[pos.shard]
+                            .shard
+                            .path_proof(pos.row)
+                            .map_err(corrupt)?;
+                        cached = Some((location, proof));
+                    }
+                    let (_, proof) = cached.as_ref().expect("loaded shape header");
+                    let f = proof
+                        .fields
+                        .get(&field.id)
+                        .ok_or_else(|| corrupt("missing Dynamic shape"))?;
+                    for ((id, path), &s) in &proof.members {
+                        if *id == field.id {
+                            maxima.insert(path.clone(), s);
+                        }
+                    }
+                    (
+                        f.base.0.join(f.root.0).combine(f.residual)?,
+                        f.base.1.max(f.root.1),
+                    )
+                }
+            }
+        };
+        if let Some(previous) = prior.remove(&(c.clone(), row)) {
+            for (p, s) in previous {
+                let value = maxima.entry(p).or_default();
+                *value = value.join(s);
+            }
+        }
+        for &i in &by_slot[&slot] {
+            let mut set = values.into_iter().flat_map(RecordBatch::columns);
+            for (p, assign) in &effect.edits {
+                let value = maxima.entry(p.clone()).or_default();
+                if *assign {
+                    let a = set.next().ok_or_else(|| corrupt("missing path value"))?;
+                    *value = value.join(stored_shape(a, i)?.0.at(p)?);
+                }
+            }
+            let post = maxima.values().try_fold(origin, |v, &s| v.combine(s))?;
+            joint = joint.join(post);
+            width = width.max(raw);
+        }
+        contexts.insert(c);
+    }
+    if contexts.is_empty() {
+        return Ok((None, MemberPlan::default()));
+    }
+    let bound = joint.certificate(width, &config.dynamic)?;
+    for c in contexts {
+        if !crate::storage::analytics::ceiling::admit_path(def, field.id, bound[6], config, |id| {
+            let base = match &c {
+                Container::Base(file) => {
+                    files.map_or(u64::MAX, |f| f.directory.maximum(id, Some(file.file_id())))
+                }
+                Container::Tail(_) => 0,
+            };
+            base.max(updates.maximum(id, Some(&c)))
+        }) {
+            return Err(EngineError::ResourceExhausted {
+                resource: "path materialization",
+            });
+        }
+    }
+    Ok((Some(bound), credit))
 }
 
 #[cfg(test)]

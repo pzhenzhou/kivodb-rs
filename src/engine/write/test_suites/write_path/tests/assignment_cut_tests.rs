@@ -1342,3 +1342,614 @@ async fn m9_shared_patch_objects_preserve_field_slots_across_checkpoints() {
 
 #[path = "mixed_pack_tests.rs"]
 mod mixed;
+
+fn path_update(keys: &[i64], path: &[&str], values: Option<&[&str]>) -> crate::api::UpdatePaths {
+    use crate::api::PathEdit;
+    let path = path.iter().map(|s| s.to_string()).collect();
+    let edit = match values {
+        Some(v) => PathEdit::SetPath {
+            path,
+            values: Arc::new(StringArray::from(v.to_vec())),
+        },
+        None => PathEdit::UnsetPath { path },
+    };
+    crate::api::UpdatePaths {
+        keys: cols(keys, None, None),
+        field: "value".into(),
+        edits: vec![edit],
+        timeout: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_path_no_base_io_at_i() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = configured(&dir);
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), cfg.clone(), "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let keys = (0..64).collect::<Vec<_>>();
+    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 64]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    crate::query::cache_tests::clear(&w.inner.service.queries).await;
+    objects.ranges.lock().unwrap().requests.clear();
+    let set = path_update(
+        &[2, 99, 2],
+        &["a", "b"],
+        Some(&["first", "absent", "second"]),
+    );
+    let ticket = w.try_submit_update_paths(set).unwrap();
+    assert_eq!(ticket.wait().await.unwrap().original.affected_rows, 2);
+    let unset = w
+        .update_paths(path_update(&[2], &["a", "b"], None))
+        .await
+        .unwrap();
+    assert_eq!(unset.original.affected_rows, 1);
+    let missed = w
+        .submit_update_paths(path_update(&[99], &["a"], None))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(missed.original.affected_rows, 0);
+    assert_eq!(objects.ranges.lock().unwrap().requests.len(), 0);
+    w.await_indexed(missed.commit_point()).await.unwrap();
+    db.close().await.unwrap();
+    let db = Database::open(objects, cfg, "db".into()).await.unwrap();
+    let w = db.writer(&id).unwrap();
+    w.await_indexed(missed.commit_point()).await.unwrap();
+    let view = w.read_view().unwrap();
+    let updates = view.roots().updates();
+    let (_, c) = updates.base_files().next().unwrap();
+    let field = view
+        .schema()
+        .fields()
+        .iter()
+        .find(|f| f.name == "value")
+        .unwrap();
+    let (_, _, cell, _) = updates.member_rows(c, field.id).next().unwrap();
+    assert!(cell.value.is_none());
+    assert_eq!(cell.last_set.1, 1);
+    assert_eq!(cell.stamp.0, unset.original.csn);
+    db.close().await.unwrap();
+}
+
+async fn path_fixture(n: usize) -> (tempfile::TempDir, Arc<Memory>, Database<Memory>, WriteTable) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = configured(&dir);
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), cfg, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let keys = (0..n as i64).collect::<Vec<_>>();
+    w.put(Put::new(cols(
+        &keys,
+        Some(&keys),
+        Some(&vec![Some("old"); n]),
+    )))
+    .await
+    .unwrap();
+    (dir, objects, db, w)
+}
+async fn doc(w: &WriteTable) -> String {
+    path_query(
+        w,
+        "SELECT variant_to_json(value) FROM events WHERE tenant=1 AND id=2",
+    )
+    .await
+}
+
+async fn path_query(w: &WriteTable, sql: &str) -> String {
+    let mut cursor = w.query(QueryRequest::new(sql)).await.unwrap();
+    while let Some(b) = cursor.next().await.unwrap() {
+        if b.num_rows() > 0 {
+            let a = arrow_cast::cast(b.column(0), &arrow_schema::DataType::Utf8).unwrap();
+            return a
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0)
+                .to_owned();
+        }
+    }
+    panic!("missing edited row")
+}
+fn path_file(w: &WriteTable) -> crate::format::FileState {
+    w.read_view()
+        .unwrap()
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .files()
+        .unwrap()[0]
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_single_member_isolation() {
+    let (_dir, objects, db, w) = path_fixture(128).await;
+    checkpoint(&w).await;
+    let base = path_file(&w);
+    for (path, v) in [("a", "1"), ("b", "2")] {
+        w.update_paths(path_update(&[2], &[path], Some(&[v])))
+            .await
+            .unwrap();
+        checkpoint(&w).await;
+    }
+    let prior = path_file(&w);
+    assert_eq!(prior.patches().objects().count(), 2);
+    let sibling=prior.patches().packs().find(|p|matches!(&p.stream().selector,crate::format::Selector::Member(path) if path.segments().next()==Some("b"))).unwrap();
+    assert_eq!((sibling.stream().codec, sibling.stream().flags), (2, 1));
+    crate::query::cache_tests::clear(&w.inner.service.queries).await;
+    objects.ranges.lock().unwrap().requests.clear();
+    w.update_paths(path_update(&[2], &["a"], Some(&["3"])))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    let after = path_file(&w);
+    assert_eq!(after.data(), base.data());
+    assert!(after.patches().packs().any(|p| p == sibling));
+    assert!(
+        objects
+            .ranges
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|r| r.key.as_str() != sibling.source().0.key()
+                && r.key.as_str() != base.data().data().key())
+    );
+    assert_eq!(doc(&w).await, r#"{"a":"3","b":"2"}"#);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_path_visibility_and_rebase() {
+    let (_dir, _objects, db, w) = path_fixture(128).await;
+    w.update_paths(path_update(&[2], &["a", "b"], Some(&["first"])))
+        .await
+        .unwrap();
+    let result = w
+        .update_paths(path_update(&[2], &["a", "b"], None))
+        .await
+        .unwrap();
+    w.await_indexed(result.commit_point()).await.unwrap();
+    assert_eq!(doc(&w).await, r#"{"a":{}}"#);
+    checkpoint(&w).await;
+    assert_eq!(doc(&w).await, r#"{"a":{}}"#);
+    w.update_paths(path_update(&[2], &["z"], Some(&["xyz"])))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    w.update(Update::new(cols(&[2], None, Some(&[Some("reset")]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    assert_eq!(doc(&w).await, r#""reset""#);
+    let result = w
+        .update_paths(path_update(&[2], &["z"], None))
+        .await
+        .unwrap();
+    w.await_indexed(result.commit_point()).await.unwrap();
+    assert_eq!(doc(&w).await, r#""reset""#);
+    checkpoint(&w).await;
+    assert_eq!(doc(&w).await, r#""reset""#);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_member_pack_bounds() {
+    let (_dir, _objects, db, w) = path_fixture(256).await;
+    checkpoint(&w).await;
+    let mut request = path_update(&[2], &["a"], Some(&["a"]));
+    for i in 0..16 {
+        request.edits.push(crate::api::PathEdit::SetPath {
+            path: vec![format!("k{i:02}")],
+            values: Arc::new(Int64Array::from(vec![i])),
+        });
+    }
+    w.update_paths(request).await.unwrap();
+    checkpoint(&w).await;
+    let file = path_file(&w);
+    let refs = file.patches();
+    assert_eq!(refs.proof().members.len(), 16);
+    assert!(refs.proof().filter.is_some());
+    assert_eq!(refs.objects().count(), 1);
+    assert_eq!(refs.packs().count(), 17);
+    let json: serde_json::Value = serde_json::from_str(&doc(&w).await).unwrap();
+    assert_eq!(json["k15"], 15);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_path_trim_gc() {
+    let (_dir, _objects, db, w) = path_fixture(128).await;
+    checkpoint(&w).await;
+    w.update_paths(path_update(&[2], &["a"], Some(&["x"])))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    let pin = w.read_view().unwrap();
+    let prior = path_file(&w);
+    assert_eq!(prior.patches().objects().count(), 1);
+    w.delete(Delete {
+        keys: cols(&[2], None, None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    checkpoint(&w).await;
+    assert_eq!(path_file(&w).patches().objects().count(), 0);
+    assert_eq!(
+        pin.directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap()[0]
+            .patches(),
+        prior.patches()
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_compaction_with_live_suffix() {
+    use crate::write::lanes::MaintenanceHost;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.compaction.deleted_percent = 1;
+    cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), cfg.clone(), "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let keys = (0..128).collect::<Vec<_>>();
+    w.put(Put::new(cols(
+        &keys,
+        Some(&keys),
+        Some(&[Some("old"); 128]),
+    )))
+    .await
+    .unwrap();
+    checkpoint(&w).await;
+    w.delete(Delete {
+        keys: cols(&keys[64..], None, None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    let raw = "SELECT variant_to_json(value),value FROM events WHERE id=2";
+    for (path, v, expected) in [
+        ("a", "1", r#"{"a":"1"}"#),
+        ("b", "2", r#"{"a":"1","b":"2"}"#),
+    ] {
+        w.update_paths(path_update(&[2], &[path], Some(&[v])))
+            .await
+            .unwrap();
+        checkpoint(&w).await;
+        assert_eq!(path_query(&w, raw).await, expected);
+        assert_eq!(doc(&w).await, expected);
+    }
+    crate::write::tests::until(|| w.inner.try_claim_maintenance()).await;
+    w.inner.begin_maintenance_turn();
+    let result = async {
+        w.set_compaction_enabled(true)?;
+        let built = w.request_compaction()?.wait().await?;
+        let next = w
+            .update_paths(path_update(&[2], &["a"], Some(&["suffix"])))
+            .await?;
+        w.await_indexed(next.commit_point()).await?;
+        w.publish_checkpoint()?.wait().await?;
+        w.discard_local_checkpoint().await.map(|()| built)
+    }
+    .await;
+    w.inner.release_maintenance();
+    assert!(result.unwrap().compaction.is_some());
+    let expected = r#"{"a":"suffix","b":"2"}"#;
+    assert_eq!(doc(&w).await, expected);
+    db.close().await.unwrap();
+    let db = Database::open(objects, cfg, "db".into()).await.unwrap();
+    let w = db.writer(&id).unwrap();
+    assert_eq!(path_query(&w, raw).await, expected);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_realtime_while_index_lags() {
+    let (_dir, objects, db, w) = path_fixture(128).await;
+    checkpoint(&w).await;
+    w.inner.index_hooks.hold();
+    objects.ranges.lock().unwrap().requests.clear();
+    let set = w
+        .update_paths(path_update(&[2], &["a", "child"], Some(&["one"])))
+        .await
+        .unwrap();
+    let next = w
+        .update_paths(path_update(&[2], &["a", "child"], None))
+        .await
+        .unwrap();
+    assert!(w.read_view().unwrap().indexed_csn() < set.original.csn);
+    assert!(objects.ranges.lock().unwrap().requests.is_empty());
+    let view = doc(&w).await;
+    w.inner.index_hooks.release();
+    assert_eq!(view, r#"{"a":{}}"#);
+    w.await_indexed(next.commit_point()).await.unwrap();
+    checkpoint(&w).await;
+    let patch = path_file(&w);
+    let object = patch
+        .patches()
+        .packs()
+        .next()
+        .unwrap()
+        .source()
+        .0
+        .key()
+        .to_owned();
+    crate::query::cache_tests::clear(&w.inner.service.queries).await;
+    objects.ranges.lock().unwrap().requests.clear();
+    let clean =
+        "SELECT coalesce(try_variant_get(value,'$.b','STRING'),'absent') FROM events WHERE id=2";
+    assert_eq!(path_query(&w, clean).await, "absent");
+    assert!(
+        objects
+            .ranges
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|r| r.key.as_str() != object)
+    );
+    assert_eq!(doc(&w).await, view);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_stream_action_and_stamp_transitions() {
+    let (_dir, _store, db, w) = path_fixture(128).await;
+    checkpoint(&w).await;
+    for (id, set, flags, expected) in [
+        (2, Some("a"), 1, r#"{"k":"a"}"#),
+        (3, None, 0, r#"{"k":"a"}"#),
+        (2, None, 2, "{}"),
+        (2, Some("b"), 0, r#"{"k":"b"}"#),
+        (3, Some("c"), 1, r#"{"k":"b"}"#),
+    ] {
+        let values = set.map(|v| [v]);
+        w.update_paths(path_update(
+            &[id],
+            &["k"],
+            values.as_ref().map(|v| v.as_slice()),
+        ))
+        .await
+        .unwrap();
+        checkpoint(&w).await;
+        let file = path_file(&w);
+        let pack = file.patches().packs().next().unwrap();
+        assert_eq!(pack.stream().flags, flags);
+        let schema = crate::storage::analytics::member_stream::schema(pack.stream());
+        let fixed = schema
+            .fields()
+            .iter()
+            .filter_map(|f| f.data_type().primitive_width())
+            .sum::<usize>();
+        assert_eq!(fixed, [15, 14, 27][flags as usize]);
+        assert_eq!(doc(&w).await, expected);
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_input_binding_and_typed_projection() {
+    use crate::api::PathEdit;
+    let (_dir, _store, db, w) = path_fixture(128).await;
+    checkpoint(&w).await;
+    for path in [vec!["a".into()], vec!["a".into(), "b".into()]] {
+        let mut invalid = path_update(&[2], &["a"], Some(&["bad"]));
+        invalid.edits.push(PathEdit::UnsetPath { path });
+        assert!(w.try_submit_update_paths(invalid).is_err());
+    }
+    let mut valid = path_update(&[2], &["z"], Some(&["text"]));
+    valid.edits.push(PathEdit::SetPath {
+        path: vec!["a".into()],
+        values: Arc::new(arrow_array::BooleanArray::from(vec![true])),
+    });
+    w.update_paths(valid).await.unwrap();
+    checkpoint(&w).await;
+    let file = path_file(&w);
+    let codecs = file
+        .patches()
+        .packs()
+        .map(|p| p.stream().codec)
+        .collect::<Vec<_>>();
+    assert_eq!(codecs, [3, 2]);
+    assert_eq!(doc(&w).await, r#"{"a":true,"z":"text"}"#);
+    assert_eq!(
+        path_query(
+            &w,
+            "SELECT try_variant_get(value,'$.z','STRING') FROM events WHERE id=2"
+        )
+        .await,
+        "text"
+    );
+    db.close().await.unwrap();
+}
+
+async fn shredded_members() -> (tempfile::TempDir, Arc<Memory>, Database<Memory>, WriteTable) {
+    use arrow_schema::{DataType, Field};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.analytics_write.shred_max_fields = 8;
+    cfg.checkpoint.rows_per_file = 16384;
+    cfg.checkpoint.max_rows = 32768;
+    cfg.checkpoint.memory_bytes = 64 << 20;
+    cfg.write.maintenance_bytes += 64 << 20;
+    cfg.query.cache.disk_bytes = 0;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.compaction.enabled = false;
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), cfg, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    for start in (0..8448).step_by(256) {
+        let keys = (start..start + 256).collect::<Vec<i64>>();
+        let parts = ["a", "b", "p0", "p1", "p2", "p3", "p4"]
+            .into_iter()
+            .map(|name| {
+                let values = StringArray::from_iter_values(keys.iter().map(|i| {
+                    format!("{name}{i:03}").repeat(if start == 0 && name.starts_with('p') {
+                        32
+                    } else {
+                        1
+                    })
+                }));
+                (
+                    Arc::new(Field::new(name, DataType::Utf8, false)),
+                    Arc::new(values) as ArrayRef,
+                )
+            })
+            .collect::<Vec<_>>();
+        let input = cols(&keys, Some(&keys), None);
+        let value = Arc::new(arrow_array::StructArray::from(parts));
+        let input = RecordBatch::try_from_iter([
+            ("tenant", input.column(0).clone()),
+            ("id", input.column(1).clone()),
+            ("rank", input.column(2).clone()),
+            ("value", value as ArrayRef),
+        ])
+        .unwrap();
+        w.put(Put::new(input)).await.unwrap();
+    }
+    checkpoint(&w).await;
+    assert_eq!(w.checkpoint_sample().shredded_data_files, 1);
+    for (key, v) in [("b", "sibling"), ("a", "new")] {
+        w.update_paths(path_update(&[2], &[key], Some(&[v])))
+            .await
+            .unwrap();
+        checkpoint(&w).await;
+    }
+    (dir, store, db, w)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_dirty_member_read_isolation() {
+    use crate::query::path_probe::Trace;
+    let (_dir, store, db, w) = shredded_members().await;
+    let id = w.identity().clone();
+    let file = path_file(&w);
+    assert_eq!(file.patches().objects().count(), 2);
+    let sibling = file
+        .patches()
+        .packs()
+        .find(|p| {
+            matches!(&p.stream().selector, crate::format::Selector::Member(path)
+            if path.segments().next() == Some("b"))
+        })
+        .unwrap()
+        .source()
+        .0
+        .key()
+        .to_owned();
+    let trace = Trace::new(&id);
+    let sql =
+        "SELECT coalesce(try_variant_get(value,'$.a','VARCHAR'),'absent') FROM events WHERE id=2";
+    for (phase, expected) in ["new", "absent", "runtime", "absent"]
+        .into_iter()
+        .enumerate()
+    {
+        if phase != 0 {
+            let v = if phase == 2 {
+                Some(&["runtime"][..])
+            } else {
+                None
+            };
+            let commit = w.update_paths(path_update(&[2], &["a"], v)).await.unwrap();
+            w.await_indexed(commit.commit_point()).await.unwrap();
+            if phase == 1 {
+                checkpoint(&w).await;
+            }
+        }
+        for streaming in [true, false] {
+            trace.force_residual(streaming);
+            crate::query::cache_tests::clear(&w.inner.service.queries).await;
+            store.ranges.lock().unwrap().requests.clear();
+            trace.physical_projections();
+            trace.unshred_calls();
+            assert_eq!(path_query(&w, sql).await, expected);
+            let projections = trace.physical_projections();
+            let opens = store
+                .ranges
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|r| r.key.as_str() == sibling)
+                .count();
+            let roots = trace.unshred_calls();
+            assert_eq!(
+                (opens, roots),
+                (0, 0),
+                "phase={phase} stream={streaming} {projections:?}"
+            );
+            assert!(
+                projections
+                    .iter()
+                    .any(|p| p.contains("typed_value") && p.contains(".a")),
+                "{projections:?}"
+            );
+            assert!(
+                projections
+                    .iter()
+                    .all(|p| !(0..5).any(|i| p.contains(&format!("p{i}")))),
+                "{projections:?}"
+            );
+        }
+        trace.force_residual(false);
+        // Reuse immutable leaf data even when the live edit changes.
+        trace.physical_projections();
+        assert_eq!(path_query(&w, sql).await, expected);
+        assert!(trace.physical_projections().is_empty());
+        assert_eq!(trace.unshred_calls(), 0);
+    }
+    // A different block needs a complete replacement. The first must
+    // still project a single leaf for both ranges and exact primary keys.
+    w.update(Update::new(cols(&[8200], None, Some(&[Some("replaced")]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    assert_eq!(path_file(&w).data(), file.data());
+    for predicate in ["id>=0", "tenant=1 AND id IN (2,8200)"] {
+        crate::query::cache_tests::clear(&w.inner.service.queries).await;
+        trace.physical_projections();
+        let sql = format!(
+            "SELECT sum(CASE WHEN try_variant_get(value,'$.a','VARCHAR') IS NULL THEN 1 ELSE 0 END) FROM events WHERE {predicate}"
+        );
+        assert_eq!(path_query(&w, &sql).await, "2");
+        let projections = trace.physical_projections();
+        assert!(
+            projections
+                .iter()
+                .any(|p| p.contains("typed_value") && p.contains(".a")),
+            "{projections:?}"
+        );
+    }
+    db.close().await.unwrap();
+}
+
+#[path = "path_budget_tests.rs"]
+mod path_budget;

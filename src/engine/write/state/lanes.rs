@@ -78,6 +78,8 @@ pub(in crate::write) struct Gate<W> {
 
 #[derive(Clone, Debug, Default)]
 pub struct IndexSample {
+    /// Cumulative member map COW bytes charged at Q publication.
+    pub member_map_bytes: u64,
     pub failure_epoch: u64,
     pub failed_interval: Option<(u64, u64)>,
     pub failure_phase: Option<&'static str>,

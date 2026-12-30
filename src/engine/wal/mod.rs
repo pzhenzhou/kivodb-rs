@@ -30,6 +30,7 @@
 //!             csn: 1,
 //!             schema_version: 1,
 //!             body: CommitBody::Data {
+//!                 path_effect: None,
 //!                 operation_id: "operation-1".into(),
 //!                 effect_digest: None,
 //!                 request_digest: [1; 32], // Supplied by the commit owner.
@@ -54,6 +55,13 @@
 mod backend;
 mod codec;
 pub(crate) use codec::DataInput;
+
+/// The standalone WAL microbenchmark uses the checked preparation boundary.
+/// Trusted payload construction and append admission remain private.
+#[doc(hidden)]
+pub mod measurement {
+    pub use super::codec::{DataInput, PreparedData};
+}
 
 pub(crate) use crate::domain::wal_error as error;
 mod executor;

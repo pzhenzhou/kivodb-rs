@@ -243,30 +243,37 @@ impl RowFetch<'_> {
                 async move {
                     file.start(&base.reads);
                     let buffers = MemoryConsumer::new("PK file buffers").register(&pool);
-                    let mut stream = base
-                        .rows(
-                            &file,
-                            &ordinals,
-                            ScanOptions {
-                                projection: &projection,
-                                stored: &stored,
-                                output: &output,
-                                pushdown: &Pushdown::default(),
-                                fetch: None,
-                            },
-                            task,
-                        )
-                        .await
-                        .map_err(to_datafusion)?;
                     let mut batches = Vec::new();
                     let mut slots = slots.into_iter();
-                    while let Some(batch) = stream.try_next().await? {
-                        buffers.try_grow(batch.get_array_memory_size())?;
-                        let selected = slots.by_ref().take(batch.num_rows()).collect::<Vec<_>>();
-                        if selected.len() != batch.num_rows() {
-                            return Err(to_datafusion(failure::corrupt("extra exact PK row")));
+                    let range = ordinals[0]..ordinals[ordinals.len() - 1] + 1;
+                    let split = file.mixed_windows(&projection, None, &range);
+                    for group in ordinals.chunk_by(|a, b| {
+                        !split || a / crate::format::PATCH_ROWS == b / crate::format::PATCH_ROWS
+                    }) {
+                        let mut stream = base
+                            .rows(
+                                &file,
+                                group,
+                                ScanOptions {
+                                    projection: &projection,
+                                    stored: &stored,
+                                    output: &output,
+                                    pushdown: &Pushdown::default(),
+                                    fetch: None,
+                                },
+                                task.clone(),
+                            )
+                            .await
+                            .map_err(to_datafusion)?;
+                        while let Some(batch) = stream.try_next().await? {
+                            buffers.try_grow(batch.get_array_memory_size())?;
+                            let selected =
+                                slots.by_ref().take(batch.num_rows()).collect::<Vec<_>>();
+                            if selected.len() != batch.num_rows() {
+                                return Err(to_datafusion(failure::corrupt("extra exact PK row")));
+                            }
+                            batches.push((batch, selected));
                         }
-                        batches.push((batch, selected));
                     }
                     if slots.next().is_some() {
                         return Err(to_datafusion(failure::corrupt("missing exact PK row")));

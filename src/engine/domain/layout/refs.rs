@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::{FormatError, checked_sum};
+use crate::domain::path::{CanonicalPath, Shape};
 
 pub const OBJECT_STRING_CAP: usize = 4096;
 pub const IDENTITY_CAP: usize = 256;
@@ -482,9 +483,42 @@ impl SelectionRoot {
 pub(crate) const PATCH_ROWS: u64 = 8192;
 pub(crate) const MAX_PATCH_OBJECTS: usize = 8;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Selector {
+    #[default]
+    Fixed,
+    Root,
+    Member(CanonicalPath),
+    Residual,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stream {
+    pub selector: Selector,
+    pub codec: u8,
+    pub flags: u16,
+    pub slot: u16,
+    pub total: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FieldShape {
+    pub base: (Shape, u64),
+    pub root: (Shape, u64),
+    pub residual: Shape,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PatchProof {
+    pub fields: std::collections::BTreeMap<u64, FieldShape>,
+    pub members: std::collections::BTreeMap<(u64, CanonicalPath), Shape>,
+    pub filter: Option<[u64; 4]>,
+}
+
 /// One immutable field projection. Only live slices are listed, in Base block order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PatchPack {
+    stream: Stream,
     object: Arc<ObjectRef>,
     field: u64,
     dense: bool,
@@ -495,6 +529,14 @@ pub(crate) struct PatchPack {
     spans: Arc<[(u32, u32, u16)]>,
 }
 impl PatchPack {
+    pub(crate) fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    pub(crate) fn with_stream(self, stream: Stream) -> Self {
+        Self { stream, ..self }
+    }
+
     pub(crate) fn new(
         object: Arc<ObjectRef>,
         field: u64,
@@ -505,6 +547,7 @@ impl PatchPack {
         spans: Vec<(u32, u32, u16)>,
     ) -> Self {
         Self {
+            stream: Stream::default(),
             object,
             field,
             dense,
@@ -547,16 +590,9 @@ impl PatchPack {
 
     pub(crate) fn retain(&self, keep: impl Fn(u32) -> bool) -> Option<Self> {
         let spans: Vec<_> = self.spans().filter(|s| keep(s.0)).collect();
-        (!spans.is_empty()).then(|| {
-            Self::new(
-                self.object.clone(),
-                self.field,
-                self.dense,
-                self.rows,
-                self.blocks,
-                self.extent,
-                spans,
-            )
+        (!spans.is_empty()).then(|| Self {
+            spans: spans.into(),
+            ..self.clone()
         })
     }
 
@@ -572,13 +608,91 @@ impl PatchPack {
         self.extent.1
     }
 
+    /// New objects acquire a slot order once. A trimmed object keeps the
+    /// original slots and physical extent of the streams it still binds.
+    fn bind_slots(packs: &mut [Self]) -> Result<(), FormatError> {
+        for group in packs.chunk_by_mut(|a, b| a.object == b.object) {
+            let total = group
+                .iter()
+                .try_fold(0u32, |n, p| n.checked_add(p.rows))
+                .ok_or(FormatError::Corruption("patch row count"))?;
+            if group.iter().all(|p| p.stream.total == 0) {
+                for (i, p) in group.iter_mut().enumerate() {
+                    p.stream.slot =
+                        u16::try_from(i).map_err(|_| FormatError::Corruption("patch slot"))?;
+                    p.stream.total = total;
+                }
+            }
+            if total > group[0].stream.total
+                || group
+                    .iter()
+                    .any(|p| p.stream.total != group[0].stream.total)
+            {
+                return Err(FormatError::Corruption("patch row count"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_group<'a>(
+        group: &'a [Self],
+        rows: u64,
+        fixed: &[u64],
+        seen: &mut std::collections::BTreeSet<(u64, &'a Selector, u32)>,
+    ) -> Result<(), FormatError> {
+        let first = &group[0];
+        let blocks = group.iter().map(|p| u64::from(p.blocks)).sum::<u64>();
+        if group.windows(2).any(|p| {
+            p[0].stream.slot >= p[1].stream.slot
+                || (p[0].field, &p[0].stream.selector, p[0].dense)
+                    >= (p[1].field, &p[1].stream.selector, p[1].dense)
+        }) || group.iter().any(|p| p.extent != first.extent)
+            || blocks > u64::from(first.extent.1)
+            || PatchPack::needs_repack(group)
+        {
+            return Err(FormatError::Corruption("patch object directory"));
+        }
+        for pack in group {
+            pack.validate(rows)?;
+            for (block, _, _) in pack.spans() {
+                if !seen.insert((pack.field, &pack.stream.selector, block))
+                    || (!pack.dense && fixed.contains(&pack.field))
+                {
+                    return Err(FormatError::Corruption("duplicate patch block"));
+                }
+            }
+        }
+        // Only a retired binding can hide the column that set the row extent.
+        if blocks == u64::from(first.extent.1)
+            && (!group.iter().any(|p| p.rows == first.extent.0)
+                || group.iter().map(|p| p.rows()).sum::<u64>() != u64::from(first.stream.total))
+        {
+            return Err(FormatError::Corruption("patch object directory"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn member_path(&self) -> Option<&CanonicalPath> {
+        match &self.stream.selector {
+            Selector::Member(path) => Some(path),
+            _ => None,
+        }
+    }
+
     pub(crate) fn groups(packs: &[Self]) -> impl Iterator<Item = &[Self]> {
         packs.chunk_by(|a, b| a.object == b.object)
     }
 
     pub(crate) fn needs_repack(group: &[Self]) -> bool {
         let live = group.iter().map(|p| p.spans.len()).sum::<usize>();
-        live * 2 < group[0].extent.1 as usize || group.iter().any(Self::fragmented)
+        let rows = group
+            .iter()
+            .flat_map(|p| p.spans())
+            .map(|s| u64::from(s.2))
+            .sum::<u64>();
+        live * 2 < group[0].extent.1 as usize
+            || rows * 2 < u64::from(group[0].stream.total)
+            || group.iter().any(Self::fragmented)
     }
 
     fn fragmented(&self) -> bool {
@@ -638,12 +752,21 @@ pub(crate) enum LegacyPatch {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilePatches {
+    proof: Arc<PatchProof>,
     dense: Option<(Arc<ObjectRef>, Arc<[u64]>)>,
     dynamic: Option<Arc<ObjectRef>>,
     packs: Arc<[PatchPack]>,
 }
 
 impl FilePatches {
+    pub(crate) fn proof(&self) -> &Arc<PatchProof> {
+        &self.proof
+    }
+
+    pub(crate) fn with_proof(self, proof: Arc<PatchProof>) -> Self {
+        Self { proof, ..self }
+    }
+
     pub(crate) fn new(
         fixed: Option<Arc<ObjectRef>>,
         fields: Arc<[u64]>,
@@ -659,6 +782,7 @@ impl FilePatches {
             return Err(FormatError::Corruption("column override binding"));
         }
         Ok(Self {
+            proof: Arc::default(),
             dense: fixed.map(|object| (object, fields)),
             dynamic,
             packs: Arc::default(),
@@ -678,13 +802,18 @@ impl FilePatches {
             .map_or(&[], |(_, fields)| fields.as_ref())
     }
 
-    pub(crate) fn bind(mut self, packs: Vec<PatchPack>, rows: u64) -> Result<Self, FormatError> {
+    pub(crate) fn bind(
+        mut self,
+        mut packs: Vec<PatchPack>,
+        rows: u64,
+    ) -> Result<Self, FormatError> {
         let mut seen = std::collections::BTreeSet::new();
         let mut objects = self
             .legacy(LegacyPatch::Fixed)
             .into_iter()
             .chain(&self.dynamic)
             .collect::<Vec<_>>();
+        PatchPack::bind_slots(&mut packs)?;
         for group in PatchPack::groups(&packs) {
             let first = &group[0];
             if objects.len() >= MAX_PATCH_OBJECTS {
@@ -694,32 +823,14 @@ impl FilePatches {
                 return Err(FormatError::Corruption("duplicate patch object"));
             }
             objects.push(&first.object);
-            let blocks = group.iter().map(|p| u64::from(p.blocks)).sum::<u64>();
-            if group
-                .windows(2)
-                .any(|p| (p[0].field, p[0].dense) >= (p[1].field, p[1].dense))
-                || group.iter().any(|p| p.extent != first.extent)
-                || blocks > u64::from(first.extent.1)
-                || PatchPack::needs_repack(group)
-            {
-                return Err(FormatError::Corruption("patch object directory"));
-            }
-            for pack in group {
-                pack.validate(rows)?;
-                for (block, _, _) in pack.spans() {
-                    if !seen.insert((pack.field, block))
-                        || (!pack.dense && self.fields().contains(&pack.field))
-                    {
-                        return Err(FormatError::Corruption("duplicate patch block"));
-                    }
-                }
-            }
-            // Only a retired binding can hide the column that set the row extent.
-            if blocks == u64::from(first.extent.1)
-                && !group.iter().any(|p| p.rows == first.extent.0)
-            {
-                return Err(FormatError::Corruption("patch object directory"));
-            }
+            PatchPack::check_group(group, rows, self.fields(), &mut seen)?;
+        }
+        if self.proof.filter.is_some()
+            && !packs
+                .iter()
+                .any(|p| p.stream.selector == Selector::Residual)
+        {
+            Arc::make_mut(&mut self.proof).filter = None;
         }
         self.packs = packs.into();
         Ok(self)
@@ -744,12 +855,21 @@ impl FilePatches {
     ) -> Option<(&PatchPack, std::ops::Range<u64>)> {
         self.packs
             .iter()
-            .filter(|p| p.field == field)
+            .filter(|p| {
+                p.field == field && matches!(p.stream.selector, Selector::Fixed | Selector::Root)
+            })
             .find_map(|p| p.span(block).map(|r| (p, r)))
     }
 
     pub(crate) fn directory_bytes(&self) -> usize {
         std::mem::size_of_val(self.fields())
+            + self.proof.fields.len() * 256
+            + self
+                .proof
+                .members
+                .keys()
+                .map(|(_, p)| p.encoded().len() + 160)
+                .sum::<usize>()
             + std::mem::size_of_val(self.packs.as_ref())
             + self.packs.iter().map(|p| p.index_bytes()).sum::<usize>()
     }

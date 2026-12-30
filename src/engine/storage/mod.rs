@@ -3,10 +3,14 @@
 
 use thiserror::Error;
 
+/// Per-file allowance for the footer, segment headers, zone maps and padding.
+pub(crate) const FILE_METADATA_BYTES: u64 = 64 << 10;
+
 pub mod analytics;
 #[cfg(test)]
 pub(crate) use relation::validation_probe as batch_validation_probe;
 mod dynamic;
+pub(crate) use analytics::members;
 pub(crate) use dynamic::Budget as DynamicBudget;
 pub(crate) use relation::{ColumnCast, ValidatedBatch};
 pub(crate) mod relation;

@@ -200,9 +200,12 @@ impl RunStore {
             result,
             mutations,
             payload,
+            path_effect,
             ..
         } = &record.body
         {
+            charge =
+                charge.saturating_add(path_effect.as_ref().map_or(0, |effect| effect.retained()));
             // Each mutation already contributes at least 64 checked logical bytes.
             cumulative_mutations = cumulative_mutations
                 .checked_add(mutations.len() as u64)
@@ -353,6 +356,7 @@ mod tests {
             csn,
             schema_version: 1,
             body: CommitBody::Data {
+                path_effect: None,
                 operation_id: format!("op-{csn}"),
                 request_digest: [0; 32],
                 effect_digest: None,

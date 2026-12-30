@@ -153,3 +153,29 @@ fn gc_work_tree_cold_reopen_update_and_completion() {
         "old root remains immutable"
     );
 }
+
+#[test]
+fn m9_operation_duplicate_precedence() {
+    let pages = PageSet::default();
+    let mut base = tree()
+        .apply(&[mutation(1, 1)], &pages, 1 << 30)
+        .unwrap()
+        .tree;
+    base.unique_insert = Some("operation already in base");
+    let mut change = mutation(1, 2);
+    change.expected = Expectation::Absent;
+    let budget = base
+        .root
+        .as_ref()
+        .map(|r| match r {
+            Link::Local(n) => n.bounds.decoded,
+            _ => 0,
+        })
+        .unwrap();
+    assert!(matches!(
+        base.apply(&[change], &pages, budget),
+        Err(BuildError::Format(FormatError::Corruption(
+            "operation already in base"
+        )))
+    ));
+}

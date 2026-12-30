@@ -3,7 +3,6 @@
 //! A KivoDB error crosses DataFusion and Vortex as an external error and comes
 //! back unchanged, so its class survives the trip. This file is the only place
 //! that knows the mapping.
-use std::backtrace::Backtrace;
 use std::error::Error;
 
 use arrow_schema::ArrowError;
@@ -19,7 +18,7 @@ pub(super) fn to_datafusion(error: EngineError) -> DataFusionError {
 
 /// Wrap a KivoDB error for Vortex.
 pub(super) fn to_vortex(error: EngineError) -> VortexError {
-    VortexError::External(Box::new(error), Box::new(Backtrace::capture()))
+    VortexError::external(error)
 }
 
 /// Return the KivoDB error in the source chain, or classify a DataFusion

@@ -109,20 +109,31 @@ async fn prefetch(
         .acquire_owned()
         .await
         .map_err(|_| failed())?;
-    let (patch, keys, digest) =
+    let mut columns = columns;
+    let paths = columns.1.take();
+    let (patch, keys, mut digest) =
         input::partial(&table.definition, records, &config.dynamic, kind, columns)?;
+    let paths = if let Some(request) = paths {
+        let (effect, batch, hash) = request.prepare(&table.definition, &keys, &config.dynamic)?;
+        digest = hash;
+        Some((effect, batch))
+    } else {
+        None
+    };
     let mut distinct = BTreeMap::new();
     let mut slots = Vec::new();
     for (i, key) in keys.into_iter().enumerate() {
         let slot = *distinct.entry(key).or_insert(i);
-        if matches!(kind, Kind::Update) {
+        if paths.is_some() || matches!(kind, Kind::Update) {
             slots.push(slot);
         }
     }
     let distinct = Arc::new(distinct);
     let update = match kind {
-        Kind::Delete => None,
-        Kind::Update => Some(MutationProjection {
+        Kind::Delete if paths.is_none() => None,
+        _ => Some(MutationProjection {
+            path_credit: Default::default(),
+            paths,
             fields: stored_fields(&table.definition, patch.batch())?,
             patch,
             slots,
@@ -190,6 +201,7 @@ fn has_conflict(
     table: &Table,
     found: &mut MutationRows,
     distinct: &BTreeMap<EncodedKey, usize>,
+    earlier: &mut usize,
 ) -> Result<bool, EngineError> {
     let observed = found.observed;
     let delta = {
@@ -208,8 +220,23 @@ fn has_conflict(
         match &raw.record.body {
             CommitBody::Schema { .. } => return Ok(true),
             CommitBody::Data {
-                mutations, payload, ..
+                mutations,
+                payload,
+                path_effect,
+                ..
             } => {
+                if let Some(effect) = path_effect {
+                    *earlier =
+                        earlier.saturating_add(mutations.len().saturating_mul(effect.edits.len()));
+                }
+                if (path_effect.is_some()
+                    || matches!(&found.matches,MutationMatches::Patch{update,..} if update.paths.is_some()))
+                    && mutations
+                        .iter()
+                        .any(|m| distinct.contains_key(m.primary_key.as_slice()))
+                {
+                    return Ok(true);
+                }
                 if let MutationMatches::Patch {
                     update,
                     present,
@@ -280,6 +307,7 @@ fn has_conflict(
 
 /// Timings and lookup totals for the one materialization attempt.
 struct Attempt {
+    earlier: usize,
     started: Instant,
     merge_started: Instant,
     relookups: u64,
@@ -291,9 +319,15 @@ struct Attempt {
 pub(super) fn try_finish(
     mut prefetched: Box<PrefetchedMutation>,
     started: Instant,
+    mut earlier: usize,
 ) -> Result<ControlFlow<Box<PrefetchedMutation>, Prepared>, EngineError> {
     let table = &prefetched.accepted.table;
-    if has_conflict(table, &mut prefetched.found, &prefetched.distinct)? {
+    if has_conflict(
+        table,
+        &mut prefetched.found,
+        &prefetched.distinct,
+        &mut earlier,
+    )? {
         prefetched.timing.record_checks(started.elapsed());
         return Ok(ControlFlow::Break(prefetched));
     }
@@ -306,6 +340,7 @@ pub(super) fn try_finish(
         Err(TryAcquireError::Closed) => return Err(failed()),
     };
     let attempt = Attempt {
+        earlier,
         started,
         merge_started: Instant::now(),
         relookups: 0,
@@ -322,7 +357,13 @@ pub(super) async fn finish(mut prefetched: PrefetchedMutation) -> Result<Prepare
     let mut base_files = prefetched.found.base_files;
     let mut base_rows = prefetched.found.base_rows;
     let mut relookups = 0;
-    if has_conflict(table, &mut prefetched.found, &prefetched.distinct)? {
+    let mut earlier = 0;
+    if has_conflict(
+        table,
+        &mut prefetched.found,
+        &prefetched.distinct,
+        &mut earlier,
+    )? {
         prefetched.found = lookup(
             table,
             prefetched.distinct.clone(),
@@ -332,6 +373,7 @@ pub(super) async fn finish(mut prefetched: PrefetchedMutation) -> Result<Prepare
         base_files = base_files.saturating_add(prefetched.found.base_files);
         base_rows = base_rows.saturating_add(prefetched.found.base_rows);
         relookups = 1;
+        earlier = 0;
     }
     let merge_started = Instant::now();
     let permit = table
@@ -342,6 +384,7 @@ pub(super) async fn finish(mut prefetched: PrefetchedMutation) -> Result<Prepare
         .await
         .map_err(|_| failed())?;
     let attempt = Attempt {
+        earlier,
         started,
         merge_started,
         relookups,
@@ -355,6 +398,27 @@ pub(super) async fn finish(mut prefetched: PrefetchedMutation) -> Result<Prepare
     return owner.hooks.measure_mutation(run);
     #[cfg(not(test))]
     run()
+}
+
+pub(super) fn path_cost(
+    tiles: u64,
+    data: Option<&RecordBatch>,
+    mutations: &[Mutation],
+    config: &crate::common::config::WriteConfig,
+) -> (u64, u64) {
+    let (state, scratch) = input::delete_index_cost(
+        mutations,
+        config.index_retained_bytes,
+        config.retained_bytes,
+    );
+    let payload = data.map_or(0, |b| {
+        crate::resources::arrow_memory::retained_bytes(b.columns()) as u64
+    });
+    // The raw record already includes the payload in the workspace claim.
+    (
+        state.saturating_add(tiles).saturating_add(payload),
+        scratch.saturating_add(tiles),
+    )
 }
 
 pub(super) fn patch_cost(
@@ -392,6 +456,7 @@ fn materialize(
     let config = &table.service.config;
     let queue_wait = timing.queue_wait(attempt.started);
     let is_patch = matches!(found.matches, MutationMatches::Patch { .. });
+    let mut path_effect = None;
     let (batch, mutations, effect_digest, index_cost) = match found.matches {
         MutationMatches::Patch {
             update,
@@ -399,16 +464,18 @@ fn materialize(
             positions,
             batches,
         } => {
-            KeyCodec::new(table.definition.limits())
-                .check_patch(
-                    &table.definition,
-                    update.patch.batch(),
-                    &update.slots,
-                    &present,
-                    &positions,
-                    &batches,
-                )
-                .map_err(input::key_error)?;
+            if update.paths.is_none() {
+                KeyCodec::new(table.definition.limits())
+                    .check_patch(
+                        &table.definition,
+                        update.patch.batch(),
+                        &update.slots,
+                        &present,
+                        &positions,
+                        &batches,
+                    )
+                    .map_err(input::key_error)?;
+            }
             let mut mutations = Vec::new();
             let mut rows = Vec::new();
             for (i, slot) in update.slots.into_iter().enumerate() {
@@ -421,25 +488,63 @@ fn materialize(
                     rows.push(i as u64);
                 }
             }
-            let batch = if rows.is_empty() {
-                None
+            if let Some((mut effect, values)) = update.paths {
+                effect.ordinals = rows.iter().map(|i| *i as u32).collect();
+                if rows.is_empty() {
+                    effect.edits.clear();
+                }
+                let payload = if rows.is_empty() {
+                    None
+                } else {
+                    values
+                        .map(|batch| {
+                            let matched = arrow_select::take::take_record_batch(
+                                &batch,
+                                &UInt64Array::from(rows),
+                            )
+                            .map_err(input::invalid)?;
+                            crate::storage::ValidatedBatch::try_new(matched).map_err(input::invalid)
+                        })
+                        .transpose()?
+                };
+                let data = payload.as_ref().map(|b| b.batch());
+                input::assignment::verify_paths(&table.definition, &effect, data, &config.dynamic)?;
+                let hash = input::assignment::path_digest(
+                    &table.definition,
+                    &effect,
+                    &mutations,
+                    data,
+                    false,
+                )?;
+                let cost = path_cost(
+                    update.path_credit.bytes(attempt.earlier),
+                    data,
+                    &mutations,
+                    &config.write,
+                );
+                path_effect = Some(Arc::new(effect));
+                (payload, mutations, hash, Some(cost))
             } else {
-                Some(
-                    update
-                        .patch
-                        .patch(&table.definition, UInt64Array::from(rows))
-                        .map_err(input::invalid)?,
-                )
-            };
-            let effect = input::assignment::digest(
-                &table.definition,
-                &mutations,
-                batch.as_ref().map(|b| b.batch()),
-            )?;
-            let cost = batch
-                .as_ref()
-                .map(|b| patch_cost(b.batch(), &mutations, &config.write));
-            (batch, mutations, effect, cost)
+                let batch = if rows.is_empty() {
+                    None
+                } else {
+                    Some(
+                        update
+                            .patch
+                            .patch(&table.definition, UInt64Array::from(rows))
+                            .map_err(input::invalid)?,
+                    )
+                };
+                let effect = input::assignment::digest(
+                    &table.definition,
+                    &mutations,
+                    batch.as_ref().map(|b| b.batch()),
+                )?;
+                let cost = batch
+                    .as_ref()
+                    .map(|b| patch_cost(b.batch(), &mutations, &config.write));
+                (batch, mutations, effect, cost)
+            }
         }
         MutationMatches::Delete(keys) => {
             let mutations: Vec<_> = keys
@@ -557,7 +662,8 @@ fn materialize(
             }
         }
     };
-    let raw = super::runs::raw_bytes(batch.as_ref().map(|batch| batch.batch()), &mutations);
+    let raw = super::runs::raw_bytes(batch.as_ref().map(|batch| batch.batch()), &mutations)
+        .saturating_add(path_effect.as_ref().map_or(0, |p| p.retained()));
     let (state, scratch) = match index_cost {
         Some(cost) => cost,
         None => input::delete_index_cost(
@@ -590,8 +696,12 @@ fn materialize(
     } else {
         PutPayload::validated
     };
+    let member_cells = path_effect
+        .as_ref()
+        .map_or(0, |p| mutations.len().saturating_mul(p.edits.len()));
     let payload = encode(
         DataInput {
+            path_effect,
             identity: table.definition.identity().clone(),
             schema_version: table.definition.schema_version(),
             operation_id: accepted.operation().as_str().into(),
@@ -620,6 +730,7 @@ fn materialize(
         ..Default::default()
     };
     Ok(Prepared {
+        member_cells,
         accepted,
         size_hint,
         payload,

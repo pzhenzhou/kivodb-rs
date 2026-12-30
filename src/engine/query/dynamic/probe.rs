@@ -2,19 +2,24 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use vortex::array::expr::Expression;
+use vortex::expr::Expression;
 
 use crate::common::identity::TableHistory;
 
 #[derive(Default)]
 struct State {
     reference: bool,
+    force_residual: bool,
+    json_rows: (usize, usize),
     refuse_resolution: bool,
+    refuse_patch: bool,
     sparse_work: Vec<&'static str>,
     column_work: (Vec<usize>, usize),
     unknown_exact_sizes: usize,
     physical_projections: Vec<String>,
     output_gate: Option<Arc<OutputGate>>,
+    piece_gate: Option<Arc<OutputGate>>,
+    root_work: (usize, Vec<usize>),
     view_routes: Vec<bool>,
     scans: Vec<(String, Option<String>, bool)>,
     unshred_calls: u64,
@@ -50,6 +55,19 @@ impl Trace {
         gate
     }
 
+    pub(crate) fn hold_piece(&self) -> Arc<OutputGate> {
+        let gate = Arc::new(OutputGate {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        TRACES.lock().unwrap().get_mut(&self.0).unwrap().piece_gate = Some(gate.clone());
+        gate
+    }
+
+    pub(crate) fn root_work(&self) -> (usize, Vec<usize>) {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().root_work)
+    }
+
     pub(crate) fn reference(&self, on: bool) {
         TRACES.lock().unwrap().get_mut(&self.0).unwrap().reference = on;
     }
@@ -60,6 +78,15 @@ impl Trace {
 
     pub(crate) fn scans(&self) -> Vec<(String, Option<String>, bool)> {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().scans)
+    }
+
+    pub(crate) fn refuse_patch_once(&self) {
+        TRACES
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .unwrap()
+            .refuse_patch = true;
     }
 
     pub(crate) fn refuse_resolution_once(&self) {
@@ -99,6 +126,19 @@ impl Trace {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().column_work)
     }
 
+    pub(crate) fn force_residual(&self, on: bool) {
+        TRACES
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .unwrap()
+            .force_residual = on;
+    }
+
+    pub(crate) fn json_rows(&self) -> (usize, usize) {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().json_rows)
+    }
+
     pub(crate) fn unshred_calls(&self) -> u64 {
         std::mem::take(
             &mut TRACES
@@ -134,6 +174,26 @@ pub(in crate::query) fn record(
             .push((file.into(), projection.map(ToString::to_string), filter));
     }
 }
+pub(in crate::query) fn force_residual(history: &TableHistory) -> bool {
+    TRACES
+        .lock()
+        .unwrap()
+        .get(&history.history_id)
+        .is_some_and(|s| s.force_residual)
+}
+
+pub(in crate::query) fn rendered(history: &TableHistory, rows: usize) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.json_rows.0 += rows;
+    }
+}
+
+pub(in crate::query) fn residual_rows(history: &TableHistory, rows: usize) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.json_rows.1 += rows;
+    }
+}
+
 pub(in crate::query) fn record_unshred(history: &TableHistory) {
     if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.unshred_calls += 1;
@@ -161,6 +221,20 @@ pub(in crate::query) async fn pause_output(history: &TableHistory) {
 pub(in crate::query) fn physical_projection(history: &TableHistory, expr: &Expression) {
     if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.physical_projections.push(expr.to_string());
+    }
+}
+
+pub(in crate::query) fn patch_projection(history: &TableHistory, schema: &arrow_schema::Schema) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.physical_projections.push(format!(
+            "patch({})",
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
     }
 }
 
@@ -203,4 +277,32 @@ pub(in crate::query) fn refuse_resolution(history: &TableHistory) -> bool {
         .unwrap()
         .get_mut(&history.history_id)
         .is_some_and(|s| std::mem::take(&mut s.refuse_resolution))
+}
+
+pub(in crate::query) fn root_overlay(history: &TableHistory, rows: usize) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.root_work.0 += rows;
+    }
+}
+pub(in crate::query) async fn root_piece(history: &TableHistory, rows: usize) {
+    let gate = TRACES
+        .lock()
+        .unwrap()
+        .get_mut(&history.history_id)
+        .and_then(|s| {
+            s.root_work.1.push(rows);
+            s.piece_gate.take()
+        });
+    if let Some(gate) = gate {
+        gate.entered.add_permits(1);
+        gate.release.acquire().await.unwrap().forget();
+    }
+}
+
+pub(in crate::query) fn refuse_patch(history: &TableHistory) -> bool {
+    TRACES
+        .lock()
+        .unwrap()
+        .get_mut(&history.history_id)
+        .is_some_and(|s| std::mem::take(&mut s.refuse_patch))
 }

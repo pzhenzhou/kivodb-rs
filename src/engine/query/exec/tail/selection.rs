@@ -74,6 +74,18 @@ impl Rows {
         }
     }
 
+    /// Source ordinals in exactly the order returned by gather.
+    pub(super) fn ordinals(&self, start: u64) -> impl Iterator<Item = u64> + '_ {
+        let (all, bits) = match self {
+            Self::All(n) => (*n, None),
+            Self::Empty(_) => (0, None),
+            Self::Mask(mask) => (0, Some(&mask.bits)),
+        };
+        (0..all)
+            .chain(bits.into_iter().flat_map(BooleanBuffer::set_indices))
+            .map(move |offset| start + offset as u64)
+    }
+
     /// The inner selection indexes compact survivors in rank order.
     pub(super) fn compose(&self, inner: &Self, mem: &TailMemory) -> Result<Self, EngineError> {
         debug_assert_eq!(self.count(), inner.len());
@@ -112,16 +124,19 @@ impl Rows {
         }
     }
 
+    pub(super) fn contains(&self, offset: usize) -> bool {
+        match self {
+            Self::All(_) => true,
+            Self::Empty(_) => false,
+            Self::Mask(mask) => mask.bits.value(offset),
+        }
+    }
+
     pub(super) fn scattered_live(&self, span: usize, offsets: impl Iterator<Item = usize>) -> Self {
         let mut bits = BooleanBufferBuilder::new(span);
         bits.advance(span);
         for (rank, offset) in offsets.enumerate() {
-            let selected = match self {
-                Self::All(_) => true,
-                Self::Empty(_) => false,
-                Self::Mask(mask) => mask.bits.value(rank),
-            };
-            if selected {
+            if self.contains(rank) {
                 bits.set_bit(offset, true);
             }
         }
@@ -290,6 +305,35 @@ mod tests {
         };
         assert!(mask.predicate.get().is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clipped_span_ordinals_match_gather() {
+    let span = crate::query::cache::tail_block::RevisionSpan {
+        csn: 2,
+        run: crate::common::identity::RunId::fresh(),
+        source_start: 101,
+        start_row: 3,
+        len: 5,
+    };
+    let selected = Rows::from_bits(BooleanBuffer::collect_bool(10, |i| {
+        [1, 3, 5, 6, 9].contains(&i)
+    }));
+    let rows = selected.slice(span.start_row as usize, span.len as usize);
+    let input: ArrayRef = Arc::new(arrow_array::UInt64Array::from_iter_values(98..108));
+    let values = rows
+        .gather(
+            &input.slice(span.start_row as usize, span.len as usize),
+            false,
+        )
+        .unwrap();
+    let ids = rows.ordinals(span.source_start).collect::<Vec<_>>();
+    assert_eq!(ids, [101, 103, 104]);
+    assert_eq!(
+        values.as_ref(),
+        &arrow_array::UInt64Array::from(ids) as &dyn Array
+    );
 }
 
 #[cfg(test)]

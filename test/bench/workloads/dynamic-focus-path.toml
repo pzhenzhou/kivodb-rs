@@ -1,0 +1,247 @@
+extra_paths = 128
+users = 100000
+hot_percent = 20
+late_percent = 5
+update_path = { column = "value", segments = ["dense"], attribute = "dense" }
+estimated_row_bytes = 640
+report_base_vortex_bytes = true
+window_counts_sql = """
+SELECT count(*),
+       count(CASE WHEN event_name = 'error' THEN 1 END)
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name <> 'probe'
+"""
+
+[columns]
+event_id = "row_id"
+timestamp = "event_time"
+device_id = "CASE WHEN probe THEN '00000000000000000000000000000001' ELSE device_uid END"
+site_id = "CAST(CASE WHEN probe THEN 1 ELSE site_sample % 256 END AS INT)"
+event_name = """CASE
+  WHEN probe THEN 'probe'
+  WHEN event_sample % 100 < 40 THEN 'view'
+  WHEN event_sample % 100 < 70 THEN 'action'
+  WHEN event_sample % 100 < 90 THEN 'request'
+  ELSE 'error'
+END"""
+
+[[attributes]]
+name = "dense"
+kind = "VARCHAR"
+expr = """CASE
+  WHEN probe AND corrected THEN 'updated-00000000'
+  WHEN corrected THEN substr(md5(concat('corrected:',trace_hex)),1,16)
+  ELSE trace_hex
+END"""
+
+[[attributes]]
+name = "category"
+kind = "VARCHAR"
+expr = """CASE
+  WHEN probe AND corrected THEN 'checkout'
+  WHEN probe THEN 'settings'
+  WHEN attr_sample % 16 = 0 THEN 'checkout'
+  WHEN attr_sample % 16 = 1 THEN 'transfer'
+  WHEN attr_sample % 16 = 2 THEN 'purchase'
+  WHEN attr_sample % 16 = 3 THEN 'register'
+  WHEN attr_sample % 16 < 8 THEN 'homepage'
+  WHEN attr_sample % 16 < 12 THEN 'settings'
+  WHEN attr_sample % 16 < 14 THEN 'overview'
+  ELSE 'download'
+END"""
+
+[[attributes]]
+name = "mixed_val"
+kind = "MIXED"
+expr = "CASE WHEN probe THEN row_id ELSE 10000000000 + row_id END"
+
+[[attributes]]
+name = "p0"
+kind = "VARCHAR"
+expr = "concat(md5(concat('p0a:',trace_hex,cast(corrected AS VARCHAR))),md5(concat('p0b:',trace_hex,cast(corrected AS VARCHAR))))"
+
+[[attributes]]
+name = "p1"
+kind = "VARCHAR"
+expr = "concat(md5(concat('p1a:',trace_hex,cast(corrected AS VARCHAR))),md5(concat('p1b:',trace_hex,cast(corrected AS VARCHAR))))"
+
+[[attributes]]
+name = "p2"
+kind = "VARCHAR"
+expr = "concat(md5(concat('p2a:',trace_hex,cast(corrected AS VARCHAR))),md5(concat('p2b:',trace_hex,cast(corrected AS VARCHAR))))"
+
+[[attributes]]
+name = "p3"
+kind = "VARCHAR"
+expr = "concat(md5(concat('p3a:',trace_hex,cast(corrected AS VARCHAR))),md5(concat('p3b:',trace_hex,cast(corrected AS VARCHAR))))"
+
+[[attributes]]
+name = "p4"
+kind = "VARCHAR"
+expr = "concat(md5(concat('p4a:',trace_hex,cast(corrected AS VARCHAR))),md5(concat('p4b:',trace_hex,cast(corrected AS VARCHAR))))"
+
+[[queries]]
+id = "dense"
+weight = 20
+window_hours = 1
+lookback_hours = 24
+params = ["start", "end"]
+sql = """
+SELECT event_name, count(*) AS events,
+       sum(length({{dense}})) AS token_bytes
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name <> 'probe'
+GROUP BY event_name
+ORDER BY event_name
+LIMIT 4
+"""
+
+[[queries]]
+id = "sparse"
+weight = 15
+window_hours = 1
+lookback_hours = 24
+params = ["start", "end"]
+sql = """
+SELECT event_name, count(*) AS events,
+       count({{attr_000}}) AS populated
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name <> 'probe'
+GROUP BY event_name
+ORDER BY event_name
+LIMIT 4
+"""
+
+[[queries]]
+id = "missing"
+weight = 10
+window_hours = 1
+lookback_hours = 24
+params = ["start", "end"]
+sql = """
+SELECT event_name, count(*) AS events,
+       count(*) - count(
+         try_variant_get(value, '$.missing', 'BIGINT')
+       ) AS absent
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name <> 'probe'
+GROUP BY event_name
+ORDER BY event_name
+LIMIT 4
+"""
+
+[[queries]]
+id = "mixed"
+weight = 15
+window_hours = 1
+lookback_hours = 24
+params = ["start", "end"]
+sql = """
+SELECT event_name, count(*) AS events,
+       count({{mixed_val}}) AS numeric_values,
+       count(*) - count({{mixed_val}}) AS nonnumeric_values
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name <> 'probe'
+GROUP BY event_name
+ORDER BY event_name
+LIMIT 4
+"""
+
+[[queries]]
+id = "multi"
+weight = 20
+window_hours = 1
+lookback_hours = 24
+params = ["start", "end"]
+sql = """
+SELECT event_name, count(*) AS events,
+       sum(length({{dense}})) AS token_bytes,
+       count({{mixed_val}}) AS numeric_values,
+       count({{attr_000}}) AS populated
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name <> 'probe'
+GROUP BY event_name
+ORDER BY event_name
+LIMIT 4
+"""
+
+[[queries]]
+id = "dynamic-in"
+weight = 15
+window_hours = 1
+lookback_hours = 24
+params = ["start", "end"]
+sql = """
+SELECT event_name, count(*) AS matching_events
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name <> 'probe'
+  AND {{category}} IN (
+    'checkout', 'transfer', 'purchase', 'register'
+  )
+GROUP BY event_name
+ORDER BY event_name
+LIMIT 4
+"""
+
+[[queries]]
+id = "whole"
+weight = 5
+window_hours = 1
+lookback_hours = 24
+params = ["start", "end"]
+sql = """
+SELECT event_id, "timestamp", variant_to_json(value) AS document
+FROM dynamic_events
+WHERE "timestamp" >= $1 AND "timestamp" < $2
+  AND event_name = 'error'
+  AND {{category}} IN ('checkout', 'transfer', 'purchase', 'register')
+ORDER BY "timestamp" DESC
+LIMIT 100
+"""
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id < 0"
+expected = 10
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id < 0 AND {{dense}} = 'updated-00000000'"
+expected = 2
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id < 0 AND {{category}} IN ('checkout','transfer','purchase','register')"
+expected = 0
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id < 0 AND {{category}} = 'settings'"
+expected = 10
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id = -5 AND {{mixed_val}} IS NULL AND try_variant_get(value,'$.mixed_val','VARCHAR') = 'text-5'"
+expected = 1
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id < 0 AND {{attr_127}} IS NOT NULL"
+expected = 1
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id < 0 AND try_variant_get(value,'$.missing','BIGINT') IS NULL"
+expected = 10
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id < 0 AND octet_length(variant_to_json(value)) > 0"
+expected = 10
+
+[[checks]]
+sql = """SELECT count(*) FROM dynamic_events WHERE device_id = '00000000000000000000000000000001' AND event_id < 0 AND "timestamp" >= TIMESTAMP '2025-01-01 00:00:00' AND "timestamp" < TIMESTAMP '2025-01-01 01:00:00'"""
+expected = 9
+
+[[checks]]
+sql = "SELECT count(*) FROM dynamic_events WHERE event_id = -3"
+expected = 0

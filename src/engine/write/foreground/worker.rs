@@ -100,6 +100,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 let input_bytes = input::input_bytes(batch.batch());
                 let payload = PutPayload::validated(
                     DataInput {
+                        path_effect: None,
                         identity: owner.table.definition.identity().clone(),
                         schema_version: owner.table.definition.schema_version(),
                         operation_id: owner.operation().as_str().into(),
@@ -133,6 +134,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 sample.ipc = now.elapsed().saturating_add(sizing_elapsed);
                 Ok::<_, EngineError>(Prepared {
                     accepted: owner,
+                    member_cells: 0,
                     size_hint,
                     payload,
                     ready: tokio::time::Instant::now(),
@@ -423,7 +425,10 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         break;
                     }
                     let accepted = prefetched.accepted.clone();
-                    match super::mutation::try_finish(prefetched, started) {
+                    let earlier = pending
+                        .iter()
+                        .fold(0usize, |n, p| n.saturating_add(p.member_cells));
+                    match super::mutation::try_finish(prefetched, started, earlier) {
                         Ok(ControlFlow::Continue(prepared)) => pending.push_back(prepared),
                         Ok(ControlFlow::Break(prefetched)) => {
                             deferred = Some(Work::Mutation(prefetched));

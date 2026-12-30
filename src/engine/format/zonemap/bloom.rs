@@ -124,3 +124,44 @@ impl Bloom {
         std::mem::size_of_val(self.0.as_slice())
     }
 }
+
+use crate::domain::path::CanonicalPath;
+
+/// Exact keys and proper prefixes use separate tags so siblings can stay clean.
+fn path_hashes(field: u64, path: &CanonicalPath, insert: bool, mut visit: impl FnMut(u64)) {
+    let mut input = Vec::with_capacity(13 + path.encoded().len());
+    input.extend_from_slice(b"KRP5");
+    input.extend_from_slice(&field.to_le_bytes());
+    input.extend_from_slice(&[0; 3]);
+    for (i, key) in path.segments().enumerate() {
+        input.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        input.extend_from_slice(key.as_bytes());
+        input[13] = (i + 1) as u8;
+        let full = i + 1 == path.depth();
+        input[12] = u8::from(insert && !full);
+        visit(Bloom::hash_key(&input));
+        if full && !insert {
+            input[12] = 1;
+            visit(Bloom::hash_key(&input));
+        }
+    }
+}
+
+pub(crate) fn include_path(words: &mut [u64; 4], field: u64, path: &CanonicalPath) {
+    let mut filter = fastbloom::BloomFilter::from_vec(words.to_vec())
+        .seed(&0)
+        .hashes(4);
+    path_hashes(field, path, true, |h| {
+        filter.insert_hash(h);
+    });
+    words.copy_from_slice(filter.as_slice());
+}
+
+pub(crate) fn overlaps(words: [u64; 4], field: u64, path: &CanonicalPath) -> bool {
+    let filter = fastbloom::BloomFilter::from_vec(words.to_vec())
+        .seed(&0)
+        .hashes(4);
+    let mut hit = false;
+    path_hashes(field, path, false, |h| hit |= filter.contains_hash(h));
+    hit
+}

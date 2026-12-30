@@ -2,6 +2,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
+
 use super::{FreezeState, Ready};
 use crate::checkpoint::analytics::{format_error, metadata};
 use crate::checkpoint::compaction::catalog::FileChange;
@@ -56,37 +58,67 @@ impl<S: DataObjects + 'static> Ready<S> {
                     _ => None,
                 })
                 .collect::<std::collections::HashSet<_>>();
-            let references = std::iter::once(&previous.index)
-                .chain(self.ordinal.is_none().then_some(&previous.deletions))
-                .chain(
-                    previous
-                        .directory
-                        .shards
-                        .iter()
-                        .filter(|shard| !reused.contains(shard.object.key()))
-                        .map(|shard| &shard.object),
-                );
-            for reference in references {
-                let identity = super::object_identity(reference)?;
-                let _lease = self.decode_lease(caps.decoded)?;
-                let bytes = self
-                    .writer
-                    .read_metadata_before(
-                        identity.clone(),
-                        caps.encoded as usize,
-                        state
-                            .deadline
-                            .ok_or_else(|| corrupt("file metadata deadline"))?,
-                    )
-                    .await?;
-                self.output.borrowed_metadata(identity, &bytes, caps)?;
+            let mut index = 0usize;
+            let count = previous.directory.shards.len() + 2;
+            let deadline = state
+                .deadline
+                .ok_or_else(|| corrupt("file metadata deadline"))?;
+            while index < count {
+                let mut batch = Vec::new();
+                while index < count && batch.len() < self.metadata_width() {
+                    let reference = match index {
+                        0 => &previous.index,
+                        1 if self.ordinal.is_some() => {
+                            index += 1;
+                            continue;
+                        }
+                        1 => &previous.deletions,
+                        i => {
+                            let object = &previous.directory.shards[i - 2].object;
+                            if reused.contains(object.key()) {
+                                index += 1;
+                                continue;
+                            }
+                            object
+                        }
+                    };
+                    let lease = match self.decode_lease(caps.decoded) {
+                        Ok(lease) => lease,
+                        Err(
+                            EngineError::ReservationRejected(_)
+                            | EngineError::ResourceExhausted { .. },
+                        ) if !batch.is_empty() => break,
+                        Err(error) => return Err(error),
+                    };
+                    let identity = super::object_identity(reference)?;
+                    index += 1;
+                    batch.push(
+                        async move {
+                            let bytes = self
+                                .writer
+                                .read_metadata_before(
+                                    identity.clone(),
+                                    caps.encoded as usize,
+                                    deadline,
+                                )
+                                .await?;
+                            Ok::<_, EngineError>((identity, bytes, lease))
+                        }
+                        .boxed(),
+                    );
+                }
+                for result in futures_util::future::join_all(batch).await {
+                    let (identity, bytes, _lease) = result?;
+                    self.output.borrowed_metadata(identity, &bytes, caps)?;
+                }
             }
         }
         let mut shards = Vec::new();
+        let mut issued = Vec::new();
         let mut pending = updates;
         pending.reverse();
         while let Some(update) = pending.pop() {
-            let index = shards.len();
+            let index = shards.len() + issued.len();
             match update {
                 zonemap::Change::Reuse(shard) => shards.push(shard),
                 zonemap::Change::Build(shard) => {
@@ -106,15 +138,18 @@ impl<S: DataObjects + 'static> Ready<S> {
                         }
                         result => result.map_err(format_error)?,
                     };
-                    let object = self
-                        .object(
-                            state,
-                            &format!("zonemap-shard-{index}"),
-                            ObjectKind::FileMetadata,
-                            bytes,
-                            caps,
-                        )
+                    let name = format!("zonemap-shard-{index}");
+                    self.issue_object(state, &name, ObjectKind::FileMetadata, bytes, caps)
                         .await?;
+                    issued.push((name, Arc::new(shard.retain(Retained::from_arc(retention)))));
+                }
+            }
+            if issued.len() >= self.metadata_width()
+                || !matches!(pending.last(), Some(zonemap::Change::Build(_)))
+            {
+                state.finish_uploads().await?;
+                for (name, shard) in issued.drain(..) {
+                    let object = state.receipt(&name)?;
                     let mut children = Vec::new();
                     for row in 0..shard.len() {
                         let entry = shard
@@ -131,10 +166,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         references::identity(&object)?,
                         references::unique(children)?,
                     )?;
-                    shards.push(zonemap::StoredShard {
-                        object,
-                        shard: Arc::new(shard.retain(Retained::from_arc(retention))),
-                    });
+                    shards.push(zonemap::StoredShard { object, shard });
                 }
             }
         }

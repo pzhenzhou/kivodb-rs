@@ -42,6 +42,7 @@ impl ErrorClass {
 pub(super) enum ScanInput {
     Base,
     Patch,
+    DynamicPatch,
 }
 
 /// Recorders of one table. A query records once, when its registration ends.
@@ -49,8 +50,6 @@ pub(super) enum ScanInput {
 pub(crate) struct QueryMetrics {
     pub(in crate::query) owner: ReadOwner,
     queries: AtomicU64,
-    cpu_turn_ns: AtomicU64,
-    cpu_slot_wait_ns: AtomicU64,
     scan_polls: AtomicU64,
     scan_service_ns: AtomicU64,
     scan_partition_max_ns: AtomicU64,
@@ -65,6 +64,7 @@ pub(crate) struct QueryMetrics {
     scan_base_opens: AtomicU64,
     scan_patch_opens: AtomicU64,
     scan_segment_requests: AtomicU64,
+    query_read_retry_attempts: AtomicU64,
     tail_chunks: AtomicU64,
     tail_stage1_survivor_rows: AtomicU64,
     tail_dynamic_extract_rows: AtomicU64,
@@ -90,17 +90,6 @@ impl QueryMetrics {
         self.scan_partition_max_ns
             .fetch_max(active, Ordering::Relaxed);
         self.scan_poll_max_ns.fetch_max(longest, Ordering::Relaxed);
-    }
-
-    pub(super) fn cpu_turns(&self, ns: u64) {
-        self.cpu_turn_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
-    pub(super) fn slot_wait(&self, wait: Duration) {
-        self.cpu_slot_wait_ns.fetch_add(
-            u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
     }
 
     pub(super) fn record_selected(&self, files: usize) {
@@ -134,9 +123,14 @@ impl QueryMetrics {
     pub(super) fn scan_open(&self, input: ScanInput) {
         let counter = match input {
             ScanInput::Base => &self.scan_base_opens,
-            ScanInput::Patch => &self.scan_patch_opens,
+            ScanInput::Patch | ScanInput::DynamicPatch => &self.scan_patch_opens,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn read_retry(&self) {
+        self.query_read_retry_attempts
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn scan_segment_request(&self) {
@@ -189,8 +183,6 @@ impl QueryMetrics {
         let scan_base_opens = self.scan_base_opens.load(Ordering::Relaxed);
         let scan_patch_opens = self.scan_patch_opens.load(Ordering::Relaxed);
         ReadSample {
-            cpu_turn_ns: self.cpu_turn_ns.load(Ordering::Relaxed),
-            cpu_slot_wait_ns: self.cpu_slot_wait_ns.load(Ordering::Relaxed),
             scan_polls: self.scan_polls.load(Ordering::Relaxed),
             scan_service_ns: self.scan_service_ns.load(Ordering::Relaxed),
             scan_partition_max_ns: self.scan_partition_max_ns.load(Ordering::Relaxed),
@@ -205,6 +197,7 @@ impl QueryMetrics {
             scan_opens: scan_base_opens.wrapping_add(scan_patch_opens),
             scan_base_opens,
             scan_patch_opens,
+            query_read_retry_attempts: self.query_read_retry_attempts.load(Ordering::Relaxed),
             scan_segment_requests: self.scan_segment_requests.load(Ordering::Relaxed),
             scan_crc_bytes: crate::storage::segment_checksum::crc_bytes(),
             tail_chunks: self.tail_chunks.load(Ordering::Relaxed),
@@ -230,10 +223,6 @@ impl QueryMetrics {
 /// Cumulative read metrics of one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadSample {
-    /// Cumulative LAS turn time, measured as elapsed synchronous work.
-    pub cpu_turn_ns: u64,
-    /// Cumulative time queued for CPU slots through wake or cancellation.
-    pub cpu_slot_wait_ns: u64,
     /// Synchronous scan partition polls.
     pub scan_polls: u64,
     /// Sum of scan partition poll time, excluding suspension.
@@ -265,13 +254,15 @@ pub struct ReadSample {
     pub scan_patch_opens: u64,
     /// Number of segment requests processed by `FileSegments::request`.
     pub scan_segment_requests: u64,
+    /// Repeated SQL read fetches, including verification rereads after corruption.
+    pub query_read_retry_attempts: u64,
     /// Process-wide segment bytes verified by `VerifyingSource` CRC32C checks.
     pub scan_crc_bytes: u64,
     /// Number of tail row chunks evaluated in `tail::eval_chunk`.
     pub tail_chunks: u64,
     /// Total rows surviving stage-1 filter in `tail::eval_chunk`.
     pub tail_stage1_survivor_rows: u64,
-    /// Total rows processed by virtual `Dynamic` extraction in `tail::eval_chunk`.
+    /// Rows extracted for virtual `Dynamic` paths, including fills and selected replacements.
     pub tail_dynamic_extract_rows: u64,
     /// Maximum single-chunk evaluation latency in microseconds in `tail::scan`.
     pub tail_poll_max_us: u64,
@@ -349,6 +340,12 @@ pub(in crate::query) enum ReadOwner {
 /// is RAM, shared-flight/keeper, disk, origin. Unavailable gauges are None.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheWorkSample {
+    #[cfg(test)]
+    pub(crate) column_hits: u64,
+    #[cfg(test)]
+    pub(crate) decoded_payload_bytes: u64,
+    #[cfg(test)]
+    pub(crate) path_extraction_rows: u64,
     pub predicate_acquisitions: u64,
     pub skipped_blocks: u64,
     pub block_regroups: u64,

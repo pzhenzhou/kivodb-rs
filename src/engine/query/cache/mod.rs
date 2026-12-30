@@ -26,6 +26,7 @@ pub(crate) mod tests;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
@@ -588,6 +589,7 @@ pub(super) struct FileSegments {
     direct: FileReader,
     reads: QueryReads,
     _footer: Option<Arc<CachedFooter>>,
+    suffix: Option<Arc<InitialSegments>>,
     segments: Arc<[SegmentSpec]>,
     checksums: Arc<[u32]>,
     _charge: Arc<MemoryReservation>,
@@ -601,6 +603,7 @@ impl FileSegments {
         reads: QueryReads,
         footer: Arc<CachedFooter>,
         charge: Arc<MemoryReservation>,
+        suffix: Option<Arc<InitialSegments>>,
     ) -> Self {
         let mut source = Self::new(
             cache,
@@ -612,6 +615,7 @@ impl FileSegments {
             charge,
         );
         source._footer = Some(footer);
+        source.suffix = suffix;
         source
     }
 
@@ -630,6 +634,7 @@ impl FileSegments {
             direct,
             reads,
             _footer: None,
+            suffix: None,
             segments,
             checksums,
             _charge: charge,
@@ -640,6 +645,19 @@ impl FileSegments {
 impl SegmentSource for FileSegments {
     fn request(&self, id: SegmentId) -> SegmentFuture {
         let inner = self.inner.clone();
+        // Register missing patch segments together before the first demand.
+        // Vortex cancels an unpolled request on a cache hit.
+        let mut first = Some(if let Some(suffix) = &self.suffix {
+            match suffix.requested(id) {
+                Ok(Some(bytes)) => {
+                    futures_util::future::ready(Ok(BufferHandle::new_host(bytes))).boxed()
+                }
+                Ok(None) => inner.request(id),
+                Err(e) => futures_util::future::ready(Err(e)).boxed(),
+            }
+        } else {
+            async move { inner.request(id).await }.boxed()
+        });
         let direct = self.direct.clone();
         let reads = self.reads.clone();
         let cache = self.cache.clone();
@@ -665,7 +683,6 @@ impl SegmentSource for FileSegments {
                     .record_crc(registration.read_owner(), bytes.len());
                 segment_checksum::verify_segment(bytes.as_slice(), expected)
             };
-            let attempts = AtomicUsize::new(0);
             let key = CacheKey::Segment {
                 object: &cache.object,
                 segment: id,
@@ -681,12 +698,11 @@ impl SegmentSource for FileSegments {
                 },
                 &reads,
                 |deadline| {
-                    let attempts = &attempts;
+                    let first = first.take();
                     let direct = &direct;
-                    let inner = &inner;
                     async move {
-                        let buffer = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                            inner.request(id).await
+                        let buffer = if let Some(request) = first {
+                            request.await
                         } else {
                             // Vortex shares only an in-progress future. Bypass it on retry
                             // so an overlapping request cannot supply the first bad bytes.
