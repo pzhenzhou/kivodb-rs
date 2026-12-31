@@ -7,7 +7,7 @@ use tokio::task;
 
 use super::super::checkpoint_state::CheckpointState;
 use super::super::table_core::{Table, compaction_work, mark_service_failed};
-use super::{finish_check, update};
+use super::{Outcome, finish_check, update};
 use crate::checkpoint::compaction::AttemptStage;
 use crate::domain::error::EngineError;
 use crate::write::failed;
@@ -26,7 +26,7 @@ pub(in crate::write) fn preempt_compaction(table: &Table) -> Result<bool, Engine
             .checkpoint_priority(c, pressure, bytes, rows, cfg))
 }
 
-pub(super) fn complete_check(table: &Table, result: Result<(), EngineError>) {
+pub(super) fn complete_check(table: &Table, result: Result<Outcome, EngineError>) {
     if finish_check(table, result.as_ref().err()).is_err() {
         mark_service_failed(&table.service);
     }
@@ -38,7 +38,7 @@ pub(super) fn complete_check(table: &Table, result: Result<(), EngineError>) {
         mark_service_failed(&table.service);
         return;
     };
-    state.finish_check(result);
+    state.finish_selection(result);
 }
 
 pub(super) async fn turn(
@@ -60,7 +60,7 @@ pub(super) async fn turn(
     match preempt_compaction(table) {
         Ok(false) => {}
         result => {
-            complete_check(table, result.map(|_| ()));
+            complete_check(table, result.map(|_| Outcome::Deferred));
             table.service.maintenance_lane.request(table);
             return;
         }

@@ -19,7 +19,48 @@ use crate::format::page::{arrays, values};
 use crate::format::zonemap::codec;
 use crate::format::{FormatError, ObjectRef};
 
-pub(crate) const RECOVERY_BYTES: u64 = 775_926_618;
+/// Bound the active delta chain between snapshots, independent of snapshot size.
+pub(in crate::directory) const MAX_REPLAY_BYTES: u64 = 775_926_618;
+
+/// Estimate the next index from observed identities. Encoding checks actual sizes.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexBudget {
+    pub caps: ArtifactCaps,
+    pub object_bytes: usize,
+    /// Upper bound on distinct Base files addressed by surviving PKs.
+    pub live_files: usize,
+}
+
+impl IndexBudget {
+    pub(super) fn needs_compaction(
+        self,
+        files: &Files,
+        shards: usize,
+        lower_bytes: usize,
+    ) -> Result<bool, EngineError> {
+        use crate::format::{IpcBounds, PageShape};
+
+        let count = files.len();
+        let dead = count.saturating_sub(self.live_files);
+        if dead == 0 {
+            return Ok(false);
+        }
+        let shape = PageShape {
+            rows: (count + shards) as u64,
+            key_bytes: files.max_cluster_min_bytes().max(lower_bytes) as u64,
+            object_bytes: self.object_bytes as u64,
+            file_keys: 0,
+            selection_items: 0,
+        };
+        let schema = snapshot_schema(HashMap::new());
+        let bound = IpcBounds::for_schema(&schema, shape).map_err(ipc_error)?;
+        // Spend the headroom on renumbering only for substantial reclamation.
+        // At the hard limit even a single retired ID can make the index fit.
+        let caps = self.caps;
+        Ok(!bound.fits(caps.encoded, caps.decoded)
+            || (dead >= count / 4 && !bound.fits(caps.encoded / 4 * 3, caps.decoded / 4 * 3)))
+    }
+}
 
 /// Only object descriptors occur in the JSON manifest. Keys and locations are IPC.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -49,6 +90,14 @@ impl Remote {
             .chain(self.shards.iter().map(|shard| &shard.object))
     }
 
+    /// A snapshot already incorporates its covered delta.
+    pub(in crate::directory) fn replay_bytes(&self) -> u64 {
+        self.deltas
+            .iter()
+            .fold(0, |bytes, object| bytes.saturating_add(object.length()))
+    }
+
+    /// Total cold download, including locally reusable shards.
     pub fn recovery_bytes(&self) -> u64 {
         self.snapshot
             .iter()

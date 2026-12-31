@@ -1342,6 +1342,8 @@ async fn m9_shared_patch_objects_preserve_field_slots_across_checkpoints() {
 
 #[path = "mixed_pack_tests.rs"]
 mod mixed;
+#[path = "protocol_closure.rs"]
+mod protocol_closure;
 
 fn path_update(keys: &[i64], path: &[&str], values: Option<&[&str]>) -> crate::api::UpdatePaths {
     use crate::api::PathEdit;

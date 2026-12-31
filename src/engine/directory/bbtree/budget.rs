@@ -76,6 +76,8 @@ impl State {
 /// One service-wide context, shared by all histories. Old pins retain charges.
 /// mmap pages are OS page cache and do not count toward the layer budget.
 pub struct ExactResources {
+    #[cfg(test)]
+    pub(crate) replay_limit: std::sync::OnceLock<u64>,
     pub(super) shard_limit: u64,
     pub(super) config: ExactConfig,
     #[cfg(test)]
@@ -86,6 +88,14 @@ pub struct ExactResources {
 }
 impl ExactResources {
     const TARGET_BYTES: u64 = 24 << 20;
+
+    pub(in crate::directory) fn replay_limit(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(&limit) = self.replay_limit.get() {
+            return limit;
+        }
+        super::persist::MAX_REPLAY_BYTES
+    }
 
     #[cfg(test)]
     pub(super) fn build_shard(
@@ -169,6 +179,8 @@ impl ExactResources {
         let disk = Arc::new(Ledger::default());
         let local_files = LocalFiles::new(disk.clone(), config.local_bytes);
         Ok(Arc::new(Self {
+            #[cfg(test)]
+            replay_limit: std::sync::OnceLock::new(),
             shard_limit,
             config,
             #[cfg(test)]

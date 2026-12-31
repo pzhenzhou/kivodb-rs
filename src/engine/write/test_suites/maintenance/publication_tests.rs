@@ -80,6 +80,7 @@ pub(crate) struct Memory {
     pub(super) reads: Mutex<Vec<ObjectKey>>,
     pub(crate) ranges: Mutex<RangeReads>,
     pub(super) mode: std::sync::atomic::AtomicU8,
+    pub(super) hide_publication: AtomicBool,
     pub(super) upload_failure: Mutex<Option<ObjectError>>,
     // Transient failures remaining and bytes observed at the object store.
     pub(super) manifest_fault: Mutex<Option<(usize, u64)>>,
@@ -103,6 +104,16 @@ impl UploadHold {
     }
 }
 impl Memory {
+    fn current_mode(&self, key: &ObjectKey) -> u8 {
+        // A concurrent GC graph commit has its own CURRENT and must stay visible.
+        if self.hide_publication.load(Ordering::Acquire)
+            && key.as_str().starts_with("rust-v1/tables/")
+        {
+            return 1;
+        }
+        self.mode.load(Ordering::Acquire)
+    }
+
     fn write(
         &self,
         key: ObjectKey,
@@ -200,7 +211,7 @@ impl MetadataObjects for Memory {
             return Err(ObjectError::Transient("confirmation unavailable".into()));
         }
         if target.key().as_str().ends_with("CURRENT.json") {
-            match self.mode.load(Ordering::Acquire) {
+            match self.current_mode(target.key()) {
                 1 => return Err(ObjectError::Transient("hidden CURRENT".into())),
                 2 | 3 => return Ok(self.previous.lock().unwrap().clone().unwrap()),
                 _ => {}
@@ -264,7 +275,7 @@ impl MetadataObjects for Memory {
                 .lock()
                 .unwrap()
                 .push((bytes.clone(), condition.clone()));
-            match self.mode.load(Ordering::Acquire) {
+            match self.current_mode(&key) {
                 1 | 3 => {
                     self.write(key, bytes, condition)?;
                     return Err(ObjectError::OutcomeUnknown("response lost".into()));

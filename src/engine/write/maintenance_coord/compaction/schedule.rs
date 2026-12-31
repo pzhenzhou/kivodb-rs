@@ -5,12 +5,13 @@ use std::sync::atomic::Ordering;
 use super::super::checkpoint_state::PendingCheckpointBuild;
 use super::super::compaction_state::{BeginCheck, Outcome, Queued};
 use super::super::table_core::{
-    ServiceCore, Table, check_available, check_compaction_enabled, compaction_work,
+    Gate, ServiceCore, Table, check_available, check_compaction_enabled, compaction_work,
     mark_service_failed,
 };
 use super::work::{complete_check, preempt_compaction, turn};
 use crate::checkpoint;
-use crate::common::identity::CommitPoint;
+use crate::common::identity::{CommitPoint, ManifestGeneration};
+use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::write::failed;
 
@@ -30,30 +31,15 @@ pub(in crate::write) fn request(
         });
     }
     let gate = table.gate.lock().map_err(|_| failed())?;
-    check_available(table, &gate)?;
-    if table.index_stopped.load(Ordering::Acquire) {
-        return Err(EngineError::Closed);
-    }
-    let (target, snapshot) = {
-        let publication = table.publication.lock().map_err(|_| failed())?;
-        let view = &publication.index.view;
-        if view.history_format().is_none() || view.checkpoint_csn() == 0 {
-            return Err(EngineError::Unsupported {
-                operation: "compaction requires analytics base",
-            });
-        }
-        (
-            CommitPoint {
-                history: view.identity().clone(),
-                csn: view.checkpoint_csn(),
-            },
-            view.directories().cloned(),
-        )
-    };
+    let (target, snapshot) = head(table, &gate)?;
     let work = compaction_work(table)?;
-    let observer = match work.lock().map_err(|_| failed())?.begin_check(target)? {
+    let (observer, joined) = match work
+        .lock()
+        .map_err(|_| failed())?
+        .begin_check(target, request == Request::Automatic)?
+    {
         BeginCheck::Existing(observer) => return Ok(observer),
-        BeginCheck::Started(observer) => observer,
+        BeginCheck::Started(observer, joined) => (observer, joined),
     };
     let eligible_since = table
         .maintenance
@@ -68,9 +54,26 @@ pub(in crate::write) fn request(
         .clone()
         .spawn(async move {
             let child = owner.clone();
-            if let Err(error) =
-                tokio::spawn(check_and_queue(child, snapshot, eligible_since, request)).await
-            {
+            let task = tokio::spawn(async move {
+                let generation = snapshot.generation;
+                check_and_queue(child.clone(), snapshot, eligible_since, request).await;
+                if let Some(joined) = joined
+                    && let Ok(result) = joined.await
+                {
+                    match resolve_join(&child, generation, result) {
+                        Ok(Some(head)) => {
+                            check_and_queue(child, head, eligible_since, Request::Explicit).await
+                        }
+                        Ok(None) => {}
+                        // The automatic check already settled its reservation.
+                        Err(error) => match work.lock() {
+                            Ok(mut state) => state.finish_check(Err(error)),
+                            Err(_) => mark_service_failed(&child.service),
+                        },
+                    }
+                }
+            });
+            if let Err(error) = task.await {
                 mark_service_failed(&owner.service);
                 complete_check(&owner, Err(checkpoint::worker_error(error)));
             }
@@ -78,9 +81,56 @@ pub(in crate::write) fn request(
     Ok(observer)
 }
 
+fn head(table: &Table, gate: &Gate) -> Result<(CommitPoint, Arc<DirectorySnapshot>), EngineError> {
+    check_available(table, gate)?;
+    if table.index_stopped.load(Ordering::Acquire) {
+        return Err(EngineError::Closed);
+    }
+    let publication = table.publication.lock().map_err(|_| failed())?;
+    let view = &publication.index.view;
+    if view.history_format().is_none() || view.checkpoint_csn() == 0 {
+        return Err(EngineError::Unsupported {
+            operation: "compaction requires analytics base",
+        });
+    }
+    let snapshot = view
+        .directories()
+        .cloned()
+        .ok_or(EngineError::Unsupported {
+            operation: "analytics compaction readers",
+        })?;
+    Ok((
+        CommitPoint {
+            history: view.identity().clone(),
+            csn: view.checkpoint_csn(),
+        },
+        snapshot,
+    ))
+}
+
+fn resolve_join(
+    table: &Table,
+    generation: ManifestGeneration,
+    result: Result<Outcome, EngineError>,
+) -> Result<Option<Arc<DirectorySnapshot>>, EngineError> {
+    let gate = table.gate.lock().map_err(|_| failed())?;
+    check_compaction_enabled(table)?;
+    let (target, snapshot) = head(table, &gate)?;
+    let work = compaction_work(table)?;
+    let mut state = work.lock().map_err(|_| failed())?;
+    // A same-head empty search is conclusive. Preserve an incomplete
+    // search's cursor too. An explicit search uses a different cursor key.
+    if snapshot.generation == generation && !matches!(result, Ok(Outcome::Deferred)) {
+        state.finish_check(result.map(|_| ()));
+        return Ok(None);
+    }
+    state.resume_check(target);
+    Ok(Some(snapshot))
+}
+
 async fn check_and_queue(
     table: Arc<Table>,
-    snapshot: Option<Arc<crate::directory::DirectorySnapshot>>,
+    snapshot: Arc<DirectorySnapshot>,
     eligible_since: std::time::Instant,
     request: Request,
 ) {
@@ -97,17 +147,17 @@ async fn check_and_queue(
         match preempt_compaction(&table) {
             Ok(false) => {}
             result => {
-                complete_check(&table, result.map(|_| ()));
+                complete_check(&table, result.map(|_| Outcome::Deferred));
                 table.service.maintenance_lane.request(&table);
                 return;
             }
         }
     }
-    let selected = match (snapshot, readers) {
-        (Some(snapshot), Some(readers)) => {
+    let selected = match readers {
+        Some(readers) => {
             super::choose_job(&table, snapshot, &readers, request == Request::Automatic).await
         }
-        _ => Err(EngineError::Unsupported {
+        None => Err(EngineError::Unsupported {
             operation: "analytics compaction readers",
         }),
     };
@@ -153,8 +203,9 @@ async fn check_and_queue(
             {
                 maintenance.serviced();
             }
-            complete_check(&table, Ok(()));
-            if matches!(outcome, Outcome::Incomplete) && request == Request::Automatic {
+            let incomplete = matches!(outcome, Outcome::Incomplete);
+            complete_check(&table, Ok(outcome));
+            if incomplete && request == Request::Automatic {
                 table.service.maintenance_lane.request(&table);
             }
         }
@@ -197,7 +248,7 @@ async fn dispatch(service: Arc<ServiceCore>) {
         match preempt_compaction(&job.table) {
             Ok(false) => {}
             result => {
-                complete_check(&job.table, result.map(|_| ()));
+                complete_check(&job.table, result.map(|_| Outcome::Deferred));
                 service.maintenance_lane.request(&job.table);
                 continue;
             }
@@ -209,7 +260,7 @@ async fn dispatch(service: Arc<ServiceCore>) {
         let input = match capture(&job.table) {
             Ok(Some(input)) => input,
             Ok(None) => {
-                complete_check(&job.table, Ok(()));
+                complete_check(&job.table, Ok(Outcome::Deferred));
                 service.maintenance_lane.request(&job.table);
                 continue;
             }

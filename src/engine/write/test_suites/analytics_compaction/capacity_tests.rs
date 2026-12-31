@@ -6,6 +6,7 @@ use super::{FilesFixture, batch, fixture_files, setup};
 use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::domain::error::EngineError;
+use crate::write::compaction::{self, Request};
 
 /// The compaction writer caps every object at `compaction.target_bytes`,
 /// including index packs and control metadata, whose bounds are the format
@@ -69,6 +70,18 @@ fn snapshot_artifacts(table: &super::super::WriteTable) -> u64 {
 /// admitted only when the first job settled at its actual bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_io_window_settles_actual_bytes() {
+    io_window_jobs(Request::Explicit).await;
+}
+
+// On the current-thread executor both requests join before selection starts.
+#[tokio::test]
+async fn explicit_compaction_joins_recent_automatic_overlap() {
+    io_window_jobs(Request::Automatic).await;
+}
+
+async fn io_window_jobs(second_check: Request) {
+    use crate::write::lanes::MaintenanceHost;
+
     let directory = tempfile::tempdir().unwrap();
     let mut config = super::super::publication_tests::packing_config(&directory);
     config.compaction.enabled = true;
@@ -81,9 +94,12 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
     config.compaction.io_budget_bytes_per_window = reservation * 3 / 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (service, table, _memory, reader) = setup(&config).await;
+    if second_check == Request::Automatic {
+        crate::write::tests::until(|| table.inner.try_claim_maintenance()).await;
+        table.inner.begin_maintenance_turn();
+    }
     for job in 0..2i64 {
-        // Keep automatic compaction out of fixture construction. Release the
-        // work permit before the job that exercises the real I/O budget.
+        // The worker permit blocks dispatch, but selection can still run.
         let fixture = service
             .compaction_space
             .clone()
@@ -111,7 +127,19 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
                 .unwrap();
         }
         drop(fixture);
+        let automatic = if job == 1 && second_check == Request::Automatic {
+            check_recent_overlap(&table, &config);
+            Some(compaction::request(&table.inner, Request::Automatic).unwrap())
+        } else {
+            None
+        };
         let ready = table.request_compaction().unwrap().wait().await.unwrap();
+        if let Some(automatic) = automatic {
+            assert_eq!(
+                automatic.wait().await.unwrap().publication,
+                ready.publication
+            );
+        }
         assert!(ready.compaction.is_some(), "job {job} must build");
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -121,7 +149,53 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
             "job {job}: window {window} holds a reservation"
         );
     }
+    if second_check == Request::Automatic {
+        table.inner.release_maintenance();
+    }
     table.close().await.unwrap();
+}
+
+fn check_recent_overlap(
+    table: &super::super::WriteTable,
+    config: &crate::common::config::KivoConfig,
+) {
+    use crate::checkpoint::compaction::select;
+    use crate::directory::checkpoint::RelocationCost;
+
+    let view = table.read_view().unwrap();
+    let head = view.directories().unwrap();
+    let catalog = compaction::lock(&table.inner)
+        .unwrap()
+        .active_catalog()
+        .unwrap();
+    assert_eq!(head.generation, catalog.generation.0);
+    let used = table.maintenance_sample().compaction.io_window_bytes;
+    let remaining = config.compaction.io_budget_bytes_per_window - used;
+    let choose = |automatic| {
+        let limits = select::Limits {
+            automatic,
+            io: Some((remaining, config.analytics_write.retry_attempts)),
+            exact: RelocationCost::capture(head, false),
+            canonical_target: config.compaction_canonical_target(),
+            ..select::test_limits(&config.compaction, false)
+        };
+        select::choose_for_rewrite(
+            &catalog,
+            limits,
+            config.compaction.fan_in,
+            false,
+            u64::MAX,
+            table.inner.service.pressure.last_write().unwrap()
+                + config.checkpoint.retry_round_timeout,
+            |_| false,
+        )
+        .unwrap()
+    };
+    let selected = choose(true);
+    let candidate = choose(false).candidate.unwrap();
+    let charge = candidate.reservation(&config.compaction, config.analytics_write.retry_attempts);
+    assert!(charge <= remaining);
+    assert!(selected.deferred && selected.candidate.is_none());
 }
 
 // The current-thread executor cannot start the automatic check between the
@@ -137,7 +211,6 @@ async fn m9_explicit_no_benefit_and_close() {
 }
 
 async fn joined_check(eligible: bool) {
-    use crate::write::compaction::{self, Request};
     use crate::write::lanes::MaintenanceHost;
 
     let directory = tempfile::tempdir().unwrap();
@@ -436,6 +509,68 @@ async fn advance_during_build(patch: bool, two_outputs: bool) {
         table.inner.release_maintenance();
         table.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn automatic_selection_queues_while_another_table_holds_build_workspace() {
+    use crate::write::lanes::MaintenanceHost;
+    use crate::write::table_core::reserve_compaction_workspace;
+    use crate::write::{WriteTable, tests};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::super::publication_tests::packing_config(&directory);
+    config.compaction.enabled = true;
+    config.compaction.workers = 1;
+    config.compaction.fan_in = 2;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (service, table, _memory, reader) = setup(&config).await;
+    for values in [vec![1, 2], vec![3, 4]] {
+        super::compaction_flush_values(&table, values).await;
+    }
+    tests::until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(LiveFiles {
+                reader: reader.clone(),
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+
+    // Hold both resources of a build on the same service until selection settles.
+    let builder = WriteTable::prepared(tests::definition("builder"), service.clone());
+    let slot = service
+        .compaction_space
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let workspace = reserve_compaction_workspace(&builder.inner).unwrap();
+    let ticket = compaction::request(&table.inner, Request::Automatic).unwrap();
+    let queued = || service.compaction_queue.lock().unwrap().ready_count() == 1;
+    tests::until(|| queued() || ticket.completion.borrow().is_some()).await;
+    let sample = table.maintenance_sample().compaction;
+    let rejected = sample.lifecycle.terminal_rejections().collect::<Vec<_>>();
+    assert!(
+        queued(),
+        "selection failed before dispatch: {:?}, rejections={rejected:?}",
+        sample.failure
+    );
+    assert!(rejected.is_empty());
+    assert_eq!(sample.checks, 1);
+    assert_eq!(sample.lifecycle.builds, 0);
+    assert_eq!(sample.lifecycle.workspace_budget, 0);
+    drop(workspace);
+    drop(slot);
+    assert!(ticket.wait().await.unwrap().compaction.is_some());
+    assert_eq!(table.maintenance_sample().compaction.lifecycle.builds, 1);
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    table.inner.release_maintenance();
+    table.close().await.unwrap();
+    builder.close().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

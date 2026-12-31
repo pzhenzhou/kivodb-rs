@@ -149,6 +149,10 @@ impl Shard {
         Arc::downgrade(&self.mapping)
     }
 
+    pub(super) fn lower_bound(&self) -> &[u8] {
+        &self.lower
+    }
+
     pub(super) fn bytes(&self) -> &[u8] {
         &self.mapping
     }

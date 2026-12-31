@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ANALYTICS_DATA_MAX_BYTES, ConfigError, sections};
+use super::{ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, ConfigError, sections};
 
 /// Compaction admission uses these limits to bound each rewrite job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,6 +164,27 @@ impl Default for GcConfig {
     }
 }
 impl GcConfig {
+    /// One scan quarter holds the object and another holds its decoded graph.
+    pub(crate) fn graph_ipc(&self) -> ArtifactCaps {
+        let budget = self.scan_bytes / 4;
+        ArtifactCaps {
+            encoded: budget.min(self.persistence.pack_read_bytes),
+            decoded: budget,
+        }
+    }
+
+    /// Only IPC objects whose children GC traverses need this additional bound.
+    pub(crate) fn graph_write_caps(&self, caps: ArtifactCaps) -> ArtifactCaps {
+        if !self.enabled {
+            return caps;
+        }
+        let scan = self.graph_ipc();
+        ArtifactCaps {
+            encoded: caps.encoded.min(scan.encoded),
+            decoded: caps.decoded.min(scan.decoded),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), config::ConfigError> {
         self.persistence.validate()?;
         sections::validate_duration(self.interval, false, "gc.interval")?;

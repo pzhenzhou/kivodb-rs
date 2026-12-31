@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::catalog::{Catalog, Entry, Generation};
-use super::fanout::{self, Segment};
+use super::catalog::{Accounting, Catalog, Entry, Generation};
+use super::fanout::{self, Bounds, Segment};
 use super::plan::{self, Candidate, Evaluation, PlanIdentity, Reason, Rejection, Rejections};
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
@@ -60,6 +60,7 @@ fn cost(
 #[derive(Clone, Copy)]
 pub(crate) struct Limits<'a> {
     pub config: &'a CompactionConfig,
+    pub accounting: Option<&'a Accounting>,
     pub resume: Option<Cursor>,
     pub automatic: bool,
     pub windows: usize,
@@ -73,6 +74,7 @@ pub(crate) struct Limits<'a> {
 #[cfg(test)]
 pub(crate) fn test_limits(config: &CompactionConfig, quiet: bool) -> Limits<'_> {
     Limits {
+        accounting: None,
         resume: None,
         io: None,
         automatic: false,
@@ -223,14 +225,15 @@ fn evaluate_set(
     } else {
         config.target_rows
     };
-    let estimated = match plan::estimate(&inputs, &cuts, config, rows_per_output) {
-        Ok(outputs) => outputs,
-        Err(EngineError::ResourceExhausted { .. }) => return rejected(Rejection::OutputCapacity),
-        Err(error) => return Err(error),
-    };
-    if estimated.len() > limit {
-        return rejected(Rejection::MoreOutputs);
-    }
+    let estimated =
+        match plan::estimate_for_selection(&inputs, &cuts, config, rows_per_output, limit) {
+            Ok(Some(outputs)) => outputs,
+            Ok(None) => return rejected(Rejection::MoreOutputs),
+            Err(EngineError::ResourceExhausted { .. }) => {
+                return rejected(Rejection::OutputCapacity);
+            }
+            Err(error) => return Err(error),
+        };
     let gain = if reason == Reason::SmallFiles {
         1.0 - estimated.len() as f64 / inputs.len() as f64
     } else {
@@ -352,6 +355,33 @@ impl Selection {
     }
 }
 
+// The catalog scan, fanout events, segments, witnesses and neighborhoods
+// coexist for at most the best and current windows. The search does not
+// retain one plan per examined boundary.
+fn scratch_bytes(catalog: &Catalog, config: &CompactionConfig) -> u64 {
+    let mut bytes = 0u64;
+    let mut longest = 0;
+    for file in catalog.entries.values() {
+        let (min, max) = file.bounds();
+        longest = longest.max(min.len()).max(max.len());
+        let endpoints = (min.len() as u64).saturating_add(max.len() as u64);
+        bytes = bytes
+            .saturating_add(1024)
+            .saturating_add(32u64.saturating_mul(endpoints));
+        if bytes > config.memory_bytes {
+            return bytes;
+        }
+    }
+    if bytes == 0 {
+        return 0;
+    }
+    // Both windows can repeat the longest endpoint in every projected
+    // output. Allow two endpoints and spare vector capacity per output.
+    let outputs = config.max_output_files.min(config.max_inputs + 1);
+    let per_output = (longest as u64).saturating_add(size_of::<Bounds>() as u64);
+    bytes.saturating_add(per_output.saturating_mul(4 * outputs as u64))
+}
+
 pub(crate) fn choose_for_rewrite(
     catalog: &Catalog,
     limits: Limits<'_>,
@@ -401,16 +431,14 @@ pub(crate) fn choose_for_rewrite(
         capacity_conflict: cursor.blocked,
         deferred: cursor.deferred,
     };
-    // Bound all resident scratch, including cloned endpoint keys and candidate neighborhoods.
-    let mut scratch = 0u64;
-    for file in catalog.entries.values() {
-        scratch = scratch
-            .saturating_add(1024 + 32 * (file.bounds().0.len() + file.bounds().1.len()) as u64);
-        if scratch > config.memory_bytes {
-            result.capacity_conflict = true;
-            return Ok(result);
-        }
+    let scratch = scratch_bytes(catalog, config);
+    if scratch > config.memory_bytes {
+        result.capacity_conflict = true;
+        return Ok(result);
     }
+    // Selection can run while all build slots are occupied. The winner
+    // carries this lease until the caller resizes it to the retained plan.
+    let allocation = limits.accounting.map(|a| a.reserve(scratch)).transpose()?;
     let files: Vec<_> = catalog.entries.values().cloned().collect();
     let live: Vec<_> = files.iter().filter(|f| f.live() > 0).cloned().collect();
     let mut warnings = Vec::new();
@@ -435,12 +463,13 @@ pub(crate) fn choose_for_rewrite(
                 &[],
                 &mut result.canonical_rejections,
             )? {
-                Evaluation::Candidate(plan) if !excluded(&plan) => {
+                Evaluation::Candidate(mut plan) if !excluded(&plan) => {
                     if !result.fits_window(&plan, limits) {
                         cursor.deferred = result.deferred;
                         cursor.blocked = result.capacity_conflict;
                         continue;
                     }
+                    plan.allocation = allocation;
                     result.candidate = Some(plan);
                     return Ok(result);
                 }
@@ -607,6 +636,9 @@ pub(crate) fn choose_for_rewrite(
         }) {
             best = Some(candidate);
         }
+    }
+    if let Some(plan) = &mut best {
+        plan.allocation = allocation;
     }
     result.candidate = best;
     Ok(result)

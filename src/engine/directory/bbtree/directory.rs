@@ -95,6 +95,7 @@ impl BbtreeDirectory {
             &[],
             &view.directory,
             &view.resources,
+            None,
             || {
                 let mut files = view.files.clone();
                 Ok(entries
@@ -433,6 +434,7 @@ impl BbtreeDirectory {
             &self.shards,
             &self.directory,
             &self.resources,
+            None,
             || Ok(self.merged_layers().map(|(k, v)| Ok((Cow::Borrowed(k), v)))),
             before_write,
         )?;
@@ -481,6 +483,7 @@ impl BbtreeDirectory {
             &self.shards,
             &self.directory,
             &self.resources,
+            None,
             || {
                 let mut merged = Merge::new(
                     self.merged_layers().map(|(k, v)| (Cow::Borrowed(k), v)),
@@ -512,6 +515,7 @@ impl BbtreeDirectory {
         &self,
         generation: Generation,
         mutations: &crate::directory::change_run::PkChangeRun,
+        mut index: persist::IndexBudget,
     ) -> Result<LocalRewrite, EngineError> {
         if self.generation.0.checked_add(1) != Some(generation.0) {
             return Err(EngineError::Conflict {
@@ -523,12 +527,17 @@ impl BbtreeDirectory {
             let mutation = item?;
             let _ = files.encode(mutation.value.as_ref())?;
         }
+        for object in self.remote.references() {
+            index.object_bytes = index.object_bytes.max(object.object_bytes());
+        }
+        let source = files.clone();
         let (shards, counts) = rewrite_shards(
             &self.shards,
             &self.directory,
             &self.resources,
+            Some((&mut files, index)),
             || {
-                let mut encoder = files.clone();
+                let mut encoder = source.clone();
                 let mut stream = mutations.iter()?;
                 let mut base = self
                     .merged_layers()
@@ -682,8 +691,8 @@ impl BbtreeDirectory {
         Ok(())
     }
 
-    pub(in crate::directory) fn recovery_bytes(&self) -> u64 {
-        self.remote.recovery_bytes()
+    pub(in crate::directory) fn replay_limit(&self) -> u64 {
+        self.resources.replay_limit()
     }
 
     pub(in crate::directory) fn snapshot_children(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {

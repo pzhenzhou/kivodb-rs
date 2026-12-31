@@ -133,10 +133,10 @@ pub(crate) fn children(
         Bytes::copy_from_slice(bytes),
         expected,
         caps,
-        if kind == "analytics-deletions/1" {
-            1 << 24
-        } else {
-            65536
+        match kind {
+            "analytics-pk-index/1" => crate::format::exact::MAX_PK_IPC_ROWS,
+            "analytics-deletions/1" => 1 << 24,
+            _ => 65536,
         },
     )
     .map_err(crate::format::format_error)?;

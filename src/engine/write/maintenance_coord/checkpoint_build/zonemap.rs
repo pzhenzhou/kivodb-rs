@@ -113,6 +113,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 }
             }
         }
+        let caps = self.table()?.service.config.gc.graph_write_caps(caps);
         let mut shards = Vec::new();
         let mut issued = Vec::new();
         let mut pending = updates;

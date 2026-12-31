@@ -56,7 +56,9 @@ async fn rows(w: &WriteTable, predicate: &str) -> Vec<(i64, i64, Option<String>)
     }
     rows
 }
-async fn events(db: &Database<Memory>) -> crate::common::identity::TableHistory {
+async fn events<O: crate::object_store::MetadataObjects>(
+    db: &Database<O>,
+) -> crate::common::identity::TableHistory {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({
             "name": "events",
             "columns": {"tenant": {"type": "int64"}, "id": {"type": "int64"}, "rank": {"type": "int64"}},

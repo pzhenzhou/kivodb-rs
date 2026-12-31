@@ -27,19 +27,41 @@ impl<S: DataObjects + 'static> Ready<S> {
         changes: crate::directory::change_run::PkChangeRun,
         retired: &mut RetirementCandidates,
     ) -> Result<crate::directory::checkpoint::Completed, EngineError> {
+        let table = self.table()?;
+        let limits = table.service.config.exact_limits();
+        let caps = limits.write_ipc;
+        // Sample the file roots without materializing Base descriptors. The
+        // rollover planner also observes the complete remote PK history.
+        let (files, object_bytes) = previous.files.as_ref().map_or((0, 0), |files| {
+            (
+                files.directory.len(),
+                files
+                    .index
+                    .object_bytes()
+                    .max(files.deletions.object_bytes()),
+            )
+        });
+        let retained = files
+            .checked_sub(self.removed.len())
+            .ok_or_else(|| checkpoint::corrupt("removed Base file count"))?;
+        let index = crate::directory::bbtree::persist::IndexBudget {
+            caps: table.service.config.gc.graph_write_caps(caps),
+            object_bytes: object_bytes.max(
+                self.key(&format!("pk-shard-{}", usize::MAX))?
+                    .as_str()
+                    .len(),
+            ),
+            live_files: retained + state.data.files.len(),
+        };
         let build = crate::directory::checkpoint::Build::capture_run(
             previous,
             changes,
             self.exact_directory.clone(),
             self.exact_resources.clone(),
+            index,
         )?;
         let generation = Generation(previous.generation + 1);
-        let limits = self.table()?.service.config.exact_limits();
-        let caps = limits.write_ipc;
-        let table_ref = self.table().ok();
-        let prepare_timer = table_ref
-            .as_ref()
-            .map(|table| ElapsedMicros::start(&table.checkpoint_timings.exact_prepare_us));
+        let prepare_timer = ElapsedMicros::start(&table.checkpoint_timings.exact_prepare_us);
         let permit = self
             .exact_work
             .clone()
@@ -47,7 +69,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             .await
             .map_err(|_| EngineError::Closed)?;
         let cached = state.exact.clone();
-        let requested = crate::write::table_core::exact_rewrite_requested(self.table()?.as_ref())?;
+        let requested = crate::write::table_core::exact_rewrite_requested(&table)?;
+        let remaining = retired.limit.saturating_sub(retired.encoded);
         // Protect one ordinary bounded L0 layer, in addition to the tier rebuild allowance.
         let reserve = if self.mapping.is_some() {
             crate::common::config::EXACT_MIN_MEMORY_BYTES
@@ -65,9 +88,23 @@ impl<S: DataObjects + 'static> Ready<S> {
             .take();
         let prepared = crate::resources::pressure::blocking(move || {
             let _permit = permit;
+            let remote = build.metadata();
+            // Reserve one share for history, one for retirement identities and
+            // one for the other roots. Include a sample of the next delta.
+            let mut history = super::SerializedLength(0);
+            serde_json::to_writer(
+                &mut history,
+                &(
+                    &remote.deltas,
+                    &remote.carried_generations,
+                    remote.deltas.last(),
+                ),
+            )
+            .map_err(checkpoint::corrupt)?;
+            let rollover = !remote.deltas.is_empty() && history.0 >= remaining / 3;
             build.prepare(
                 cached,
-                requested,
+                requested || rollover,
                 checkpoint,
                 caps,
                 reserve,
@@ -120,8 +157,21 @@ impl<S: DataObjects + 'static> Ready<S> {
             result => result?,
         };
         let (candidate, bytes) = prepared;
+        let deadline = state
+            .deadline
+            .ok_or_else(|| checkpoint::corrupt("exact deadline"))?;
         if candidate.requires_snapshot() {
             check_new_shards(&candidate, limits.shard)?;
+            // Authentication of the old index proves that reused children were
+            // reachable from the captured input root before construction began.
+            if let Some(index) = &base_snapshot(previous)? {
+                let identity = references::identity(index)?;
+                let bytes = self
+                    .writer
+                    .read_metadata_before(identity.clone(), caps.encoded as usize, deadline)
+                    .await?;
+                self.output.borrowed_metadata(identity, &bytes, caps)?;
+            }
         }
         state.exact = Some(candidate.clone());
         let encoded = encoded_caps(bytes.len());
@@ -130,9 +180,6 @@ impl<S: DataObjects + 'static> Ready<S> {
         } else {
             BTreeMap::new()
         };
-        let deadline = state
-            .deadline
-            .ok_or_else(|| checkpoint::corrupt("exact deadline"))?;
         let delta_name = format!("pk-delta-{}", generation.0);
         let delta = self.object(state, &delta_name, ObjectKind::PkDelta, bytes, encoded);
         // One patch ticket beside the parent-bound PK ticket. Join both on
@@ -161,22 +208,6 @@ impl<S: DataObjects + 'static> Ready<S> {
         let delta = delta?;
         let mut directory = (*candidate).clone();
         if directory.requires_snapshot() {
-            // Authentication of the old index proves that reused children were
-            // reachable from the captured input root before construction began.
-            if let Some(index) = &base_snapshot(previous)? {
-                let identity = references::identity(index)?;
-                let bytes = self
-                    .writer
-                    .read_metadata_before(
-                        identity.clone(),
-                        caps.encoded as usize,
-                        state
-                            .deadline
-                            .ok_or_else(|| checkpoint::corrupt("PK publication deadline"))?,
-                    )
-                    .await?;
-                self.output.borrowed_metadata(identity, &bytes, caps)?;
-            }
             let objects = {
                 let table_ref = self.table().ok();
                 let _timer = table_ref.as_ref().map(|table| {
@@ -193,7 +224,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .acquire_owned()
                 .await
                 .map_err(|_| EngineError::Closed)?;
-            let bytes = snapshot.snapshot_bytes(checkpoint, caps);
+            let bytes = snapshot.snapshot_bytes(checkpoint, index.caps);
             drop(permit);
             let bytes = bytes?;
             let encoded = encoded_caps(bytes.len());

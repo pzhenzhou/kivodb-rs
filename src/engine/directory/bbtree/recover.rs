@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::task;
 
 use super::local::Installed;
-use super::persist::{self, Remote};
+use super::persist::Remote;
 use super::{BbtreeDirectory, ExactResources, decode};
 use crate::common::config::ArtifactCaps;
 use crate::common::identity::TableHistory;
@@ -89,9 +89,9 @@ impl Request {
             }
         }
         failure::bound(
-            "PK recovery download",
-            self.remote.recovery_bytes(),
-            persist::RECOVERY_BYTES,
+            "PK delta replay",
+            self.remote.replay_bytes(),
+            self.resources.replay_limit(),
         )?;
         let directory = self.directory.clone();
         let identity = self.identity.clone();
@@ -116,16 +116,15 @@ impl Request {
                     source.reserve(bytes)
                 })?
             };
-            let total =
-                snapshot
-                    .shards
-                    .iter()
-                    .try_fold(self.remote.recovery_bytes(), |bytes, shard| {
-                        bytes
-                            .checked_add(shard.object.length())
-                            .ok_or_else(|| failure::corrupt("PK recovery bytes overflow"))
-                    })?;
-            failure::bound("PK recovery download", total, persist::RECOVERY_BYTES)?;
+            // Reject overflowing object lengths even when the shard is already local.
+            snapshot
+                .shards
+                .iter()
+                .try_fold(self.remote.recovery_bytes(), |bytes, shard| {
+                    bytes
+                        .checked_add(shard.object.length())
+                        .ok_or_else(|| failure::corrupt("PK recovery bytes overflow"))
+                })?;
             let files = snapshot.files;
             let mut objects = Vec::new();
             let mut shards = Vec::new();

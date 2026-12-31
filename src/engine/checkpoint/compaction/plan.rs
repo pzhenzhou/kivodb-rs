@@ -222,12 +222,32 @@ pub(super) fn exceeds_outputs(inputs: &[Arc<Entry>], target: u64, limit: usize) 
     required > limit as u128 * u128::from(target)
 }
 
+#[cfg(test)]
 pub(crate) fn estimate(
     inputs: &[Arc<Entry>],
     cuts: &[Vec<u8>],
     config: &CompactionConfig,
     rows_per_output: usize,
 ) -> Result<Vec<Bounds>, EngineError> {
+    Ok(estimate_for_selection(
+        inputs,
+        cuts,
+        config,
+        rows_per_output,
+        config.max_output_files,
+    )?
+    .expect("configured output capacity checked before the plan limit"))
+}
+
+/// Count every projected output for the capacity check. Avoid copying
+/// endpoints for a plan that already exceeds its reason-specific limit.
+pub(super) fn estimate_for_selection(
+    inputs: &[Arc<Entry>],
+    cuts: &[Vec<u8>],
+    config: &CompactionConfig,
+    rows_per_output: usize,
+    limit: usize,
+) -> Result<Option<Vec<Bounds>>, EngineError> {
     let segments = fanout::scan_with(inputs, cuts, config.max_boundaries)?;
     let mut groups = vec![(0.0, 0.0, None::<Bounds>); cuts.len() + 1];
     for file in inputs.iter().filter(|f| f.live() > 0) {
@@ -261,6 +281,7 @@ pub(crate) fn estimate(
         }
     }
     let mut outputs = Vec::new();
+    let mut projected = 0usize;
     for (rows, bytes, bounds) in groups {
         if rows <= 0.0 {
             continue;
@@ -268,16 +289,19 @@ pub(crate) fn estimate(
         let count = (rows / rows_per_output as f64)
             .ceil()
             .max((bytes / (config.target_bytes as f64 * 0.9)).ceil()) as usize;
-        if outputs.len().saturating_add(count) > config.max_output_files {
+        projected = projected.saturating_add(count);
+        if projected > config.max_output_files {
             return Err(EngineError::ResourceExhausted {
                 resource: "compaction estimated outputs",
             });
         }
-        if let Some(bounds) = bounds {
+        if projected <= limit
+            && let Some(bounds) = bounds
+        {
             outputs.extend(std::iter::repeat_n(bounds, count));
         }
     }
-    Ok(outputs)
+    Ok((projected <= limit).then_some(outputs))
 }
 
 pub(super) fn homogeneous(inputs: &[Arc<Entry>], config: &CompactionConfig) -> bool {
