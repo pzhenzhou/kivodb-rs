@@ -33,6 +33,35 @@ struct State {
     authorities: BTreeMap<String, Arc<ObjectIdentity>>,
     retiring: BTreeMap<String, ListedObject>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoveryProtection {
+    Unprotected,
+    Protected,
+    Stale,
+}
+
+pub(crate) enum RetirementReservation {
+    Reserved(Reservation),
+    Protected,
+    Stale,
+}
+
+impl State {
+    fn epoch_matches(&self, epoch: u64) -> bool {
+        epoch != u64::MAX && self.epoch == epoch
+    }
+
+    fn pinned(&self, object: &ListedObject) -> bool {
+        let key = object.key.as_str();
+        self.authorities.values().any(|root| root.key == object.key)
+            || self.pins.values().any(|pin| match pin {
+                Protection::Root(root) => root.key == object.key,
+                Protection::Key(pinned) => pinned == key,
+                Protection::Prefix(prefix) => key.starts_with(prefix),
+            })
+    }
+}
+
 fn authority_key(history: &crate::common::identity::TableHistory) -> String {
     format!("{}/{}", history.table_id, history.history_id)
 }
@@ -279,11 +308,30 @@ impl Registry {
         }))
     }
 
+    pub(crate) fn epoch_matches(&self, epoch: u64) -> Result<bool, EngineError> {
+        Ok(self.state.lock().map_err(poisoned)?.epoch_matches(epoch))
+    }
+
+    pub(crate) fn discovery_protection(
+        &self,
+        object: &ListedObject,
+        epoch: u64,
+    ) -> Result<DiscoveryProtection, EngineError> {
+        let state = self.state.lock().map_err(poisoned)?;
+        Ok(if !state.epoch_matches(epoch) {
+            DiscoveryProtection::Stale
+        } else if state.retiring.contains_key(object.key.as_str()) || state.pinned(object) {
+            DiscoveryProtection::Protected
+        } else {
+            DiscoveryProtection::Unprotected
+        })
+    }
+
     pub(crate) fn reserve_retirement(
         self: &Arc<Self>,
         object: &ListedObject,
         epoch: u64,
-    ) -> Result<Option<Reservation>, EngineError> {
+    ) -> Result<RetirementReservation, EngineError> {
         // One bounded single-object request/response plus its exact identity.
         let bytes = object.key.as_str().len() as u64 + object.version.0.len() as u64 + 512 + 16384;
         let lease = Arc::new(self.ledger.reserve(
@@ -299,22 +347,18 @@ impl Registry {
         let mut state = self.state.lock().map_err(poisoned)?;
         // Linearizes against all root and output admission. A stale graph
         // capture cannot authorize even a previously discovered candidate.
-        if epoch == u64::MAX || state.epoch != epoch {
-            return Ok(None);
+        if !state.epoch_matches(epoch) {
+            return Ok(RetirementReservation::Stale);
         }
-        if state.pins.values().any(|pin| match pin {
-            Protection::Root(root) => root.key == object.key,
-            Protection::Key(key) => key == object.key.as_str(),
-            Protection::Prefix(prefix) => object.key.as_str().starts_with(prefix),
-        }) {
-            return Ok(None);
+        if state.pinned(object) {
+            return Ok(RetirementReservation::Protected);
         }
         if state.retiring.contains_key(object.key.as_str()) {
             return Err(failure::corrupt("duplicate retirement owner"));
         }
         state.retiring.insert(object.key.as_str().into(), owned);
         drop(state);
-        Ok(Some(Reservation {
+        Ok(RetirementReservation::Reserved(Reservation {
             registry: self.clone(),
             object: object.clone(),
             lease,

@@ -884,3 +884,6 @@ mod collector_budget_tests;
 
 #[path = "collector_shared_tests.rs"]
 mod collector_shared_tests;
+
+#[path = "collector_lineage_tests.rs"]
+mod collector_lineage_tests;

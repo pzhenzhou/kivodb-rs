@@ -124,13 +124,20 @@ async fn legacy_manifest_sweep_preserves_shared_pack_until_last_root_release() {
     source::import(&mut transaction, &parent).await.unwrap();
     assert!(transaction.current.work().root().is_none());
     let orphan = object(&fixture, "orphan/data-old").await;
+    let registry = Arc::new(Registry::with_ledger(fixture.ledger.clone(), config()));
     // The namespace sweep discovers the old object without a retirement event.
     for _ in 0..3 {
-        discovery::step(&mut transaction, fixture.store.clone(), true, 0)
-            .await
-            .unwrap();
+        discovery::step(
+            &mut transaction,
+            fixture.store.clone(),
+            &registry,
+            registry.epoch(),
+            0,
+            [false; 2],
+        )
+        .await
+        .unwrap();
     }
-    let registry = Arc::new(Registry::with_ledger(fixture.ledger.clone(), config()));
     let mut collector = Collector::default();
     assert_eq!(
         run(&mut collector, &mut transaction, &registry, &fixture)

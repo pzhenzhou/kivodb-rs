@@ -1,4 +1,5 @@
-//! Durable deletion attempts. Only exact absence removes a work record.
+//! Accepted attempts require exact absence for removal. Never-attempted sweep
+//! manifests can transfer atomically back to durable checkpoint discovery.
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use std::sync::Arc;
 use futures_util::{StreamExt, stream};
 use tokio::time::Instant;
 
+use super::source::{self, ManifestPage, Protection};
 use super::transaction::{Changes, Transaction};
 use super::{GcReport, Registry, Reservation};
 use crate::domain::error::EngineError;
@@ -13,9 +15,15 @@ use crate::domain::failure;
 use crate::format::page::gc_work::{WorkRecord, WorkState};
 use crate::format::page::{LeafEntry, LeafValue};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectError, Presence};
+use crate::protection::RetirementReservation;
 use crate::resources::Lease;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::{Expectation, Mutation};
+
+pub(super) struct Collection {
+    pub report: GcReport,
+    pub idle_manifests: Vec<LeafEntry>,
+}
 
 #[derive(Default)]
 pub(super) struct Collector {
@@ -25,6 +33,10 @@ pub(super) struct Collector {
     completion: Option<Arc<Lease>>,
 }
 impl Collector {
+    pub(super) fn reserved(&self, key: &str) -> bool {
+        self.reservations.contains_key(key)
+    }
+
     pub async fn settle<S: DataObjects>(
         &mut self,
         transaction: &mut Transaction<S>,
@@ -45,7 +57,8 @@ impl Collector {
         registry: &Arc<Registry>,
         objects: Arc<dyn MaintenanceObjects>,
         epoch: u64,
-    ) -> Result<GcReport, EngineError> {
+        sources_ready: bool,
+    ) -> Result<Collection, EngineError> {
         self.settle(transaction).await?;
         objects.check_delete_capability().await?;
         let mut rows = transaction
@@ -74,10 +87,19 @@ impl Collector {
             candidates: rows.len(),
             ..GcReport::default()
         };
+        let mut idle_manifests = Vec::new();
         if rows.is_empty() {
             self.cursor = None;
-            return Ok(report);
+            return Ok(Collection {
+                report,
+                idle_manifests,
+            });
         }
+        let candidates = rows
+            .iter()
+            .map(|row| record(row).map(|work| &work.object))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sources = source::classify(transaction, candidates.into_iter(), sources_ready).await?;
         let concurrency = transaction.config.delete_concurrency;
         // This reserve is held through intent publication, actual remote work,
         // and completion publication, including an unknown metadata CAS.
@@ -93,12 +115,12 @@ impl Collector {
             }
             let proofs = match prefetched.take() {
                 Some(proofs) => proofs,
-                None => prove(transaction, chunk).await,
+                None => prove(transaction, chunk, &sources).await,
             };
             let mut intents = Vec::new();
             let mut changes = Changes::default();
             for proof in proofs {
-                let (row, protected) = match proof {
+                let (row, protection) = match proof {
                     Ok(value) => value,
                     Err(error) => {
                         first_error.get_or_insert(error);
@@ -109,7 +131,7 @@ impl Collector {
                 if work.state == WorkState::Paused {
                     continue;
                 }
-                if protected {
+                if let Protection::Hard { idle } = protection {
                     if matches!(
                         work.state,
                         WorkState::DeleteIntent | WorkState::Unknown | WorkState::CompletionPending
@@ -118,13 +140,20 @@ impl Collector {
                             "durable intent conflicts with recovered protection",
                         ));
                     }
+                    if idle {
+                        idle_manifests.push(row);
+                    }
+                    continue;
+                }
+                if protection == Protection::Deferred {
                     continue;
                 }
                 let key = work.object.key.as_str().to_owned();
                 if let Entry::Vacant(entry) = self.reservations.entry(key) {
                     let reservation = match registry.reserve_retirement(&work.object, epoch) {
-                        Ok(Some(reservation)) => reservation,
-                        Ok(None) => {
+                        Ok(RetirementReservation::Reserved(reservation)) => reservation,
+                        Ok(RetirementReservation::Protected) => continue,
+                        Ok(RetirementReservation::Stale) => {
                             report.epoch_changed = true;
                             continue;
                         }
@@ -174,7 +203,7 @@ impl Collector {
             // Graph state is immutable during both branches. Each reservation
             // still checks the epoch after this prefetch completes.
             let next = chunks.get(index + 1).copied().unwrap_or(&[]);
-            let (results, proofs) = tokio::join!(calls, prove(transaction, next));
+            let (results, proofs) = tokio::join!(calls, prove(transaction, next, &sources));
             prefetched = Some(proofs);
             let mut changes = Changes::default();
             for (mut work, result) in results {
@@ -257,18 +286,30 @@ impl Collector {
         if self.reservations.is_empty() {
             self.completion = None;
         }
-        first_error.map_or(Ok(report), Err)
+        first_error.map_or(
+            Ok(Collection {
+                report,
+                idle_manifests,
+            }),
+            Err,
+        )
     }
 }
 
 async fn prove<S: DataObjects>(
     transaction: &Transaction<S>,
     rows: &[LeafEntry],
-) -> Vec<Result<(LeafEntry, bool), EngineError>> {
+    sources: &ManifestPage<'_>,
+) -> Vec<Result<(LeafEntry, Protection), EngineError>> {
     stream::iter(rows.iter().cloned().map(|row| async move {
         let record = record(&row)?;
-        let protected = protected(transaction, &record.object).await?;
-        Ok((row, protected))
+        let mut protection = sources.protection(&record.object);
+        if !matches!(protection, Protection::Hard { .. })
+            && protected(transaction, &record.object).await?
+        {
+            protection = Protection::Hard { idle: false };
+        }
+        Ok((row, protection))
     }))
     .buffer_unordered(1)
     .collect()

@@ -29,16 +29,16 @@ pub(super) struct Maintenance {
     read_release: Semaphore,
     unsupported: AtomicBool,
     errors: Mutex<BTreeMap<String, u8>>,
-    block: AtomicBool,
+    pub(super) block: AtomicBool,
     block_key: Mutex<Option<ObjectKey>>,
     blocked_keys: Mutex<Vec<ObjectKey>>,
-    entered: Semaphore,
-    release: Semaphore,
+    pub(super) entered: Semaphore,
+    pub(super) release: Semaphore,
     active: AtomicUsize,
     peak: AtomicUsize,
-    deletes: AtomicUsize,
-    lists: AtomicUsize,
-    probes: AtomicUsize,
+    pub(super) deletes: AtomicUsize,
+    pub(super) lists: AtomicUsize,
+    pub(super) probes: AtomicUsize,
 }
 impl Default for Maintenance {
     fn default() -> Self {
@@ -108,6 +108,14 @@ impl MaintenanceObjects for Store {
     ) -> BoxFuture<'_, Result<ObjectPage, ObjectError>> {
         Box::pin(async move {
             self.maintenance.lists.fetch_add(1, Ordering::SeqCst);
+            if self
+                .block
+                .compare_exchange(4, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                self.entered.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+            }
             let mut objects: Vec<_> = self
                 .objects
                 .lock()
@@ -181,7 +189,7 @@ impl MaintenanceObjects for Store {
         })
     }
 }
-fn listed(object: &ObjectIdentity) -> ListedObject {
+pub(super) fn listed(object: &ObjectIdentity) -> ListedObject {
     ListedObject {
         key: object.key.clone(),
         version: object.version.clone(),
@@ -231,7 +239,7 @@ pub(super) async fn object(fixture: &Fixture, name: &str) -> ObjectIdentity {
         .await
         .unwrap()
 }
-async fn admit(transaction: &mut Transaction<Store>, objects: &[ObjectIdentity]) {
+pub(super) async fn admit(transaction: &mut Transaction<Store>, objects: &[ObjectIdentity]) {
     let changes = objects
         .iter()
         .map(|object| Mutation {
@@ -264,8 +272,9 @@ pub(super) async fn run(
 ) -> Result<crate::gc::GcReport, EngineError> {
     let epoch = registry.epoch();
     collector
-        .turn(transaction, registry, fixture.store.clone(), epoch)
+        .turn(transaction, registry, fixture.store.clone(), epoch, true)
         .await
+        .map(|collection| collection.report)
 }
 
 #[tokio::test]
@@ -412,9 +421,16 @@ async fn stale_epoch_output_and_graph_protection_prevent_retirement() {
     let mut collector = Collector::default();
     assert!(
         collector
-            .turn(&mut transaction, &registry, fixture.store.clone(), epoch)
+            .turn(
+                &mut transaction,
+                &registry,
+                fixture.store.clone(),
+                epoch,
+                true
+            )
             .await
             .unwrap()
+            .report
             .epoch_changed
     );
     graph::begin(&mut transaction, protected.clone(), JobPhase::Add)
@@ -580,7 +596,7 @@ async fn bounded_delete_concurrency_retains_completion_through_barrier() {
     let task = tokio::spawn(async move {
         let mut collector = Collector::default();
         let report = collector
-            .turn(&mut transaction, &owned_registry, store, 0)
+            .turn(&mut transaction, &owned_registry, store, 0, true)
             .await;
         (report, transaction, collector)
     });
@@ -626,7 +642,7 @@ async fn bounded_delete_concurrency_retains_completion_through_barrier() {
     assert_eq!(fixture.store.maintenance.peak.load(Ordering::SeqCst), 2);
     fixture.store.maintenance.release.add_permits(2);
     let (report, transaction, _) = task.await.unwrap();
-    assert_eq!(report.unwrap().deleted, 4);
+    assert_eq!(report.unwrap().report.deleted, 4);
     assert!(transaction.current.work().root().is_none());
     assert_eq!(fixture.ledger.used("GC retirement metadata"), 0);
     assert_eq!(fixture.ledger.used("GC completion"), 0);
@@ -658,18 +674,32 @@ async fn tiny_sweep_pages_resume_and_later_round_finds_earlier_upload() {
     let middle = object(&fixture, "m/data").await;
     let last = object(&fixture, "z/data").await;
     let mut collector = Collector::default();
-    discovery::step(&mut transaction, fixture.store.clone(), true, 0)
-        .await
-        .unwrap();
+    discovery::step(
+        &mut transaction,
+        fixture.store.clone(),
+        &registry,
+        registry.epoch(),
+        0,
+        [false; 2],
+    )
+    .await
+    .unwrap();
     let early = object(&fixture, "a/data").await;
     let mut completed = std::collections::BTreeSet::new();
     for _ in 0..80 {
         run(&mut collector, &mut transaction, &registry, &fixture)
             .await
             .unwrap();
-        discovery::step(&mut transaction, fixture.store.clone(), true, 0)
-            .await
-            .unwrap();
+        discovery::step(
+            &mut transaction,
+            fixture.store.clone(),
+            &registry,
+            registry.epoch(),
+            0,
+            [false; 2],
+        )
+        .await
+        .unwrap();
         for prefix in [
             SweepPrefix::Checkpoint,
             SweepPrefix::DataPack,
@@ -717,21 +747,36 @@ async fn tiny_sweep_pages_resume_and_later_round_finds_earlier_upload() {
     }
 }
 
-struct CachedGraph;
+pub(super) struct CachedGraph;
 
 #[tokio::test]
 async fn regular_turn_performs_no_namespace_list_before_next_sweep() {
+    let registry = Arc::new(Registry::default());
     let fixture = Fixture::new();
     let mut transaction = transaction(&fixture, initialize(&fixture).await, config());
-    discovery::step(&mut transaction, fixture.store.clone(), true, 100)
-        .await
-        .unwrap();
+    discovery::step(
+        &mut transaction,
+        fixture.store.clone(),
+        &registry,
+        registry.epoch(),
+        100,
+        [false; 2],
+    )
+    .await
+    .unwrap();
     let listed = fixture.store.maintenance.lists.load(Ordering::SeqCst);
     assert_eq!(listed, 4);
     for _ in 0..4 {
-        discovery::step(&mut transaction, fixture.store.clone(), true, 100)
-            .await
-            .unwrap();
+        discovery::step(
+            &mut transaction,
+            fixture.store.clone(),
+            &registry,
+            registry.epoch(),
+            100,
+            [false; 2],
+        )
+        .await
+        .unwrap();
     }
     assert_eq!(
         fixture.store.maintenance.lists.load(Ordering::SeqCst),

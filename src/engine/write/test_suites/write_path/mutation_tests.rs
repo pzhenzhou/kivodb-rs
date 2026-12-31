@@ -580,3 +580,5 @@ mod projection;
 
 #[path = "group_commit/tests.rs"]
 mod group_commit_tests;
+
+mod gc_lineage_tests;

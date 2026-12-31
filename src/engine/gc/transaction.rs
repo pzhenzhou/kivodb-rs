@@ -21,6 +21,8 @@ use crate::storage::analytics::tree::{BuildError, Candidate, Link, Mutation, Pag
 pub(super) struct Transaction<S: DataObjects> {
     pub current: Recovered,
     #[cfg(test)]
+    source_scans: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     pub evaluations: std::sync::atomic::AtomicUsize,
     pub writer: Arc<FileWriter<S>>,
     pub objects: Arc<S>,
@@ -131,6 +133,8 @@ impl<S: DataObjects> Transaction<S> {
         Ok(Self {
             current,
             #[cfg(test)]
+            source_scans: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
             evaluations: std::sync::atomic::AtomicUsize::new(0),
             lease,
             ledger,
@@ -144,6 +148,18 @@ impl<S: DataObjects> Transaction<S> {
             durable_bytes: None,
             pending_bytes: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_source_scan(&self) {
+        self.source_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_source_scans(&self) -> usize {
+        self.source_scans
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(super) fn reserve_completion(&self) -> Result<Arc<Lease>, EngineError> {
@@ -291,6 +307,23 @@ impl<S: DataObjects> Transaction<S> {
             .await
     }
 
+    /// Project against confirmed rows only. Commit enforces the same bounds on
+    /// the final trees, including recovery with an already oversized queue.
+    pub(super) async fn project_bytes(
+        &mut self,
+        changes: &[&[Mutation]],
+    ) -> Result<u64, EngineError> {
+        super::accounting::apply(self.durable_bytes().await?, changes)
+    }
+
+    pub(super) fn work_count(&self) -> Result<u64, EngineError> {
+        match self.current.work().summary() {
+            Some(crate::storage::analytics::SubtreeSummary::Count(count)) => Ok(*count),
+            None => Ok(0),
+            _ => Err(failure::corrupt("work count summary")),
+        }
+    }
+
     /// Once accepted, the caller retains this transaction across errors. A lost
     /// response resolves the original commit before a new change is admitted.
     pub async fn commit(&mut self, changes: Changes) -> Result<(), EngineError> {
@@ -298,16 +331,15 @@ impl<S: DataObjects> Transaction<S> {
             return Err(failure::corrupt("unresolved GC transaction"));
         }
         let used = self.durable_bytes().await?;
-        let next_bytes = super::accounting::apply(
-            used,
-            &[
+        let next_bytes = self
+            .project_bytes(&[
                 &changes.work,
                 &changes.source,
                 &changes.graph,
                 &changes.jobs,
                 &changes.sweep,
-            ],
-        )?;
+            ])
+            .await?;
         failure::bound(
             "GC durable records",
             next_bytes,
@@ -325,7 +357,7 @@ impl<S: DataObjects> Transaction<S> {
         failure::bound(
             "GC retirement candidates",
             work_count(&work.tree),
-            work_count(self.current.work()).max(self.config.durable_objects as u64),
+            self.work_count()?.max(self.config.durable_objects as u64),
         )?;
         budget = budget
             .checked_sub(work.workspace_charged)
@@ -384,7 +416,7 @@ impl<S: DataObjects> Transaction<S> {
         Ok(())
     }
 
-    async fn durable_bytes(&mut self) -> Result<u64, EngineError> {
+    pub(super) async fn durable_bytes(&mut self) -> Result<u64, EngineError> {
         if let Some(used) = self.durable_bytes {
             return Ok(used);
         }

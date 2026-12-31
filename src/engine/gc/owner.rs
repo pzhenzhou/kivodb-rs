@@ -13,12 +13,90 @@ use super::{GcReport, Registry, discovery, graph, poisoned, source};
 use crate::common::config::GcConfig;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::format::page::LeafValue;
 use crate::format::page::gc_graph::{Coverage, GraphValue};
 use crate::format::page::gc_graph_job::JobPhase;
+use crate::format::page::gc_sweep::{SweepPrefix, SweepState};
+use crate::format::page::gc_work::{WorkSource, WorkState};
+use crate::format::page::{LeafEntry, LeafValue};
 use crate::object_store::{MaintenanceObjects, ObjectIdentity};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::tree::{Expectation, Mutation};
+
+/// Return responsibility to the checkpoint sweep in the same CURRENT change.
+/// A crash can expose the original work or the rescan, never a gap between them.
+pub(super) async fn transfer<S: DataObjects>(
+    transaction: &mut Transaction<S>,
+    collector: &Collector,
+    rows: &[LeafEntry],
+) -> Result<usize, EngineError> {
+    if transaction.has_pending() {
+        return Ok(0);
+    }
+    let mut changes = Changes::default();
+    let mut previous = 0;
+    for row in rows {
+        let LeafValue::GcWork(work) = &row.value else {
+            return Err(failure::corrupt("transfer work row"));
+        };
+        let WorkSource::Sweep { sweep_id } = work.source else {
+            continue;
+        };
+        if !source::is_manifest(&work.object)
+            || !matches!(work.state, WorkState::Discovered | WorkState::Protected)
+            || work.attempts != 0
+            || collector.reserved(work.object.key.as_str())
+        {
+            continue;
+        }
+        previous = previous.max(sweep_id);
+        changes.work.push(Mutation {
+            key: row.key.clone(),
+            expected: Expectation::Value(row.value.clone()),
+            value: None,
+        });
+    }
+    let transferred = changes.work.len();
+    if transferred == 0 {
+        return Ok(0);
+    }
+    let prefix = SweepPrefix::Checkpoint;
+    let key = vec![prefix as u8];
+    let old = transaction
+        .lookup(transaction.current.sweep(), key.clone())
+        .await?;
+    let restart = match &old {
+        Some(LeafValue::GcSweep(record)) if record.state == SweepState::Paused => return Ok(0),
+        Some(LeafValue::GcSweep(record)) => {
+            previous = previous.max(record.sweep.0);
+            record.state != SweepState::Scanning
+                || record.after_key.is_some()
+                || record.retry_at_ms != 0
+                || record.attempts != 0
+                || record.error_code != 0
+        }
+        None => true,
+        _ => return Err(failure::corrupt("transfer sweep row")),
+    };
+    if restart {
+        changes.sweep.push(Mutation {
+            key,
+            expected: old.map_or(Expectation::Absent, Expectation::Value),
+            value: Some(LeafValue::GcSweep(Arc::new(discovery::restart(
+                prefix, previous,
+            )?))),
+        });
+    }
+    let used = transaction.durable_bytes().await?;
+    if transaction
+        .project_bytes(&[&changes.work, &changes.sweep])
+        .await?
+        >= used
+    {
+        return Ok(0);
+    }
+    transaction.commit(changes).await?;
+    Ok(transferred)
+}
 
 struct Transition {
     root: ObjectIdentity,
@@ -45,11 +123,64 @@ struct Driver<S: DataObjects> {
     sources_ready: bool,
     resume_sources: bool,
     cleanup_sources: bool,
+    follow_up: bool,
+    // Epoch at which each data namespace skipped a transient pin. The
+    // ordinary durable sweep interval still applies after a cold restart.
+    rescan_after_epoch: [Option<u64>; 2],
 }
 impl<S: DataObjects> Driver<S> {
+    /// Bound each transfer to one page. Search past non-transferable work
+    /// without wrapping if no page can release capacity.
+    async fn relieve(&mut self) -> Result<usize, EngineError> {
+        let mut cursor = None;
+        loop {
+            let rows = self
+                .transaction
+                .scan(
+                    self.transaction.current.work(),
+                    cursor,
+                    self.transaction.config.list_page,
+                )
+                .await?;
+            let Some(last) = rows.last() else {
+                return Ok(0);
+            };
+            let count = transfer(&mut self.transaction, &self.collector, &rows).await?;
+            if count != 0 {
+                return Ok(count);
+            }
+            let mut next = last.key.clone();
+            next.push(0);
+            cursor = Some(next);
+        }
+    }
+
+    async fn relieve_graph(&mut self, error: EngineError) -> Result<(), EngineError> {
+        if self.epoch.is_none()
+            && !self.transaction.has_pending()
+            && matches!(
+                error,
+                EngineError::CheckpointCapacity {
+                    resource: "GC durable records",
+                    ..
+                }
+            )
+            && self.relieve().await? > 0
+        {
+            return Ok(());
+        }
+        Err(error)
+    }
+
     async fn drain(&mut self) -> Result<(), EngineError> {
         self.collector.settle(&mut self.transaction).await?;
-        while graph::step(&mut self.transaction).await? {}
+        loop {
+            match graph::step(&mut self.transaction).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => self.relieve_graph(error).await?,
+            }
+        }
         if let Some(Transition { root, phase }) = self.transition.take() {
             match phase {
                 JobPhase::Add => {
@@ -170,6 +301,7 @@ impl<S: DataObjects> Driver<S> {
                 };
                 if let Some(active) = &record.traversal {
                     source::import(&mut self.transaction, &active.target_head).await?;
+                    self.cleanup_sources = true;
                 }
             }
             let mut next = rows.last().expect("nonempty source page").key.clone();
@@ -230,12 +362,19 @@ impl<S: DataObjects> Driver<S> {
     }
 
     async fn change(&mut self, root: ObjectIdentity, phase: JobPhase) -> Result<(), EngineError> {
-        let result = graph::begin(&mut self.transaction, root.clone(), phase).await;
-        if result.is_ok() || self.transaction.has_pending() {
-            self.transition = Some(Transition { root, phase });
+        loop {
+            let result = graph::begin(&mut self.transaction, root.clone(), phase).await;
+            // Only a graph publication can own a transition. A pending rescan
+            // below must resolve without changing the in-memory root set.
+            if result.is_ok() || self.transaction.has_pending() {
+                self.transition = Some(Transition { root, phase });
+                result?;
+                return self.drain().await;
+            }
+            if let Err(error) = result {
+                self.relieve_graph(error).await?;
+            }
         }
-        result?;
-        self.drain().await
     }
 
     async fn reconcile(&mut self) -> Result<(), EngineError> {
@@ -289,23 +428,27 @@ impl<S: DataObjects> Driver<S> {
     }
 
     async fn turn(&mut self) -> Result<GcReport, EngineError> {
-        let reconciled = self.reconcile().await;
-        // A completed capture remains usable when only source admission is
-        // blocked by capacity. Other failures never authorize retirement.
-        if let Err(error) = &reconciled
-            && !(self.epoch.is_some()
-                && matches!(
-                    error,
-                    EngineError::CheckpointCapacity {
-                        resource: "GC retirement candidates" | "GC durable records",
-                        ..
-                    }
-                ))
-        {
-            return reconciled.map(|()| GcReport::default());
-        }
+        self.follow_up = false;
+        let pressure = match self.reconcile().await {
+            Ok(()) => None,
+            Err(
+                error @ EngineError::CheckpointCapacity {
+                    resource: "GC retirement candidates" | "GC durable records",
+                    ..
+                },
+            ) if self.epoch.is_some() => Some(error),
+            Err(error) => return Err(error),
+        };
         let Some(objects) = self.objects.clone() else {
-            return reconciled.map(|()| GcReport::default());
+            return pressure.map_or_else(|| Ok(GcReport::default()), Err);
+        };
+        let epoch = self
+            .epoch
+            .ok_or_else(|| failure::corrupt("missing GC capture"))?;
+        let before = if pressure.is_some() {
+            self.transaction.durable_bytes().await?
+        } else {
+            0
         };
         let deletion = self
             .collector
@@ -313,28 +456,73 @@ impl<S: DataObjects> Driver<S> {
                 &mut self.transaction,
                 &self.registry,
                 objects.clone(),
-                self.epoch
-                    .ok_or_else(|| failure::corrupt("missing GC capture"))?,
+                epoch,
+                self.sources_ready,
             )
             .await;
-        // Resolve all accepted completion work before running metadata discovery.
         self.collector.settle(&mut self.transaction).await?;
-        if self.sources_ready {
-            self.prune_sources().await?;
-        }
-        let scan = if deletion.is_ok() {
-            discovery::step(
+        let mut collection = deletion?;
+        let mut report = collection.report;
+        if let Some(error) = pressure {
+            let insufficient = match &error {
+                EngineError::CheckpointCapacity {
+                    resource: "GC durable records",
+                    required,
+                    ..
+                } => {
+                    let after = self.transaction.durable_bytes().await?;
+                    required.saturating_sub(before.saturating_sub(after))
+                        > after.max(self.transaction.config.durable_record_bytes)
+                }
+                _ => {
+                    self.transaction.work_count()? >= self.transaction.config.durable_objects as u64
+                }
+            };
+            let transferred = if insufficient {
+                self.relieve().await?
+            } else {
+                0
+            };
+            let made_progress = report.deleted > 0 || transferred > 0;
+            if !made_progress && !report.epoch_changed {
+                return Err(error);
+            }
+            self.follow_up = !self.sources_ready && made_progress;
+        } else if self.sources_ready {
+            if self.cleanup_sources {
+                collection.idle_manifests.retain(|row| matches!(&row.value,
+                    LeafValue::GcWork(work) if !self.imported.contains_key(work.object.key.as_str())));
+                transfer(
+                    &mut self.transaction,
+                    &self.collector,
+                    &collection.idle_manifests,
+                )
+                .await?;
+                self.prune_sources().await?;
+            }
+            let force_rescan = self
+                .rescan_after_epoch
+                .map(|hint| hint.is_some_and(|seen| seen != epoch));
+            let scan = discovery::step(
                 &mut self.transaction,
                 objects,
-                self.sources_ready,
+                &self.registry,
+                epoch,
                 discovery::now_ms()?,
+                force_rescan,
             )
-            .await
-        } else {
-            Ok(0)
-        };
-        let mut report = deletion?;
-        report.scanned = scan?;
+            .await?;
+            // Keep a pending rescan while the old sweep finishes its remaining pages.
+            for (index, hint) in self.rescan_after_epoch.iter_mut().enumerate() {
+                if scan.skipped_in_flight[index] {
+                    *hint = Some(epoch);
+                } else if scan.restarted[index] {
+                    *hint = None;
+                }
+            }
+            report.scanned = scan.scanned;
+            report.epoch_changed |= scan.epoch_changed;
+        }
         Ok(report)
     }
 }
@@ -391,6 +579,8 @@ pub(crate) async fn start<S: DataObjects>(
         sources_ready: false,
         resume_sources: true,
         cleanup_sources: true,
+        follow_up: false,
+        rescan_after_epoch: [None; 2],
     };
     // Bootstrap consumes the protection changes that predate its capture.
     // Changes during bootstrap retain their notification for the next turn.
@@ -412,7 +602,10 @@ pub(crate) async fn start<S: DataObjects>(
         // or at an explicit request, so startup itself does not dispatch DELETE.
         timer.tick().await;
         let result = loop {
+            // Stop and queued requests take priority between completed turns.
+            // The single notification consumer recaptures all pins each turn.
             let request = tokio::select! {
+                biased;
                 _ = &mut stopped => {
                     requested.close();
                     while let Some(request) = requested.recv().await {
@@ -435,6 +628,7 @@ pub(crate) async fn start<S: DataObjects>(
                     break resolved.and(joined);
                 },
                 request = requested.recv() => request,
+                _ = std::future::ready(()), if driver.follow_up => None,
                 _ = timer.tick() => None,
                 _ = driver.registry.notified() => None,
             };
