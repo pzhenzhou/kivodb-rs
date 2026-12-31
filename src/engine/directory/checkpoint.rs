@@ -16,7 +16,7 @@ use crate::format::ObjectRef;
 /// Ranking only. A rollover may also result from memory pressure at freeze.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RelocationCost {
-    recovery: u64,
+    replay: u64,
     snapshot: u64,
     requested: bool,
 }
@@ -32,7 +32,7 @@ impl RelocationCost {
         };
         let remote = base.remote_metadata();
         Self {
-            recovery: base.recovery_bytes(),
+            replay: remote.replay_bytes(),
             snapshot: remote
                 .shards
                 .iter()
@@ -44,11 +44,11 @@ impl RelocationCost {
     }
 
     pub(crate) fn bytes(self, delta: f64) -> f64 {
-        if self.requested || self.recovery as f64 + delta > persist::RECOVERY_BYTES as f64 {
+        if self.requested || self.replay as f64 + delta > persist::MAX_REPLAY_BYTES as f64 {
             // Before the first snapshot, retained deltas are the only size sample.
             delta
                 + if self.snapshot == 0 {
-                    self.recovery
+                    self.replay
                 } else {
                     self.snapshot
                 } as f64
@@ -69,6 +69,7 @@ pub(crate) struct Build {
     generation: Generation,
     parent: Generation,
     mutations: PkChangeRun,
+    index: persist::IndexBudget,
 }
 impl Build {
     pub(crate) fn capture_run(
@@ -76,6 +77,7 @@ impl Build {
         mutations: PkChangeRun,
         path: PathBuf,
         resources: Arc<ExactResources>,
+        index: persist::IndexBudget,
     ) -> Result<Self, EngineError> {
         let generation = Generation(
             previous
@@ -105,7 +107,12 @@ impl Build {
             generation,
             parent,
             mutations,
+            index,
         })
+    }
+
+    pub(crate) fn metadata(&self) -> &persist::Remote {
+        self.base.remote_metadata()
     }
 
     pub(crate) fn prepare(
@@ -122,6 +129,7 @@ impl Build {
             generation,
             parent,
             mutations,
+            index,
         } = self;
         let identity = base.identity().clone();
         let delta = persist::delta_stream(
@@ -132,28 +140,30 @@ impl Build {
             mutations.iter()?,
             caps,
         )?;
+        let replay = base
+            .remote_metadata()
+            .replay_bytes()
+            .saturating_add(delta.len() as u64);
+        let limit = base.replay_limit();
         let directory = if let Some(cached) = cached {
+            if !cached.requires_snapshot() {
+                failure::bound("PK delta replay", replay, limit)?;
+            }
             cached
         } else {
-            let recovery = base.recovery_bytes();
+            let rollover_needed = replay > limit || requested;
             #[cfg(test)]
-            let recovery = if matches!(fault, Some(Rollover::Recovery)) {
-                persist::RECOVERY_BYTES
-            } else {
-                recovery
-            };
-            let over_download =
-                recovery.saturating_add(delta.len() as u64) > persist::RECOVERY_BYTES;
+            let rollover_needed = rollover_needed || matches!(fault, Some(Rollover::Recovery));
             // Physical moves cannot monopolize the lane with snapshot work.
             // The advancing exact owner performs rollover under its own budget.
             let rollover = || EngineError::ResourceExhausted {
                 resource: "physical exact rollover",
             };
-            let candidate = if over_download || requested {
+            let candidate = if rollover_needed {
                 if checkpoint_reserve != 0 {
                     return Err(rollover());
                 }
-                base.rewrite_updated_stream(generation, &mutations)?
+                base.rewrite_updated_stream(generation, &mutations, index)?
                     .directory
             } else {
                 let update = || {
@@ -181,7 +191,7 @@ impl Build {
                             && rejection.dimension == "exact memory layers"
                             && rejection.history.as_ref() == Some(&identity) =>
                     {
-                        base.rewrite_updated_stream(generation, &mutations)?
+                        base.rewrite_updated_stream(generation, &mutations, index)?
                             .directory
                     }
                     Err(error) => return Err(error),
@@ -242,11 +252,6 @@ impl PendingVersion {
         previous: &DirectorySnapshot,
         mut retire: impl FnMut(&ObjectRef) -> Result<(), EngineError>,
     ) -> Result<Completed, EngineError> {
-        failure::bound(
-            "PK recovery download",
-            self.0.recovery_bytes(),
-            persist::RECOVERY_BYTES,
-        )?;
         if let Some(previous) = &previous.exact {
             let previous = (previous.as_ref() as &dyn Any)
                 .downcast_ref::<BbtreeDirectory>()

@@ -3,12 +3,18 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::{
-    Bundle, CheckpointState, CommitPoint, EngineError, PendingCheckpointBuild, Readers, checkpoint,
+    Bundle, CheckpointState, CommitPoint, EngineError, Outcome, PendingCheckpointBuild, Readers,
+    checkpoint,
 };
 use crate::resources::pressure::Job;
+
+struct AutomaticCheck {
+    result: oneshot::Sender<Result<Outcome, EngineError>>,
+    explicit_joined: bool,
+}
 
 /// One compaction build. The handoff moves a ready bundle to the checkpoint
 /// round; the stage then waits until that round settles.
@@ -42,6 +48,7 @@ pub(crate) struct Work {
     stage: Stage,
     control: Option<Arc<Job>>,
     target: Option<CommitPoint>,
+    automatic: Option<AutomaticCheck>,
     completion: watch::Sender<Option<Result<checkpoint::LocalReady, EngineError>>>,
     idle: watch::Sender<bool>,
     failure: Option<EngineError>,
@@ -55,6 +62,7 @@ impl Default for Work {
             stage: Stage::Idle,
             control: None,
             target: None,
+            automatic: None,
             completion: watch::channel(None).0,
             idle: watch::channel(true).0,
             failure: None,
@@ -64,7 +72,10 @@ impl Default for Work {
 }
 
 pub(in crate::write) enum BeginCheck {
-    Started(PendingCheckpointBuild),
+    Started(
+        PendingCheckpointBuild,
+        Option<oneshot::Receiver<Result<Outcome, EngineError>>>,
+    ),
     Existing(PendingCheckpointBuild),
 }
 
@@ -107,6 +118,7 @@ impl Work {
 
     /// Record a compaction build start and capture the bound readers.
     pub(in crate::write) fn start_build(&mut self, ordinal: bool) -> Option<Readers> {
+        self.automatic = None;
         self.builds += u64::from(!ordinal);
         self.readers.clone()
     }
@@ -120,6 +132,7 @@ impl Work {
     pub(in crate::write) fn begin_check(
         &mut self,
         target: CommitPoint,
+        automatic: bool,
     ) -> Result<BeginCheck, EngineError> {
         match self.stage {
             Stage::Idle => {}
@@ -133,18 +146,52 @@ impl Work {
             | Stage::Ready { .. }
             | Stage::HandedOff
             | Stage::CatchUp => {
+                if !automatic && let Some(check) = &mut self.automatic {
+                    check.explicit_joined = true;
+                }
                 return Ok(BeginCheck::Existing(PendingCheckpointBuild {
                     completion: self.completion.subscribe(),
                 }));
             }
         }
         self.target = Some(target);
+        let joined = automatic.then(|| {
+            let (result, receiver) = oneshot::channel();
+            self.automatic = Some(AutomaticCheck {
+                result,
+                explicit_joined: false,
+            });
+            receiver
+        });
         self.failure = None;
         self.completion = watch::channel(None).0;
         self.enter(Stage::Checking);
-        Ok(BeginCheck::Started(PendingCheckpointBuild {
-            completion: self.completion.subscribe(),
-        }))
+        Ok(BeginCheck::Started(
+            PendingCheckpointBuild {
+                completion: self.completion.subscribe(),
+            },
+            joined,
+        ))
+    }
+
+    /// Only the original scheduling task can continue a joined check.
+    /// Keep its tickets and drain ownership until the decision is final.
+    pub(in crate::write) fn finish_selection(&mut self, result: Result<Outcome, EngineError>) {
+        if let Some(check) = self.automatic.take()
+            && check.explicit_joined
+            && matches!(result, Ok(_) | Err(EngineError::Conflict { .. }))
+        {
+            if check.result.send(result).is_err() {
+                self.finish_check(Err(crate::write::failed()));
+            }
+            return;
+        }
+        self.finish_check(result.map(|_| ()));
+    }
+
+    pub(in crate::write) fn resume_check(&mut self, target: CommitPoint) {
+        self.target = Some(target);
+        self.enter(Stage::Checking);
     }
 
     /// Replace the stage and publish the derived idle signal: no task runs.

@@ -12,6 +12,103 @@ use crate::domain::error::EngineError;
 use crate::write::{publication_tests, tests};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_tiny_checkpoints_roll_before_manifest_exhaustion() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = publication_tests::configured(&directory);
+    config.checkpoint.max_manifest_bytes = 16 << 10;
+    let (service, table, _, _) = fixtures::setup(&config).await;
+    let mut rolled = false;
+    for id in 0..64 {
+        let point = table
+            .put(tests::batch(vec![id]))
+            .await
+            .unwrap()
+            .commit_point();
+        table.await_indexed(point.clone()).await.unwrap();
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        assert_eq!(
+            table.publish_checkpoint().unwrap().wait().await.unwrap(),
+            point
+        );
+        table.discard_local_checkpoint().await.unwrap();
+        let view = table.read_view().unwrap();
+        let exact = view.directories().unwrap().exact.as_deref().unwrap() as &dyn Any;
+        let remote = exact
+            .downcast_ref::<BbtreeDirectory>()
+            .unwrap()
+            .remote_for_test();
+        assert!(remote.recovery_bytes() < 1 << 20);
+        if remote.snapshot.is_some() {
+            assert!(id > 0);
+            assert!(remote.deltas.is_empty());
+            assert!(remote.covered_delta.is_some());
+            rolled = true;
+            break;
+        }
+    }
+    assert!(rolled);
+    tests::close(&service, &[table]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pk_replay_budget_rolls_over_and_advances() {
+    use crate::directory::bbtree::recovery_tests::REPLAY_LIMIT;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = publication_tests::configured(&directory);
+    let (service, table, _, _) = fixtures::setup(&config).await;
+    service
+        .exact_resources
+        .replay_limit
+        .set(REPLAY_LIMIT)
+        .unwrap();
+    let mut active = 0;
+    let mut snapshots = 0;
+    for ids in std::iter::once((0..512).collect()).chain((512..517).map(|id| vec![id])) {
+        let point = table.put(tests::batch(ids)).await.unwrap().commit_point();
+        table.await_indexed(point.clone()).await.unwrap();
+        table.request_maintenance().unwrap();
+        tests::until(|| {
+            let sample = table.maintenance_sample();
+            assert!(
+                !sample.retry_exhausted,
+                "C={}, retry stopped: {:?}",
+                table.read_view().unwrap().checkpoint_csn(),
+                sample.checkpoint_retry
+            );
+            table.read_view().unwrap().checkpoint_csn() == point.csn
+        })
+        .await;
+        let view = table.read_view().unwrap();
+        let exact = view.directories().unwrap().exact.as_deref().unwrap() as &dyn Any;
+        let remote = exact
+            .downcast_ref::<BbtreeDirectory>()
+            .unwrap()
+            .remote_for_test();
+        assert!(remote.shards[0].object.length() > REPLAY_LIMIT);
+        let delta = remote
+            .covered_delta
+            .as_ref()
+            .or(remote.deltas.last())
+            .unwrap();
+        active += delta.length();
+        if active > REPLAY_LIMIT {
+            assert!(remote.covered_delta.is_some());
+            active = 0;
+            snapshots += 1;
+        } else {
+            assert!(remote.covered_delta.is_none());
+        }
+        assert_eq!(
+            remote.deltas.iter().map(|o| o.length()).sum::<u64>(),
+            active
+        );
+    }
+    assert!(snapshots >= 2);
+    tests::close(&service, &[table]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pk_generations_unknown_and_empty_rewrite_preserve_objects() {
     let directory = tempfile::tempdir().unwrap();
     let config = publication_tests::configured(&directory);

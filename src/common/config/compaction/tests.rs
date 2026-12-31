@@ -2,6 +2,35 @@ use super::*;
 use crate::common::config::KivoConfig;
 
 #[test]
+fn p2_gc_metadata_admission_fits_the_graph_reader() {
+    use crate::common::config::AnalyticsFormatLimits;
+    let mut config = KivoConfig::default();
+    config.gc.enabled = true;
+    for (scan, pack) in [
+        (8 << 20, 64 << 20),
+        (64 << 20, 64 << 20),
+        (64 << 20, 1 << 20),
+    ] {
+        config.gc.persistence.pack_read_bytes = pack;
+        config.gc.scan_bytes = scan;
+        config.gc.validate().unwrap();
+        let table = AnalyticsFormatLimits::correctness_profile().zonemap;
+        let pk = config.exact_limits().write_ipc;
+        let reader = config.gc.graph_ipc();
+        assert_eq!(reader.decoded, scan / 4);
+        assert_eq!(
+            reader.encoded,
+            (scan / 4).min(config.gc.persistence.pack_read_bytes)
+        );
+        for caps in [table, pk] {
+            let writer = config.gc.graph_write_caps(caps);
+            assert_eq!(writer.encoded, caps.encoded.min(reader.encoded));
+            assert_eq!(writer.decoded, caps.decoded.min(reader.decoded));
+        }
+    }
+}
+
+#[test]
 fn output_capacity_is_independent_and_reports_both_dimensions() {
     let mut config = KivoConfig::default();
     config.compaction.target_rows = config.checkpoint.rows_per_file;

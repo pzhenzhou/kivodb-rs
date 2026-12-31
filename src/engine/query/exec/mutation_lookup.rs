@@ -507,86 +507,118 @@ impl QueryService {
         self: &Arc<Self>,
         view: Arc<crate::visibility::ReadView>,
         keys: Vec<EncodedKey>,
+        deadline: tokio::time::Instant,
     ) -> Result<(RecordBatch, MemoryReservation), EngineError> {
+        let expired = EngineError::MaintenanceDeadline {
+            phase: "patch consolidation",
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(expired);
+        }
+        let budget = self.config.query.max_query_memory_bytes;
+        let id = self.consolidations.next_id();
+        let registration = self.consolidations.register(
+            id,
+            Registering {
+                table: view.identity().clone(),
+                visibility: Visibility::Indexed,
+                metrics: Arc::new(QueryMetrics::mutation()),
+                memory: self.memory.view("checkpoint consolidation".into(), budget),
+            },
+        )?;
+        let mut observer = crate::query::Observer(Some(registration.clone()));
         let service = self.clone();
-        self.read
-            .spawn(async move {
-                let budget = service.config.query.max_query_memory_bytes;
-                let registry = Arc::new(Registry::default());
-                let registration = registry.register(
-                    registry.next_id(),
-                    Registering {
-                        table: view.identity().clone(),
-                        visibility: Visibility::Indexed,
-                        metrics: Arc::new(QueryMetrics::mutation()),
-                        memory: service
-                            .memory
-                            .view("checkpoint consolidation".into(), budget),
-                    },
-                )?;
-                let (snapshot, grant) = service
-                    .memory
-                    .admit(registration.memory(), &registration, 1, || {
-                        Ok(QuerySnapshot::new(view.clone(), None))
-                    })
-                    .await?;
-                let snapshot = Arc::new(snapshot.with_grant(grant.delta));
-                let operators = Arc::new(GrantedQueryPool::new(
-                    registration.clone(),
-                    service.config.query.operator_min_bytes as usize,
-                ));
-                operators.install(grant.operators);
-                let pool: Arc<dyn MemoryPool> = operators;
-                let charge = Arc::new(MemoryConsumer::new("assigned rows").register(&pool));
-                let hits = KeyLookup::new(&snapshot, budget, registration.clone(), charge.clone())
-                    .indexed(&keys)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| crate::checkpoint::corrupt("missing cut location"))?;
-                let context = service.context(
-                    &registration,
-                    &snapshot,
-                    QueryLimits {
-                        memory_bytes: budget,
-                        threads: std::num::NonZeroUsize::MIN,
-                    },
-                );
-                let projection = FileProjection::from_indices(None, None);
-                let mut rows = RowFetch {
-                    context: &context,
-                    projection: &projection,
-                    output: &context.schema,
-                }
-                .fetch(hits, Arc::new(TaskContext::default()), |slot| slot)
+        let mut task = self.read.spawn(async move {
+            #[cfg(test)]
+            service
+                .hooks
+                .consolidation
+                .send_replace(Arc::downgrade(&registration));
+            let (snapshot, grant) = service
+                .memory
+                .admit(registration.memory(), &registration, 1, || {
+                    Ok(QuerySnapshot::consolidation(
+                        view.clone(),
+                        registration.clone(),
+                    ))
+                })
                 .await?;
-                let mut positions = vec![None; keys.len()];
-                let mut batches = Vec::new();
-                while let Some((batch, slots)) = rows.try_next().await.map_err(from_datafusion)? {
-                    charge
-                        .try_grow(batch.get_array_memory_size().saturating_mul(2))
-                        .map_err(from_datafusion)?;
-                    for (row, slot) in slots.into_iter().enumerate() {
-                        positions[slot] = Some((batches.len(), row));
-                    }
-                    batches.push(batch);
-                }
-                let positions = positions
-                    .into_iter()
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| crate::checkpoint::corrupt("missing consolidation row"))?;
-                let batch = arrow_select::interleave::interleave_record_batch(
-                    &batches.iter().collect::<Vec<_>>(),
-                    &positions,
-                )
-                .map_err(crate::checkpoint::corrupt)?;
-                let grant =
-                    MemoryConsumer::new("consolidated rows").register(registration.memory());
-                grant
-                    .try_grow(batch.get_array_memory_size())
+            registration.start_running()?;
+            let snapshot = Arc::new(snapshot.with_grant(grant.delta));
+            let operators = Arc::new(GrantedQueryPool::new(
+                registration.clone(),
+                service.config.query.operator_min_bytes as usize,
+            ));
+            operators.install(grant.operators);
+            let pool: Arc<dyn MemoryPool> = operators;
+            let charge = Arc::new(MemoryConsumer::new("assigned rows").register(&pool));
+            #[cfg(test)]
+            service
+                .hooks
+                .consolidation_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let hits = KeyLookup::new(&snapshot, budget, registration.clone(), charge.clone())
+                .indexed(&keys)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| crate::checkpoint::corrupt("missing cut location"))?;
+            let context = service.context(
+                &registration,
+                &snapshot,
+                QueryLimits {
+                    memory_bytes: budget,
+                    threads: std::num::NonZeroUsize::MIN,
+                },
+            );
+            let projection = FileProjection::from_indices(None, None);
+            let mut rows = RowFetch {
+                context: &context,
+                projection: &projection,
+                output: &context.schema,
+            }
+            .fetch(hits, Arc::new(TaskContext::default()), |slot| slot)
+            .await?;
+            let mut positions = vec![None; keys.len()];
+            let mut batches = Vec::new();
+            while let Some((batch, slots)) = rows.try_next().await.map_err(from_datafusion)? {
+                charge
+                    .try_grow(batch.get_array_memory_size().saturating_mul(2))
                     .map_err(from_datafusion)?;
-                Ok((batch, grant))
-            })
-            .await
-            .map_err(crate::checkpoint::worker_error)?
+                for (row, slot) in slots.into_iter().enumerate() {
+                    positions[slot] = Some((batches.len(), row));
+                }
+                batches.push(batch);
+            }
+            let positions = positions
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| crate::checkpoint::corrupt("missing consolidation row"))?;
+            let batch = arrow_select::interleave::interleave_record_batch(
+                &batches.iter().collect::<Vec<_>>(),
+                &positions,
+            )
+            .map_err(crate::checkpoint::corrupt)?;
+            let grant = MemoryConsumer::new("consolidated rows").register(registration.memory());
+            grant
+                .try_grow(batch.get_array_memory_size())
+                .map_err(from_datafusion)?;
+            Ok((batch, grant))
+        });
+
+        // Borrow the handle so the deadline cannot detach accepted work.
+        match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(result) => {
+                observer.0.take();
+                result.map_err(crate::checkpoint::worker_error)?
+            }
+            Err(_) => {
+                // Dropping the observer cancels admission and future reads.
+                drop(observer);
+                let joined = task.await.map(drop);
+                self.consolidations.wait_for_removal(id).await?;
+                joined.map_err(crate::checkpoint::worker_error)?;
+                Err(expired)
+            }
+        }
     }
 }
 
@@ -749,7 +781,109 @@ fn path_bound(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use tokio::time::{self, Instant};
+
     use super::*;
+    use crate::common::config::KivoConfig;
+    use crate::query::{QueryObjects, snapshot};
+    use crate::runtime::Executors;
+
+    fn occupied() -> (Arc<QueryService>, MemoryReservation) {
+        let config = KivoConfig::default();
+        let service = Arc::new(
+            QueryService::new(&config, &Executors::current(), QueryObjects::unavailable()).unwrap(),
+        );
+        let pool = service
+            .memory
+            .view("occupied".into(), config.query.memory_bytes);
+        let held = MemoryConsumer::new("occupied").register(&pool);
+        held.try_grow(config.query.memory_bytes as usize).unwrap();
+        (service, held)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consolidation_deadlines_release_waiters_and_pins() {
+        let (service, held) = occupied();
+        let mut entered = service.hooks.consolidation.subscribe();
+        let mut survivors = Vec::new();
+        for _ in 0..2 {
+            let view = Arc::new(snapshot::empty_snapshot().view().as_ref().clone());
+            let pin = Arc::downgrade(&view);
+            let keys = vec![EncodedKey::from_record(&[1, 3]).unwrap()];
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let attempt = service.consolidate(view, keys, deadline);
+            tokio::pin!(attempt);
+            tokio::select! {
+                _ = &mut attempt => panic!("consolidation ended before admission"),
+                changed = entered.changed() => changed.unwrap(),
+            }
+            let waiter = entered.borrow_and_update().clone();
+            assert!(waiter.upgrade().is_some());
+            assert!(pin.upgrade().is_some());
+            assert!(service.list().unwrap().is_empty());
+            time::advance(Duration::from_secs(1)).await;
+            assert!(matches!(
+                attempt.await,
+                Err(EngineError::MaintenanceDeadline {
+                    phase: "patch consolidation",
+                })
+            ));
+            survivors.push((waiter.upgrade().is_some(), pin.upgrade().is_some()));
+        }
+        drop(held);
+        // The FIFO barrier runs after any leaked admission waiters.
+        let owner = crate::query::tests::registration();
+        let pool = service
+            .memory
+            .view("barrier".into(), service.config.query.memory_bytes);
+        let barrier = service
+            .memory
+            .reserve_snapshot(&pool, &owner, 1, || Ok(((), 0)))
+            .await
+            .unwrap();
+        drop(barrier);
+        service.seal();
+        service.drained().await;
+        assert_eq!(service.memory.reserved(), 0);
+        let reads = service.hooks.consolidation_reads.load(Ordering::Relaxed);
+        assert_eq!((survivors, reads), (vec![(false, false); 2], 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consolidation_seal_stops_admission_and_drains_last_owner() {
+        let (service, held) = occupied();
+        let mut entered = service.hooks.consolidation.subscribe();
+        let view = Arc::new(snapshot::empty_snapshot().view().as_ref().clone());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let attempt = service.consolidate(view.clone(), Vec::new(), deadline);
+        tokio::pin!(attempt);
+        assert!(futures_util::poll!(&mut attempt).is_pending());
+        entered.changed().await.unwrap();
+        // Stand in for an executor task that still owns the registration.
+        let child = entered.borrow_and_update().upgrade().unwrap();
+        let (running, queued) = service.demand();
+        assert_eq!((*running.borrow(), *queued.borrow()), (0, 0));
+        assert_eq!(
+            service.pending.available_permits(),
+            service.config.query.queue_limit
+        );
+        service.seal();
+        assert!(matches!(attempt.await, Err(EngineError::Closed)));
+        assert!(matches!(
+            service.consolidate(view, Vec::new(), deadline).await,
+            Err(EngineError::Closed)
+        ));
+        let drain = service.drained();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        drop(child);
+        drain.await;
+        drop(held);
+        assert_eq!(service.memory.reserved(), 0);
+    }
 
     #[test]
     fn stored_projection_rejects_changed_id_or_missing_ordinal() {

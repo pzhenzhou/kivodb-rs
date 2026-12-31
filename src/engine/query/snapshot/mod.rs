@@ -47,6 +47,8 @@ struct Parts {
     delta: Delta,
     // The last snapshot owner releases its resolved increment and its charge together.
     grant: Option<datafusion::execution::memory_pool::MemoryReservation>,
+    // Drop last so consolidation drains the blocking view release too.
+    release_owner: Option<Arc<super::registry::Registration>>,
 }
 
 enum Delta {
@@ -148,11 +150,27 @@ pub(in crate::query) enum DeltaCoverage {
 impl QuerySnapshot {
     /// `increment` is `None` for indexed visibility and for an empty delta.
     pub(crate) fn new(view: Arc<ReadView>, increment: Option<Increment>) -> Self {
+        Self::captured(view, increment.map_or(Delta::None, Delta::Pinned), None)
+    }
+
+    pub(super) fn consolidation(
+        view: Arc<ReadView>,
+        owner: Arc<super::registry::Registration>,
+    ) -> Self {
+        Self::captured(view, Delta::None, Some(owner))
+    }
+
+    fn captured(
+        view: Arc<ReadView>,
+        delta: Delta,
+        release_owner: Option<Arc<super::registry::Registration>>,
+    ) -> Self {
         Self {
             parts: Some(Parts {
                 view,
-                delta: increment.map_or(Delta::None, Delta::Pinned),
+                delta,
                 grant: None,
+                release_owner,
             }),
         }
     }
@@ -266,6 +284,7 @@ impl QuerySnapshot {
                     _cached: None,
                 },
                 grant,
+                release_owner: parts.release_owner,
             });
             Ok(self)
         })

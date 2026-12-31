@@ -97,8 +97,13 @@ fn batch(
     } else {
         persist::delta_schema(fields)
     };
-    let page =
-        codec::stored_page(&bytes, &expected, caps, 16_777_216).map_err(persist::ipc_error)?;
+    let page = codec::stored_page(
+        &bytes,
+        &expected,
+        caps,
+        crate::format::exact::MAX_PK_IPC_ROWS,
+    )
+    .map_err(persist::ipc_error)?;
     let reservation = page.reservation();
     let workspace = reserve(reservation)?;
     let batch = page.decode(bytes, expected).map_err(persist::ipc_error)?;

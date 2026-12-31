@@ -43,6 +43,72 @@ impl FreezeState {
         .await
     }
 }
+fn check_artifact(
+    name: &str,
+    kind: ObjectKind,
+    length: u64,
+    caps: ArtifactCaps,
+) -> Result<(), EngineError> {
+    bound("checkpoint artifact bytes", length, caps.encoded)?;
+    if kind == ObjectKind::Schema
+        || (kind == ObjectKind::FileMetadata && name.starts_with("metadata-"))
+    {
+        bound(
+            "checkpoint control metadata decoded bytes",
+            length.saturating_mul(32).saturating_add(4096),
+            caps.decoded,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn p2_binary_shard_and_json_admission() {
+    use crate::common::config::AnalyticsFormatLimits;
+    use crate::format::zonemap::Shard;
+
+    let caps = AnalyticsFormatLimits::correctness_profile().zonemap;
+    let (layout, shard) = Shard::large_test_shard();
+    let encoded = shard.encode(caps).unwrap();
+    let length = encoded.len() as u64;
+    assert!(length > (caps.decoded - 4096) / 32);
+    for (name, kind) in [
+        ("metadata-f", ObjectKind::FileMetadata),
+        ("schema", ObjectKind::Schema),
+    ] {
+        assert!(matches!(
+            check_artifact(name, kind, length, caps),
+            Err(EngineError::CheckpointCapacity {
+                resource: "checkpoint control metadata decoded bytes",
+                ..
+            })
+        ));
+    }
+    let small = ArtifactCaps {
+        decoded: 6 << 20,
+        ..caps
+    };
+    assert!(matches!(
+        shard.encode(small),
+        Err(crate::format::FormatError::ResourceExhausted(_))
+    ));
+    for half in shard.bisect(&layout, usize::MAX).unwrap() {
+        half.encode(small).unwrap();
+    }
+    check_artifact("zonemap-shard-0", ObjectKind::FileMetadata, length, caps).unwrap();
+
+    use crate::object_store::{ObjectBytes, VerifiedBytes};
+    let gc = crate::common::config::GcConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let encoded = shard.encode(gc.graph_write_caps(caps)).unwrap();
+    let verified = VerifiedBytes::hash(ObjectBytes::new(encoded, usize::MAX).unwrap());
+    let children = crate::format::zonemap::graph::children(&verified, gc.graph_ipc()).unwrap();
+    assert_eq!(children.len(), shard.len() + 2);
+}
+
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) fn metadata_width(&self) -> usize {
         if self.compacting() {
@@ -69,19 +135,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let encoded = if let Some(encoded) = state.artifacts.get(name) {
             encoded.clone()
         } else {
-            bound(
-                "checkpoint artifact bytes",
-                bytes.len() as u64,
-                caps.encoded,
-            )?;
-            if matches!(kind, ObjectKind::Schema | ObjectKind::FileMetadata) {
-                bound(
-                    "checkpoint control metadata decoded bytes",
-                    (bytes.len() as u64).saturating_mul(32).saturating_add(4096),
-                    caps.decoded,
-                )?;
-            }
-
+            check_artifact(name, kind, bytes.len() as u64, caps)?;
             let admission = loop {
                 let attempt = self.writer.artifact_admission(caps.encoded, caps.decoded);
                 if state.uploads.is_empty() || matches!(attempt, Ok(Admission::Granted(_))) {

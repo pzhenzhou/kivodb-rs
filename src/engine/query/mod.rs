@@ -91,6 +91,9 @@ impl QueryObjects {
 pub(crate) struct QueryService {
     config: KivoConfig,
     registry: Arc<Registry>,
+    // Checkpoint workers bound consolidation. Keep it out of foreground
+    // listings, queue permits and demand while sharing seal and drain.
+    consolidations: Arc<Registry>,
     pending: Arc<Semaphore>,
     planning: Semaphore,
     plans: plan_cache::PlanCache,
@@ -135,6 +138,7 @@ impl QueryService {
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
+            consolidations: Arc::default(),
             pending: Arc::new(Semaphore::new(config.query.queue_limit)),
             planning: Semaphore::new(config.query.queue_limit.min(read_workers)),
             spill: OnceLock::new(),
@@ -341,6 +345,7 @@ impl QueryService {
     ) {
         self.increments.remove_table(table);
         self.registry.stop_table(table, reason);
+        self.consolidations.stop_table(table, reason);
         self.plans.stop_table(table);
     }
 
@@ -374,6 +379,7 @@ impl QueryService {
     /// Reject new queries. Running queries continue; queued queries return Closed.
     pub(crate) fn seal(&self) {
         self.registry.seal();
+        self.consolidations.seal();
     }
 
     /// Create the read cache when the database opens. A directory
@@ -442,6 +448,7 @@ impl QueryService {
     /// Wait until every registered query and result stream has ended.
     pub(crate) async fn drained(&self) {
         self.registry.drained().await;
+        self.consolidations.drained().await;
         self.cache.close().await;
         #[cfg(test)]
         self.probe.record("query drained");
@@ -739,6 +746,8 @@ pub(crate) mod tests {
         pub(crate) work: Arc<super::plan_cache::PlanningWork>,
         pub spill_files: AtomicUsize,
         pub mutation: Mutex<MutationProbe>,
+        pub consolidation: tokio::sync::watch::Sender<std::sync::Weak<Registration>>,
+        pub consolidation_reads: AtomicUsize,
         pub planners: Mutex<std::collections::VecDeque<Hold>>,
         pub sessions: AtomicUsize,
         pub vortex_sessions: Arc<AtomicUsize>,

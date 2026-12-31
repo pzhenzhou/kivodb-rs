@@ -303,6 +303,25 @@ impl Registry {
         (self.running.subscribe(), self.queued.subscribe())
     }
 
+    /// Wait for the last owner of one read, including any executor tasks.
+    pub(super) async fn wait_for_removal(&self, id: QueryId) -> Result<(), EngineError> {
+        // Subscribe before checking. Registration::drop removes the entry
+        // before updating active, even if another read starts concurrently.
+        let mut active = self.active.subscribe();
+        loop {
+            if !self
+                .entries
+                .lock()
+                .map_err(|_| poisoned())?
+                .running
+                .contains_key(&id)
+            {
+                return Ok(());
+            }
+            active.changed().await.map_err(|_| EngineError::Closed)?;
+        }
+    }
+
     pub(crate) async fn drained(&self) {
         let mut active = self.active.subscribe();
         // The sender lives in `self`, so `wait_for` cannot observe a closed channel.

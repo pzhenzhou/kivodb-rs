@@ -17,7 +17,7 @@ pub(super) async fn bytes<S: DataObjects>(
     object: &ObjectIdentity,
     config: &GcConfig,
 ) -> Result<VerifiedBytes, EngineError> {
-    let maximum = (config.scan_bytes / 4).min(config.persistence.pack_read_bytes);
+    let maximum = config.graph_ipc().encoded;
     failure::bound("graph object read", object.length, maximum)?;
     writer
         .read_metadata_before(
@@ -66,13 +66,7 @@ pub(super) async fn children<S: DataObjects>(
         if manifest {
             edges::manifest(bytes.bytes().as_slice())
         } else if zonemap {
-            crate::storage::analytics::zonemap::graph::children(
-                &bytes,
-                crate::common::config::ArtifactCaps {
-                    encoded: budget,
-                    decoded: budget,
-                },
-            )
+            crate::storage::analytics::zonemap::graph::children(&bytes, config.graph_ipc())
         } else if attachments {
             edges::attachments(bytes.bytes().as_slice())
         } else {

@@ -82,6 +82,15 @@ fn stored(shard: Shard, id: usize) -> StoredShard {
         shard: Arc::new(shard),
     }
 }
+
+impl Shard {
+    pub(crate) fn large_test_shard() -> (Layout, Self) {
+        let layout = layout();
+        let entries = (0..3000).map(|n| entry(n, n, n + 1)).collect::<Vec<_>>();
+        let shard = Self::build(&layout, &entries).unwrap();
+        (layout, shard)
+    }
+}
 fn freeze(changes: Vec<Change>, sequence: usize) -> Directory {
     Directory::new(
         changes

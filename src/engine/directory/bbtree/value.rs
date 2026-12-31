@@ -10,7 +10,65 @@ pub(super) struct Files {
     keys: imbl::Vector<FileKey>,
     numbers: imbl::OrdMap<FileKey, u32>,
 }
+/// Translate the file number once per live file. All other value bytes stay intact.
+pub(super) struct Renumber<'a> {
+    source: Files,
+    target: &'a mut Files,
+    numbers: Vec<Option<u32>>,
+}
+
+impl Renumber<'_> {
+    pub(super) fn translate(&mut self, mut value: Value) -> Result<Value, EngineError> {
+        let old = u32::from_le_bytes(value[16..20].try_into().expect("fixed value field")) as usize;
+        let slot = self.numbers.get_mut(old).ok_or_else(corrupt)?;
+        let number = match *slot {
+            Some(number) => number,
+            None => {
+                let file = self.source.keys.get(old).ok_or_else(corrupt)?;
+                let number = self.target.intern(file)?;
+                *slot = Some(number);
+                number
+            }
+        };
+        value[16..20].copy_from_slice(&number.to_le_bytes());
+        Ok(value)
+    }
+}
+
 impl Files {
+    pub(super) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub(super) fn max_cluster_min_bytes(&self) -> usize {
+        self.keys
+            .iter()
+            .map(|key| key.cluster_min().len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn renumber(&mut self) -> Renumber<'_> {
+        Renumber {
+            numbers: vec![None; self.keys.len()],
+            source: std::mem::take(self),
+            target: self,
+        }
+    }
+
+    fn intern(&mut self, file: &FileKey) -> Result<u32, EngineError> {
+        if let Some(&number) = self.numbers.get(file) {
+            return Ok(number);
+        }
+        let number =
+            u32::try_from(self.keys.len()).map_err(|_| EngineError::ResourceExhausted {
+                resource: "exact file dictionary",
+            })?;
+        self.keys.push_back(file.clone());
+        self.numbers.insert(file.clone(), number);
+        Ok(number)
+    }
+
     pub(super) fn snapshot_columns(
         &self,
         shard_count: usize,
@@ -61,17 +119,7 @@ impl Files {
             bytes[28] = 1;
             return Ok(bytes);
         };
-        let number = if let Some(number) = self.numbers.get(&location.file) {
-            *number
-        } else {
-            let number =
-                u32::try_from(self.keys.len()).map_err(|_| EngineError::ResourceExhausted {
-                    resource: "exact file dictionary",
-                })?;
-            self.keys.push_back(location.file.clone());
-            self.numbers.insert(location.file.clone(), number);
-            number
-        };
+        let number = self.intern(&location.file)?;
         bytes[..8].copy_from_slice(&location.stamp.csn.to_le_bytes());
         bytes[8..16].copy_from_slice(&location.stamp.mutation_ordinal.to_le_bytes());
         bytes[16..20].copy_from_slice(&number.to_le_bytes());

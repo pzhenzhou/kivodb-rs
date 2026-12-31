@@ -113,19 +113,12 @@ impl<'a> Pending<'a> {
                 .iter()
                 .map(|(key, _)| key.clone())
                 .collect();
-            let fetched = tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout_at(
-                    self.deadline,
-                    self.table
-                        .service
-                        .queries
-                        .consolidate(self.view.clone(), keys),
-                )
-                .await
-                .map_err(|_| EngineError::MaintenanceDeadline {
-                    phase: "patch consolidation",
-                })?
-            });
+            let fetched = tokio::runtime::Handle::current().block_on(
+                self.table
+                    .service
+                    .queries
+                    .consolidate(self.view.clone(), keys, self.deadline),
+            );
             let (batch, _grant) = match fetched {
                 Err(EngineError::ResourceExhausted { .. }) if count > 1 => {
                     width = count / 2;

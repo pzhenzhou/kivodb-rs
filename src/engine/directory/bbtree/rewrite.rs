@@ -196,29 +196,23 @@ enum Work {
     Rewrite(Group),
 }
 
-pub(super) fn rewrite_shards<'a, K, I>(
+fn plan_shards<'a, K>(
     existing_shards: &[Arc<Shard>],
-    directory: &Path,
-    resources: &ExactResources,
-    entries: impl Fn() -> Result<I, EngineError>,
-    mut before_write: impl FnMut(usize) -> Result<(), EngineError>,
-) -> Result<(Vec<Arc<Shard>>, RewriteCounts), EngineError>
+    maps: &[super::shard::OpenedShard<'_>],
+    entries: impl Iterator<Item = Result<(K, Value), EngineError>>,
+    limit: u64,
+    reuse: bool,
+) -> Result<Vec<Work>, EngineError>
 where
     K: Into<Cow<'a, [u8]>> + AsRef<[u8]>,
-    I: Iterator<Item = Result<(K, Value), EngineError>>,
 {
-    let limit = resources.shard_limit;
-    let maps = existing_shards
-        .iter()
-        .map(|shard| shard.open())
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut changes = entries()?.peekable();
+    let mut changes = entries.peekable();
     let mut work = Vec::new();
     // The synthetic empty range accepts the first base's inserts.
     for index in 0..existing_shards.len().max(1) {
         let upper = existing_shards
             .get(index + 1)
-            .map(|shard| shard.lower.as_slice());
+            .map(|shard| shard.lower_bound());
         let has_change = match changes.peek() {
             Some(Ok((key, _))) => upper.is_none_or(|upper| key.as_ref() < upper),
             Some(Err(_)) => {
@@ -229,7 +223,7 @@ where
             }
             None => false,
         };
-        if !has_change {
+        if !has_change && reuse {
             if index < maps.len() {
                 work.push(Work::Reuse(index));
             }
@@ -284,6 +278,53 @@ where
         }
         work.push(Work::Rewrite(group));
     }
+    Ok(work)
+}
+
+pub(super) fn rewrite_shards<'a, K, I>(
+    existing_shards: &[Arc<Shard>],
+    directory: &Path,
+    resources: &ExactResources,
+    index: Option<(&mut value::Files, super::persist::IndexBudget)>,
+    entries: impl Fn() -> Result<I, EngineError>,
+    mut before_write: impl FnMut(usize) -> Result<(), EngineError>,
+) -> Result<(Vec<Arc<Shard>>, RewriteCounts), EngineError>
+where
+    K: Into<Cow<'a, [u8]>> + AsRef<[u8]>,
+    I: Iterator<Item = Result<(K, Value), EngineError>>,
+{
+    let limit = resources.shard_limit;
+    let maps = existing_shards
+        .iter()
+        .map(|shard| shard.open())
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut work = plan_shards(existing_shards, &maps, entries()?, limit, true)?;
+    let mut renumber = None;
+    if let Some((files, budget)) = index {
+        let mut shards = 0;
+        let mut lower_bytes = 0;
+        for item in &work {
+            match item {
+                Work::Reuse(i) => {
+                    shards += 1;
+                    lower_bytes = lower_bytes.max(existing_shards[*i].lower_bound().len());
+                }
+                Work::Rewrite(group) => {
+                    shards += group.pieces.len();
+                    for piece in &group.pieces {
+                        lower_bytes = lower_bytes.max(piece.max);
+                    }
+                }
+            }
+        }
+        if budget.needs_compaction(files, shards, lower_bytes)? {
+            // A reused shard would still address the old dictionary.
+            if work.iter().any(|item| matches!(item, Work::Reuse(_))) {
+                work = plan_shards(existing_shards, &maps, entries()?, limit, false)?;
+            }
+            renumber = Some(files.renumber());
+        }
+    }
     let mut shards = Vec::new();
     let mut counts = RewriteCounts::default();
     let mut writers = 0;
@@ -298,7 +339,7 @@ where
                 counts.rewritten_shards += group.end - group.start;
                 let upper = existing_shards
                     .get(group.end)
-                    .map(|shard| shard.lower.as_slice());
+                    .map(|shard| shard.lower_bound());
                 let base = maps[group.start..group.end]
                     .iter()
                     .flat_map(|map| map.iter().map(|(k, v)| (Cow::Borrowed(k), v)));
@@ -333,11 +374,24 @@ where
                     before_write(counts.output_shards)?;
                     writers += 1;
                     counts.peak_writers = counts.peak_writers.max(writers);
-                    let output = resources.build_shard_stream(
-                        directory,
-                        piece.layout(),
-                        merged.by_ref().take(entries),
-                    );
+                    let rows = merged.by_ref().take(entries);
+                    let output = if let Some(numbers) = &mut renumber {
+                        let mut error = None;
+                        let rows = rows.map_while(|(key, value)| match numbers.translate(value) {
+                            Ok(value) => Some((key, value)),
+                            Err(e) => {
+                                error = Some(e);
+                                None
+                            }
+                        });
+                        let output = resources.build_shard_stream(directory, piece.layout(), rows);
+                        if let Some(error) = error {
+                            return Err(error);
+                        }
+                        output
+                    } else {
+                        resources.build_shard_stream(directory, piece.layout(), rows)
+                    };
                     writers -= 1;
                     shards.push(output?);
                     counts.output_shards += 1;

@@ -149,6 +149,7 @@ impl IncrementCache {
                     _cached: Some(cached.clone()),
                 },
                 grant,
+                release_owner: parts.release_owner,
             });
             return Ok(snapshot);
         }
@@ -242,6 +243,7 @@ impl IncrementCache {
                         _cached: Some(cached.clone()),
                     },
                     grant,
+                    release_owner: parts.release_owner,
                 });
                 Ok::<_, EngineError>((snapshot, cached, built_revs))
             })

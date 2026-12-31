@@ -360,6 +360,7 @@ fn physical_boundaries_and_entry_ceiling() {
                 &[],
                 tmp.path(),
                 &res,
+                None,
                 || Ok(std::iter::once(Ok((k.as_bytes(), [0; 32])))),
                 |_| Ok(()),
             );

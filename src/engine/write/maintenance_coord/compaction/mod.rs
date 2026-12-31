@@ -14,7 +14,6 @@ use super::compaction_state::{Admission, Outcome};
 pub(crate) use super::table_core::compaction_lock as lock;
 use super::table_core::{
     Table, compaction_accounting as accounting, compaction_lock, compaction_update as update,
-    reserve_compaction_workspace,
 };
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::Catalog;
@@ -169,7 +168,8 @@ async fn prepare_selection(
         super::table_core::exact_rewrite_requested(table)?,
     );
     let catalog = ensure_catalog(table, snapshot, readers).await?;
-    let free = account_headroom(table)?;
+    let account = accounting(table)?;
+    let free = account.available();
     let now = Instant::now();
     let (installed, indexed, _, _) = super::table_core::checkpoint_debt(table)?;
     let idle = table.service.pressure.idle() && installed == indexed;
@@ -202,7 +202,6 @@ async fn prepare_selection(
     // Keep the configured policy identity stable while the adaptive input budget changes.
     settings.min_budget_bytes = settings.min_budget_bytes.min(settings.input_bytes);
     let deadline = now + table.service.config.checkpoint.retry_round_timeout;
-    let work = catalog.clone();
     let cpu = table
         .service
         .maintenance_cpu
@@ -210,13 +209,12 @@ async fn prepare_selection(
         .acquire_owned()
         .await
         .map_err(checkpoint::worker_error)?;
-    let workspace = reserve_compaction_workspace(table)?;
     let mut selected = {
         let _cpu = cpu;
-        let _workspace = workspace;
         select::choose_for_rewrite(
-            &work,
+            &catalog,
             select::Limits {
+                accounting: Some(&account),
                 io: Some((
                     remaining,
                     table.service.config.analytics_write.retry_attempts,
@@ -236,7 +234,6 @@ async fn prepare_selection(
             |candidate| excluded.contains(&candidate.identity),
         )?
     };
-    let account = accounting(table)?;
     if let Some(candidate) = &mut selected.candidate {
         let bounds_bytes = candidate
             .estimated
@@ -245,11 +242,14 @@ async fn prepare_selection(
             .chain(&candidate.witnesses)
             .map(|bounds| bounds.min.len() + bounds.max.len() + 48)
             .sum::<usize>();
-        candidate.allocation = Some(account.reserve(
-            candidate.identity.bytes()
-                + (bounds_bytes + candidate.inputs.len() * (16 + 4 * size_of::<(u64, usize)>()))
-                    as u64,
-        )?);
+        let retained = candidate.identity.bytes()
+            + (bounds_bytes + candidate.inputs.len() * (16 + 4 * size_of::<(u64, usize)>())) as u64;
+        candidate
+            .allocation
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .expect("selection owns the scratch reservation")
+            .resize("compaction state", retained, "compaction state")?;
     }
     update(table, |state| {
         state.commit_selection(
