@@ -815,3 +815,212 @@ async fn rejected_second_attempt_cannot_abort_an_uncertain_create() {
         Some("c")
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Create,
+    Drop,
+}
+
+impl Action {
+    async fn submit(self, catalog: &Catalog) -> Result<(u64, String), CatalogError> {
+        match self {
+            Self::Create => catalog
+                .create_table(
+                    events(),
+                    CreateOptions {
+                        if_not_exists: true,
+                        ..create("reuse")
+                    },
+                )
+                .await
+                .map(|r| (r.generation, r.publication_id)),
+            Self::Drop => catalog
+                .drop_table(
+                    "events",
+                    DropOptions {
+                        if_exists: true,
+                        ..drop_options("reuse")
+                    },
+                )
+                .await
+                .map(|r| (r.generation, r.publication_id)),
+        }
+    }
+
+    async fn resolve(self, catalog: &Catalog) -> Result<(u64, String), CatalogError> {
+        match self {
+            Self::Create => catalog
+                .resolve_ddl("reuse".into())
+                .await
+                .map(|r| (r.generation, r.publication_id)),
+            Self::Drop => catalog
+                .resolve_drop("reuse".into())
+                .await
+                .map(|r| (r.generation, r.publication_id)),
+        }
+    }
+}
+
+async fn rollback(old: Action, new: Action) {
+    let expiry = 1_000 + Fixture::limits().catalog.receipt_ttl.as_millis() as u64;
+    for retry in [false, true] {
+        let fixture = Fixture::default();
+        let catalog = fixture.start().await;
+        catalog.set_time(1_000);
+        let (generation, publication) = old.submit(&catalog).await.unwrap();
+        catalog.set_time(1_001);
+        let mut other = events();
+        other.name = "other".into();
+        let unrelated = catalog.create_table(other, create("other")).await.unwrap();
+        catalog.set_time(expiry);
+        fixture.fault(CurrentFault::HiddenCommit);
+        assert!(matches!(
+            new.submit(&catalog).await,
+            Err(CatalogError::OutcomeUnknown { .. })
+        ));
+        assert_eq!(fixture.requests(), (1, 1));
+        catalog.set_time(expiry - 1);
+        fixture.fault(CurrentFault::None);
+        assert_eq!(
+            catalog.resolve_ddl("other".into()).await.unwrap(),
+            unrelated
+        );
+        let wrong = match new {
+            Action::Create => Action::Drop,
+            Action::Drop => Action::Create,
+        };
+        assert!(matches!(
+            wrong.resolve(&catalog).await,
+            Err(CatalogError::Conflict(_))
+        ));
+        let changed = match new {
+            Action::Create => catalog
+                .create_table(events(), create("reuse"))
+                .await
+                .map(|_| ()),
+            Action::Drop => catalog
+                .drop_table("events", drop_options("reuse"))
+                .await
+                .map(|_| ()),
+        };
+        assert!(matches!(changed, Err(CatalogError::Conflict(_))));
+        assert_eq!(fixture.requests(), (0, 0));
+        let current = if retry {
+            new.submit(&catalog).await
+        } else {
+            new.resolve(&catalog).await
+        }
+        .unwrap();
+        assert!(current.0 > generation, "{old:?} -> {new:?}: {current:?}");
+        assert_ne!(current.1, publication);
+        assert_eq!(fixture.requests(), (0, 1));
+        catalog.close().await.unwrap();
+        let reopened = fixture.reopen().await;
+        reopened.set_time(expiry);
+        assert_eq!(new.resolve(&reopened).await.unwrap(), current);
+        reopened.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rollback_create_create() {
+    rollback(Action::Create, Action::Create).await;
+}
+#[tokio::test]
+async fn rollback_create_drop() {
+    rollback(Action::Create, Action::Drop).await;
+}
+#[tokio::test]
+async fn rollback_drop_create() {
+    rollback(Action::Drop, Action::Create).await;
+}
+#[tokio::test]
+async fn rollback_drop_drop() {
+    rollback(Action::Drop, Action::Drop).await;
+}
+
+#[derive(Clone, Copy)]
+enum PoisonAt {
+    Prepare,
+    Abort,
+    Drained,
+}
+
+async fn poisoned_history(at: PoisonAt) {
+    use crate::database::Database;
+    use crate::write::publication_tests::{Memory, configured};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = configured(&dir);
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), cfg, "db".into())
+        .await
+        .unwrap();
+    let lifecycle = db.test_lifecycle();
+    let probe = &lifecycle.probe;
+    let identity = TableHistory {
+        table_id: crate::common::identity::fresh_id(),
+        history_id: crate::common::identity::fresh_id(),
+    };
+    let definition = Arc::new(
+        events()
+            .compile(identity.clone(), &Fixture::limits().schema)
+            .unwrap(),
+    );
+    let prepare = lifecycle.prepare(definition, "create".into());
+    let outcome = match at {
+        PoisonAt::Prepare => {
+            let pause = &probe.prepare_history;
+            pause.armed.store(true, Ordering::Release);
+            let (result, ()) = tokio::join!(prepare, async {
+                pause.entered.notified().await;
+                lifecycle.poison_tables();
+                *objects.upload_failure.lock().unwrap() =
+                    Some(ObjectError::Authorization("prepare".into()));
+                pause.release.notify_one();
+            });
+            result.map(|_| ())
+        }
+        PoisonAt::Abort | PoisonAt::Drained => {
+            let prepared = prepare.await.unwrap();
+            let abort = lifecycle.abort(
+                &prepared,
+                RejectedDdl {
+                    operation: "create".into(),
+                    identity,
+                },
+            );
+            if matches!(at, PoisonAt::Abort) {
+                lifecycle.poison_tables();
+                abort.await
+            } else {
+                let pause = &probe.drained_history;
+                pause.armed.store(true, Ordering::Release);
+                tokio::join!(abort, async {
+                    pause.entered.notified().await;
+                    lifecycle.poison_tables();
+                    pause.release.notify_one();
+                })
+                .0
+            }
+        }
+    };
+    let calls = probe.abandons.load(Ordering::Acquire);
+    assert!(db.close().await.is_err());
+    assert_eq!(calls, 0, "{outcome:?}");
+    assert!(matches!(outcome, Err(CatalogError::RecoveryRequired(_))));
+}
+
+#[tokio::test]
+async fn poison_before_abort() {
+    poisoned_history(PoisonAt::Abort).await;
+}
+#[tokio::test]
+async fn poison_during_prepare_failure() {
+    poisoned_history(PoisonAt::Prepare).await;
+}
+#[tokio::test]
+async fn poison_after_drain() {
+    poisoned_history(PoisonAt::Drained).await;
+}

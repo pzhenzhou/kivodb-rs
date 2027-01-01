@@ -440,9 +440,9 @@ fn closed_history_keeps_only_its_pin() {
 #[tokio::test(start_paused = true)]
 async fn restored_floor_cannot_double_spend_borrowed_bytes() {
     let (ledger, b, a, holder) = held_floor();
-    let mut pin = grant(&ledger, &a, 60, 1);
+    let pin = grant(&ledger, &a, 60, 1);
     ledger.unregister_write_table(&a, EngineError::Dropped);
-    let mut borrow = grant(&ledger, &b, 40, 1);
+    let borrow = grant(&ledger, &b, 40, 1);
     ledger.register_write_table(a.clone());
     let check = |exclusive, floating| {
         let snapshot = ledger.write_credit_snapshot(&a);
@@ -526,9 +526,9 @@ fn retained(ledger: &Arc<Ledger>, id: &TableHistory, raw: u64, q: u64, limit: u6
 #[test]
 fn raw_growth_uses_released_q_without_an_intermediate_peak() {
     let (ledger, _, b, _hold) = held_floor();
-    let mut lease = retained(&ledger, &b, 20, 80, 1000);
+    let lease = retained(&ledger, &b, 20, 80, 1000);
     assert!(
-        resize_retained(&mut lease, 80, 20, Duration::ZERO)
+        resize_retained(&lease, 80, 20, Duration::ZERO)
             .unwrap()
             .is_none()
     );
@@ -538,9 +538,9 @@ fn raw_growth_uses_released_q_without_an_intermediate_peak() {
 #[tokio::test(start_paused = true)]
 async fn accepted_growth_precedes_waiters_and_merges_both_q_claims() {
     let (ledger, _, b, hold) = held_floor();
-    let mut lease = retained(&ledger, &b, 50, 50, 1000);
+    let lease = retained(&ledger, &b, 50, 50, 1000);
     let later = queued(&ledger, &b, 10, 1, 2);
-    let growth = resize_retained(&mut lease, 60, 70, Duration::from_secs(1))
+    let growth = resize_retained(&lease, 60, 70, Duration::from_secs(1))
         .unwrap()
         .unwrap();
     assert_eq!(ledger.credit_demand().unwrap().0.floating_deficit, 30);
@@ -569,8 +569,8 @@ async fn retained_growth_rechecks_global_q_and_refunds_raced_grants() {
     }
     for outcome in [Outcome::Merge, Outcome::Unregister, Outcome::Cancel] {
         let (ledger, a, b, hold) = held_floor();
-        let mut lease = retained(&ledger, &b, 50, 50, 70);
-        let mut growth = resize_retained(&mut lease, 60, 70, Duration::from_secs(1))
+        let lease = retained(&ledger, &b, 50, 50, 70);
+        let mut growth = resize_retained(&lease, 60, 70, Duration::from_secs(1))
             .unwrap()
             .unwrap();
         hold.shrink(RAW_RETAINED, 880);

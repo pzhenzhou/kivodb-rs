@@ -380,12 +380,7 @@ pub(super) async fn finish(head: Deferred) -> Result<Prepared, EngineError> {
     if let Some(waiter) = growth {
         // No CPU permit, lookup pin, table lock or WAL permit spans this wait.
         let extra = waiter.acquire().await?;
-        prepared
-            .accepted
-            .lease
-            .lock()
-            .map_err(|_| poisoned(&prepared.accepted.table))?
-            .merge(extra);
+        prepared.accepted.lease.merge(extra);
     }
     Ok(prepared)
 }
@@ -665,11 +660,9 @@ fn materialize(
                     config.wal.max_record_bytes,
                 ));
             }
-            accepted.lease.lock().map_err(|_| poisoned(table))?.resize(
-                "accepted bytes",
-                required,
-                "update materialization",
-            )?;
+            accepted
+                .lease
+                .resize("accepted bytes", required, "update materialization")?;
             {
                 let mut gate = table.gate.lock().map_err(|_| poisoned(table))?;
                 let pending = gate.pending_bytes.saturating_add(required - previous);
@@ -745,7 +738,7 @@ fn materialize(
         });
     }
     let growth = {
-        let mut lease = accepted.lease.lock().map_err(|_| poisoned(table))?;
+        let lease = &accepted.lease;
         #[cfg(test)]
         if !is_patch {
             *table.hooks.mutation_credit.lock().unwrap() = Some([
@@ -755,7 +748,7 @@ fn materialize(
                 state,
             ]);
         }
-        crate::resources::write_credit::resize_retained(&mut lease, raw, state, growth_timeout)?
+        crate::resources::write_credit::resize_retained(lease, raw, state, growth_timeout)?
             .map(Box::new)
     };
     accepted.q_workspace.store(workspace, Ordering::Release);

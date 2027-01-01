@@ -16,6 +16,7 @@ pub(super) use super::checkpoint_round::{
     OrphanSummary, PendingPublication, PreparedPublish, ResolutionStart, Round, RoundSnapshot,
     Step,
 };
+use super::lanes::ServiceHealth;
 use super::proposal::{Backend, Bundle, Proposal, UnavailableBackend};
 use crate::api::CheckpointPhase;
 use crate::authority::Head;
@@ -50,6 +51,7 @@ struct Outcome {
     last_remote_error: Option<EngineError>,
 }
 pub(in crate::write) struct CheckpointState {
+    health: Arc<ServiceHealth>,
     #[cfg(test)]
     install_window: Option<super::install_window::InstallWindow>,
     pressure: super::checkpoint_round::Activity,
@@ -76,9 +78,16 @@ pub(in crate::write) struct CheckpointState {
 
 impl Default for CheckpointState {
     fn default() -> Self {
+        Self::initial(Arc::default())
+    }
+}
+
+impl CheckpointState {
+    fn initial(health: Arc<ServiceHealth>) -> Self {
         Self {
             #[cfg(test)]
             install_window: None,
+            health,
             pressure: Default::default(),
             deferred: None,
             credit_cut: false,
@@ -105,10 +114,13 @@ impl Default for CheckpointState {
 use super::failed;
 
 impl CheckpointState {
-    pub(in crate::write) fn new(pressure: crate::resources::pressure::Pressure) -> Self {
+    pub(in crate::write) fn new(
+        pressure: crate::resources::pressure::Pressure,
+        health: Arc<ServiceHealth>,
+    ) -> Self {
         Self {
             pressure: super::checkpoint_round::Activity::new(pressure),
-            ..Self::default()
+            ..Self::initial(health)
         }
     }
 
@@ -485,6 +497,7 @@ impl CheckpointState {
                 completion: watch::channel(None).0,
             });
             return Ok(EnqueueBuild::Existing(PendingCheckpointBuild {
+                health: self.health.clone(),
                 completion: deferred.completion.subscribe(),
             }));
         }
@@ -495,6 +508,7 @@ impl CheckpointState {
         }
         if !matches!(self.round, Round::Idle) {
             return Ok(EnqueueBuild::Existing(PendingCheckpointBuild {
+                health: self.health.clone(),
                 completion: self.completion.subscribe(),
             }));
         }
@@ -525,6 +539,7 @@ impl CheckpointState {
         self.utilization = Utilization::default();
         self.completion = completion;
         let waiter = PendingCheckpointBuild {
+            health: self.health.clone(),
             completion: self.completion.subscribe(),
         };
         if target.csn == checkpoint && !index_metadata_requested {
@@ -767,6 +782,7 @@ impl CheckpointState {
 
     fn join(&self, id: &str) -> PublicationWaiter {
         PublicationWaiter {
+            health: self.health.clone(),
             publication_id: id.into(),
             completion: self.published.subscribe(),
         }

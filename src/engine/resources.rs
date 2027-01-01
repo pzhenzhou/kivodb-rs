@@ -280,9 +280,7 @@ impl Ledger {
     ) -> Option<(write_credit::CreditDemand, Vec<write_credit::Borrower>)> {
         let mut tx = self.lock();
         let state = &mut *tx.state;
-        state
-            .write_credit
-            .demand(&mut state.charges, tokio::time::Instant::now())
+        state.write_credit.demand(&mut state.charges)
     }
 
     pub(crate) fn register_write_table(&self, identity: TableHistory) {
@@ -346,13 +344,7 @@ impl Ledger {
             }
         }
         if let Some((history, required)) = write_credit::credit_bytes_for_claims(&claims) {
-            match transaction.try_admission(
-                &history,
-                &claims,
-                required,
-                phase,
-                tokio::time::Instant::now(),
-            )? {
+            match transaction.try_admission(&history, &claims, required, phase)? {
                 write_credit::Immediate::Granted => {
                     return Ok(Lease::from_reserved(self.clone(), claims));
                 }
@@ -435,10 +427,10 @@ impl Lease {
     }
 
     /// Return a split lease to its original owner without releasing ledger capacity.
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&self, mut other: Self) {
         assert!(Arc::ptr_eq(&self.ledger, &other.ledger));
-        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
-        let mut theirs = other.claims.lock().unwrap_or_else(|e| e.into_inner());
+        let theirs = other.claims.get_mut().expect("owned split claims");
+        let mut mine = self.claims.lock().expect("merge into live reservation");
         for claim in theirs.drain(..) {
             let target = mine
                 .iter_mut()
@@ -502,8 +494,8 @@ impl Lease {
     /// Release excess capacity above `max_amount` for `dimension` through a shared lease.
     /// Never increases a reservation and cannot fail.
     pub fn shrink(&self, dimension: &'static str, max_amount: u64) {
-        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
+        let mut mine = self.claims.lock().expect("shrink live reservation");
         let state = &mut *transaction.state;
         let mut released_table: Option<TableHistory> = None;
         let mut any_write_released = false;
@@ -528,11 +520,9 @@ impl Lease {
             }
         }
         if any_write_released {
-            state.write_credit.wake_waiters(
-                &mut state.charges,
-                released_table.as_ref(),
-                tokio::time::Instant::now(),
-            );
+            state
+                .write_credit
+                .wake_waiters(&mut state.charges, released_table.as_ref());
         }
     }
 
@@ -544,16 +534,14 @@ impl Lease {
     }
 
     pub fn resize(
-        &mut self,
+        &self,
         dimension: &'static str,
         amount: u64,
         phase: &'static str,
     ) -> Result<(), EngineError> {
-        let mine = self
-            .claims
-            .get_mut()
-            .map_err(|_| Lease::poisoned_claims())?;
         let mut tx = self.ledger.lock();
+        let mut claims = self.claims.lock().map_err(|_| Lease::poisoned_claims())?;
+        let mine = claims.as_mut_slice();
         let targets = [(dimension, amount)];
         if let Some(short) = tx.reserve_resize(mine, &targets, phase)? {
             return Err(EngineError::ReservationRejected(Arc::new(short)));
@@ -646,11 +634,9 @@ impl Transaction<'_> {
             state.upload.wake_front();
         }
         if any_write_released {
-            state.write_credit.wake_waiters(
-                &mut state.charges,
-                released_table,
-                tokio::time::Instant::now(),
-            );
+            state
+                .write_credit
+                .wake_waiters(&mut state.charges, released_table);
         }
     }
 }
@@ -695,11 +681,9 @@ impl Drop for Lease {
             state.upload.wake_front();
         }
         if any_write_released {
-            state.write_credit.wake_waiters(
-                &mut state.charges,
-                released_table.as_ref(),
-                tokio::time::Instant::now(),
-            );
+            state
+                .write_credit
+                .wake_waiters(&mut state.charges, released_table.as_ref());
         }
     }
 }
@@ -817,7 +801,7 @@ mod tests {
         drop(first);
         assert_eq!(ledger.used("bytes"), 8);
         drop(second);
-        let mut zero = ledger
+        let zero = ledger
             .reserve(
                 &mut ledger.lock(),
                 vec![Claim::global("bytes", 0, 8)],

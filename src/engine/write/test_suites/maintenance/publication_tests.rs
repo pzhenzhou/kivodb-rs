@@ -83,7 +83,7 @@ pub(crate) struct Memory {
     pub(crate) ranges: Mutex<RangeReads>,
     pub(super) mode: std::sync::atomic::AtomicU8,
     pub(super) hide_publication: AtomicBool,
-    pub(super) upload_failure: Mutex<Option<ObjectError>>,
+    pub(crate) upload_failure: Mutex<Option<ObjectError>>,
     // Transient failures remaining and bytes observed at the object store.
     pub(super) manifest_fault: Mutex<Option<(usize, u64)>>,
     pub(super) attempts: Mutex<Vec<(ObjectBytes, WriteCondition)>>,

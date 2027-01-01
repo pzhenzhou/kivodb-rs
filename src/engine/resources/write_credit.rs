@@ -133,6 +133,8 @@ struct Usage {
 
 #[derive(Default, Debug)]
 pub(super) struct WriteCreditState {
+    #[cfg(test)]
+    clock: Option<tokio::sync::watch::Sender<Instant>>,
     enabled: bool,
     config: Option<WriteCreditConfig>,
     exclusive_allocated: u64,
@@ -160,6 +162,22 @@ impl WriteCreditState {
             floating_limit: config.total_write_limit,
             config: Some(config),
             ..Self::default()
+        }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return *clock.borrow();
+        }
+        Instant::now()
+    }
+
+    fn deadline(&self, timeout: Duration) -> CreditDeadline {
+        CreditDeadline {
+            at: self.now() + timeout,
+            #[cfg(test)]
+            clock: self.clock.as_ref().map(|c| c.subscribe()),
         }
     }
 
@@ -205,7 +223,7 @@ impl WriteCreditState {
         }
         self.rr_order.retain(|id| id != identity);
         self.gc_closed_table(identity);
-        self.wake_waiters(charges, None, Instant::now());
+        self.wake_waiters(charges, None);
     }
 
     fn gc_closed_table(&mut self, identity: &TableHistory) {
@@ -374,7 +392,7 @@ impl WriteCreditState {
         }
         if exposed_head {
             // A smaller successor may fit without another lease release.
-            self.wake_waiters(charges, None, Instant::now());
+            self.wake_waiters(charges, None);
         } else {
             self.demand_changed();
         }
@@ -387,12 +405,11 @@ impl WriteCreditState {
         &mut self,
         charges: &mut HashMap<Key, u64>,
         released_table: Option<&TableHistory>,
-        now: Instant,
     ) {
         if self.rr_order.is_empty() {
             return;
         }
-        self.prune_expired(now);
+        self.prune_expired(self.now());
         self.grant_waiters(charges, released_table);
     }
 
@@ -544,24 +561,22 @@ pub(crate) struct WriteCreditWaiter {
     waiter_id: u64,
     credit_needed: u64,
     timeout: Duration,
-    deadline: Instant,
+    deadline: CreditDeadline,
     rx: GrantReceiver,
     kind: WaitKind,
     settled: bool,
 }
 
 pub(crate) fn resize_retained(
-    lease: &mut Lease,
+    lease: &Lease,
     raw: u64,
     q: u64,
     timeout: Duration,
 ) -> Result<Option<WriteCreditWaiter>, EngineError> {
     let mut targets = [(RAW_RETAINED, raw), (Q_RETAINED, q)];
-    let mine = lease
-        .claims
-        .get_mut()
-        .map_err(|_| Lease::poisoned_claims())?;
     let mut tx = lease.ledger.lock();
+    let mut claims = lease.claims.lock().map_err(|_| Lease::poisoned_claims())?;
+    let mine = claims.as_mut_slice();
     let waiter = if let Some(short) = tx.reserve_resize(mine, &targets, "decided mutation")? {
         if timeout.is_zero() || raw + q > short.limit {
             return Err(EngineError::ReservationRejected(Arc::new(short)));
@@ -604,6 +619,26 @@ fn split_growth(mine: &[Claim], targets: &mut [(&'static str, u64)], required: u
     growth
 }
 
+struct CreditDeadline {
+    at: Instant,
+    #[cfg(test)]
+    clock: Option<tokio::sync::watch::Receiver<Instant>>,
+}
+
+impl CreditDeadline {
+    async fn receive(&mut self, rx: &mut GrantReceiver) -> Option<Result<Vec<Claim>, EngineError>> {
+        #[cfg(test)]
+        if let Some(clock) = &mut self.clock {
+            tokio::select! {
+                biased;
+                result = rx => return result.ok(),
+                _ = clock.wait_for(|now| *now >= self.at) => return None,
+            }
+        }
+        time::timeout_at(self.at, rx).await.ok()?.ok()
+    }
+}
+
 impl WriteCreditWaiter {
     fn enqueue(
         tx: &mut Transaction<'_>,
@@ -614,8 +649,8 @@ impl WriteCreditWaiter {
         claims: Vec<Claim>,
         timeout: Duration,
     ) -> Result<WriteCreditWaiter, EngineError> {
-        let deadline = Instant::now() + timeout;
-        let (waiter_id, rx) = tx.queue_write(identity, credit_needed, kind, claims, deadline)?;
+        let (waiter_id, rx, deadline) =
+            tx.queue_write(identity, credit_needed, kind, claims, timeout)?;
         Ok(WriteCreditWaiter {
             ledger: ledger.clone(),
             identity: identity.clone(),
@@ -630,17 +665,12 @@ impl WriteCreditWaiter {
     }
 
     pub(crate) async fn acquire(mut self) -> Result<Lease, EngineError> {
-        let outcome = time::timeout_at(self.deadline, &mut self.rx).await;
-        match outcome {
-            Ok(Ok(Ok(claims))) => {
+        match self.deadline.receive(&mut self.rx).await {
+            Some(result) => {
                 self.settled = true;
-                Ok(Lease::from_reserved(self.ledger.clone(), claims))
+                result.map(|claims| Lease::from_reserved(self.ledger.clone(), claims))
             }
-            Ok(Ok(Err(error))) => {
-                self.settled = true;
-                Err(error)
-            }
-            Ok(Err(_)) | Err(_) => {
+            None => {
                 // Remove waiter from queue; if a grant raced right before drop,
                 // refund it cleanly outside the lock.
                 self.settled = true;
@@ -695,6 +725,18 @@ pub(super) enum Immediate {
     Blocked { table_limit: u64 },
 }
 
+#[cfg(test)]
+impl Ledger {
+    // All executors on this ledger observe the same admission deadline.
+    pub(crate) fn pause_credit_clock(&self) -> tokio::sync::watch::Sender<Instant> {
+        let mut tx = self.lock();
+        let credit = &mut tx.state.write_credit;
+        let (clock, _) = tokio::sync::watch::channel(credit.now());
+        credit.clock = Some(clock.clone());
+        clock
+    }
+}
+
 impl Transaction<'_> {
     pub(super) fn try_admission(
         &mut self,
@@ -702,12 +744,11 @@ impl Transaction<'_> {
         claims: &[Claim],
         needed: u64,
         phase: &'static str,
-        now: Instant,
     ) -> Result<Immediate, EngineError> {
         let state = &mut *self.state;
         state
             .write_credit
-            .try_grant_write(&mut state.charges, identity, claims, needed, phase, now)
+            .try_grant_write(&mut state.charges, identity, claims, needed, phase)
     }
 
     fn queue_write(
@@ -716,8 +757,8 @@ impl Transaction<'_> {
         credit_needed: u64,
         kind: WaitKind,
         claims: Vec<Claim>,
-        deadline: Instant,
-    ) -> Result<(u64, GrantReceiver), EngineError> {
+        timeout: Duration,
+    ) -> Result<(u64, GrantReceiver, CreditDeadline), EngineError> {
         use crate::common::metrics::Pressure;
         let blocker = if let Some(c) = claims.iter().find(|c| c.amount > self.available(c)) {
             match c.key.dimension {
@@ -731,15 +772,16 @@ impl Transaction<'_> {
         } else {
             Pressure::Credit
         };
+        let deadline = self.state.write_credit.deadline(timeout);
         let (waiter_id, rx, first) = self.state.write_credit.enqueue_waiter(
             identity,
             credit_needed,
             kind,
             claims,
-            deadline,
+            deadline.at,
         )?;
         if first { blocker } else { Pressure::Fifo }.add(1);
-        Ok((waiter_id, rx))
+        Ok((waiter_id, rx, deadline))
     }
 
     fn cancel_write_waiter(&mut self, identity: &TableHistory, id: u64) {
@@ -764,10 +806,9 @@ impl WriteCreditState {
         claims: &[Claim],
         credit_needed: u64,
         phase: &'static str,
-        now: Instant,
     ) -> Result<Immediate, EngineError> {
         let table_limit = self.check_write_credit(identity, credit_needed, phase)?;
-        self.expire_waiters(charges, now);
+        self.expire_waiters(charges, self.now());
         if self.has_waiters(identity)
             || !claims_fit(charges, claims)
             || self.try_charge(identity, credit_needed).is_err()
@@ -844,10 +885,9 @@ pub(crate) fn admit_write(
             )));
         }
     }
-    let now = Instant::now();
     let Immediate::Blocked {
         table_limit: table_max,
-    } = tx.try_admission(identity, &claims, credit_needed, phase, now)?
+    } = tx.try_admission(identity, &claims, credit_needed, phase)?
     else {
         return Ok(WriteAdmission::Granted(Lease::from_reserved(
             ledger.clone(),

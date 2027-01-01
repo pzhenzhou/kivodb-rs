@@ -61,7 +61,10 @@ async fn setup(
     (db, tables)
 }
 
-async fn standard(dir: &tempfile::TempDir, names: &[&str]) -> (Database<Memory>, Vec<WriteTable>) {
+pub(super) async fn standard(
+    dir: &tempfile::TempDir,
+    names: &[&str],
+) -> (Database<Memory>, Vec<WriteTable>) {
     setup(dir, names, 8 << 20, 2 << 20, Duration::from_secs(3)).await
 }
 
@@ -100,7 +103,7 @@ fn checkpoint(table: &WriteTable) -> u64 {
     table.watermarks().unwrap().checkpointed().csn
 }
 
-async fn fill(table: &WriteTable, n: i64) {
+pub(super) async fn fill(table: &WriteTable, n: i64) {
     for i in 0..n {
         let r = table.put(batch(i, 400)).await.unwrap();
         table.await_indexed(r.commit_point()).await.unwrap();
@@ -109,6 +112,15 @@ async fn fill(table: &WriteTable, n: i64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inflight_borrower_survives_zero_cut() {
+    two_cuts(Duration::from_millis(499)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inflight_borrower_expires_before_late_second_cut() {
+    two_cuts(Duration::from_millis(500)).await;
+}
+
+async fn two_cuts(elapsed: Duration) {
     let dir = tempfile::tempdir().unwrap();
     let (db, tables) = setup(
         &dir,
@@ -119,34 +131,88 @@ async fn inflight_borrower_survives_zero_cut() {
     )
     .await;
     let (a, b) = (&tables[0], &tables[1]);
-    a.inner.hooks.pause_ingest.store(true, Ordering::Release);
+    let ledger = &a.inner.service.resources;
+    let clock = ledger.pause_credit_clock();
     let mut writes = Vec::new();
+    let hooks = &a.inner.hooks;
+    hooks.pause_ingest.store(true, Ordering::Release);
+    // Hold the suffix until the first cut captures exactly one revision.
+    let install = &a.inner.publication_hooks;
+    install.arm(CheckpointPhase::PrepareInstall);
     for i in 1..=4 {
         writes.push(a.submit_put(batch(i, 105)).await.unwrap());
+        if i == 1 {
+            until(|| hooks.ingest_entered.load(Ordering::Acquire)).await;
+            hooks.next_ingest.armed.store(true, Ordering::Release);
+        }
     }
-    until(|| a.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
     assert_eq!(a.watermarks().unwrap().committed().csn, 0);
     let waiting = tokio::spawn({
         let b = b.clone();
         async move { b.submit_put(batch(10, 435)).await }
     });
-    until(|| {
-        b.inner
-            .service
-            .resources
-            .write_credit_snapshot(b.identity())
-            .waiters
-            == 1
-    })
-    .await;
-    a.inner.hooks.release();
+    until(|| ledger.write_credit_snapshot(b.identity()).waiters == 1).await;
+    assert_eq!(checkpoint(a), 0);
+    hooks.release();
+    until(|| install.entered.load(Ordering::Acquire)).await;
+    assert_eq!(a.checkpoint_sample().target.unwrap().csn, 1);
+    hooks.next_ingest.release.notify_one();
     for write in writes {
-        write.wait().await.unwrap();
+        a.await_indexed(write.wait().await.unwrap().commit_point())
+            .await
+            .unwrap();
     }
+    a.inner.checkpoint_hooks.hold();
+    install.release.notify_one();
+    until(|| a.inner.checkpoint_hooks.entered()).await;
+    let s = ledger.write_credit_snapshot(b.identity());
+    assert_eq!(checkpoint(a), 1);
+    assert_eq!(a.checkpoint_sample().target.unwrap().csn, 4);
+    let available = s.exclusive_limit + s.floating_limit - s.floating_used;
+    assert_eq!(available, 3_630_185);
+    assert_eq!(ledger.credit_demand().unwrap().0.floating_deficit, 13_932);
+    assert_eq!(s.waiters, 1);
+    assert!(!waiting.is_finished());
+    clock.send_modify(|now| *now += elapsed);
+    let before_deadline = elapsed < Duration::from_millis(500);
+    if before_deadline {
+        a.inner.checkpoint_hooks.release();
+    }
+    until(|| waiting.is_finished()).await;
     let result = waiting.await.unwrap();
-    assert!(result.is_ok(), "C={}, waiter={result:?}", checkpoint(a));
-    result.unwrap().wait().await.unwrap();
-    assert!(checkpoint(a) > 0);
+    if before_deadline {
+        assert!(result.is_ok(), "C={}, waiter={result:?}", checkpoint(a));
+        result.unwrap().wait().await.unwrap();
+        assert_eq!(checkpoint(a), 4);
+    } else {
+        a.inner.checkpoint_hooks.release();
+        let Err(EngineError::AdmissionTimeout {
+            waited,
+            needed_bytes,
+            available_bytes,
+            ..
+        }) = result
+        else {
+            panic!("expected admission timeout, got {result:?}");
+        };
+        assert_eq!(waited, Duration::from_millis(500));
+        assert_eq!((needed_bytes, available_bytes), (3_644_117, 3_630_185));
+        until(|| {
+            checkpoint(a) == 4 && ledger.write_credit_snapshot(a.identity()).exclusive_used == 0
+        })
+        .await;
+        let end = ledger.write_credit_snapshot(b.identity());
+        assert_eq!(
+            (
+                end.exclusive_used,
+                end.floating_used,
+                end.waiters,
+                end.waiting_bytes
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(b.watermarks().unwrap().committed().csn, 0);
+    }
     db.close().await.unwrap();
 }
 
@@ -450,7 +516,7 @@ async fn history_limit_without_shared_deficit_preserves_local_progress() {
     let (demand, borrowers) = local.inner.service.resources.credit_demand().unwrap();
     assert_eq!((demand.floating_deficit, demand.global_q_deficit), (0, 0));
     assert_eq!(borrowers.len(), 1);
-    assert!(borrowers[0].local_deficit);
+    assert!(borrowers[0].local_history_deficit);
     local.inner.checkpoint_hooks.release();
     drop(waiter.acquire().await.unwrap());
     assert_eq!((checkpoint(local), checkpoint(other)), (1, 0));
@@ -547,4 +613,40 @@ async fn poisoned_abort_cannot_restore_the_floor() {
     drop(pin);
     let _ = db.close().await;
     assert_eq!(observed, (true, true, 60));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_indexed_borrower_requires_local_floor_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, tables) = standard(&dir, &["local", "pinned"]).await;
+    let (a, b) = (&tables[0], &tables[1]);
+    let ledger = &a.inner.service.resources;
+    let r = a.put(batch(1, 100)).await.unwrap();
+    a.await_indexed(r.commit_point()).await.unwrap();
+    fill(b, 3).await;
+    let pinned = b.read_view().unwrap();
+    b.request_maintenance().unwrap();
+    until(|| checkpoint(b) == 3 && b.checkpoint_sample().phase == CheckpointPhase::Idle).await;
+    assert_idle_after_turn(a, 0).await;
+    let snapshot = || ledger.write_credit_snapshot(b.identity());
+    let borrowed = snapshot().table_floating_used;
+    let local = ledger.write_credit_snapshot(a.identity());
+    assert_eq!(local.table_floating_used, 0);
+    assert!(local.exclusive_used > 0 && borrowed > 0);
+    a.inner.checkpoint_hooks.hold();
+    let scans = a.tables.scans();
+    let waiter = short_by(a, 1);
+    until(|| a.tables.scans() >= scans + 2).await;
+    let directed = a.inner.credit_pressure_generation.load(Ordering::Acquire);
+    a.inner.checkpoint_hooks.release();
+    let result = waiter.acquire().await;
+    let cuts = (checkpoint(a), checkpoint(b));
+    let held = snapshot().table_floating_used;
+    drop(pinned);
+    until(|| snapshot().table_floating_used == 0).await;
+    drop(result.unwrap());
+    assert_eq!(cuts, (1, 3));
+    assert_ne!(directed, 0, "coordinator omitted A");
+    assert_eq!(held, borrowed);
+    db.close().await.unwrap();
 }

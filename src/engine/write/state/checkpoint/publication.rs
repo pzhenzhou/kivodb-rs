@@ -7,6 +7,7 @@ use tokio::sync::watch;
 
 use super::checkpoint_local::{CatchUp, ConfirmedLocal, LocalSample};
 use super::checkpoint_remote::Remote;
+use super::lanes::ServiceHealth;
 use super::proposal::{Bundle, Proposal};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
@@ -75,15 +76,20 @@ pub(in crate::write) struct PendingPublication {
 
 async fn wait_for_completion<T: Clone>(
     mut receiver: watch::Receiver<Option<Result<T, EngineError>>>,
+    health: &ServiceHealth,
 ) -> Result<T, EngineError> {
+    let mut changed = health.subscribe();
     loop {
         if let Some(result) = receiver.borrow_and_update().clone() {
             return result;
         }
-        receiver
-            .changed()
-            .await
-            .map_err(|_| crate::write::failed())?;
+        if health.is_failed() {
+            return Err(crate::write::failed());
+        }
+        tokio::select! {
+            result = receiver.changed() => result.map_err(|_| crate::write::failed())?,
+            result = changed.changed() => result.map_err(|_| crate::write::failed())?,
+        }
     }
 }
 
@@ -91,6 +97,7 @@ async fn wait_for_completion<T: Clone>(
 #[must_use]
 #[derive(Clone)]
 pub struct PublicationWaiter {
+    pub(in crate::write) health: Arc<ServiceHealth>,
     /// Identity of the publication. Waiters that join it report the same value.
     pub publication_id: String,
     pub(in crate::write) completion: watch::Receiver<Option<Result<CommitPoint, EngineError>>>,
@@ -100,7 +107,7 @@ impl PublicationWaiter {
     /// Wait for the publication result: the checkpoint CSN or its error.
     /// Returns the component failure error when the owner ends without a result.
     pub async fn wait(self) -> Result<CommitPoint, EngineError> {
-        wait_for_completion(self.completion).await
+        wait_for_completion(self.completion, &self.health).await
     }
 }
 
@@ -180,12 +187,13 @@ pub struct CheckpointSample {
 /// Cancellation drops only observation. Build and cleanup remain service-owned.
 #[derive(Clone)]
 pub struct PendingCheckpointBuild {
+    pub(in crate::write) health: Arc<ServiceHealth>,
     pub(in crate::write) completion: watch::Receiver<Option<Result<LocalReady, EngineError>>>,
 }
 
 impl PendingCheckpointBuild {
     pub async fn wait(self) -> Result<LocalReady, EngineError> {
-        wait_for_completion(self.completion).await
+        wait_for_completion(self.completion, &self.health).await
     }
 }
 

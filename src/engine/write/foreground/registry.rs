@@ -111,7 +111,8 @@ async fn poisoned_registry_fails_service_on_borrower_snapshot() {
         identity: tables[0].inner.definition.identity().clone(),
         floating_used: 1,
         q_used: 0,
-        local_deficit: false,
+        local_history_deficit: false,
+        local_credit_deficit: 0,
     };
     assert!(!service.health.is_failed());
     assert!(registry.borrowers(vec![borrower]).next().is_none());

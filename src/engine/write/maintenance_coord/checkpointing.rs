@@ -7,14 +7,14 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::checkpoint_state::{CheckpointSample, Cleanup, EnqueueBuild, PendingCheckpointBuild};
 use super::table_core::{
     Table, check_available, compaction_update, compaction_work, index_metadata_requested,
-    mark_service_failed,
+    mark_service_failed, poisoned,
 };
 use crate::checkpoint;
 use crate::domain::error::EngineError;
 use crate::write::failed;
 
 fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, EngineError> {
-    let publication = table.publication.lock().map_err(|_| failed())?;
+    let publication = table.publication.lock().map_err(|_| poisoned(table))?;
     let view = &publication.index.view;
     let c = view.checkpoint_csn();
     let q = view.indexed_csn();
@@ -68,11 +68,11 @@ pub(super) fn request_build(
     table: &Arc<Table>,
     intent: BuildIntent,
 ) -> Result<PendingCheckpointBuild, EngineError> {
-    let gate = table.gate.lock().map_err(|_| failed())?;
+    let gate = table.gate.lock().map_err(|_| poisoned(table))?;
     check_available(table, &gate)?;
     let input = capture_build_input(table)?;
     let metadata_requested = index_metadata_requested(table, input.capture())?;
-    let mut state = table.checkpoint.lock().map_err(|_| failed())?;
+    let mut state = table.checkpoint.lock().map_err(|_| poisoned(table))?;
     let waiter = match state.enqueue_build(
         input,
         metadata_requested,
@@ -92,12 +92,18 @@ pub(super) fn request_build(
 }
 
 pub(super) fn sample(table: &Table) -> CheckpointSample {
-    let publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sample = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sample();
+    let unavailable = || {
+        let mut sample = super::checkpoint_state::CheckpointState::default().sample();
+        sample.failure = Some(poisoned(table));
+        sample
+    };
+    let Ok(publication) = table.publication.lock() else {
+        return unavailable();
+    };
+    let mut sample = match table.checkpoint.lock() {
+        Ok(state) => state.sample(),
+        Err(_) => return unavailable(),
+    };
     sample.pause_age = publication
         .index
         .pause
@@ -113,18 +119,22 @@ pub(super) fn sample(table: &Table) -> CheckpointSample {
 pub(super) async fn discard_local(table: &Arc<Table>) -> Result<(), EngineError> {
     let mut idle = table.checkpoint_idle.subscribe();
     let task = {
-        let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = table.gate.lock().map_err(|_| poisoned(table))?;
         gate.check_lifecycle()?;
         match begin_cleanup(table) {
             Ok(directory) => {
                 let owner = table.clone();
+                let task = table.checkpoint_task();
                 Some(
                     owner
                         .service
                         .executors
                         .checkpoint
                         .clone()
-                        .spawn(async move { finish_cleanup(&owner, directory).await }),
+                        .spawn(async move {
+                            let _task = task;
+                            finish_cleanup(&owner, directory).await
+                        }),
                 )
             }
             Err(EngineError::ResourceExhausted {
@@ -136,17 +146,24 @@ pub(super) async fn discard_local(table: &Arc<Table>) -> Result<(), EngineError>
     if let Some(task) = task {
         return task.await.map_err(checkpoint::worker_error)?;
     }
+    let mut health = table.service.health.subscribe();
     loop {
         idle.borrow_and_update();
         if let Some(result) = table
             .checkpoint
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| poisoned(table))?
             .cleanup_finished_result()
         {
             return result;
         }
-        idle.changed().await.map_err(checkpoint::worker_error)?;
+        if table.service.health.is_failed() {
+            return Err(failed());
+        }
+        tokio::select! {
+            result = idle.changed() => result.map_err(checkpoint::worker_error)?,
+            result = health.changed() => result.map_err(checkpoint::worker_error)?,
+        }
     }
 }
 
@@ -165,11 +182,10 @@ pub(super) async fn turn(
         .acquire_owned()
         .await
         .expect("checkpoint CPU pool open");
-    let (backend, deadline) = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .record_build_started();
+    let (backend, deadline) = match table.checkpoint.lock() {
+        Ok(mut state) => state.record_build_started(),
+        Err(_) => return mark_service_failed(&table.service),
+    };
     let directory = checkpoint::build::Directory::reserved(
         std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
         permit,
@@ -184,7 +200,9 @@ pub(super) async fn turn(
     drop(cpu);
     let built = backend.build(input, directory, config, deadline).await;
     let credit_ready = {
-        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = table.checkpoint.lock() else {
+            return mark_service_failed(&table.service);
+        };
         state.complete_build(&table.checkpoint_idle, built);
         state.credit_ready()
     };
@@ -202,7 +220,7 @@ fn begin_cleanup(table: &Table) -> Result<Cleanup, EngineError> {
     table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| poisoned(table))?
         .begin_cleanup(table.definition.identity(), &table.checkpoint_idle)
 }
 
@@ -238,7 +256,7 @@ pub(super) async fn finish_cleanup(
     let recapture = table
         .checkpoint
         .lock()
-        .map_err(|_| failed())?
+        .map_err(|_| poisoned(table))?
         .has_deferred();
     let recaptured = if compacting || recapture {
         Some(capture_build_input(table)?)
@@ -261,7 +279,7 @@ pub(super) async fn finish_cleanup(
     let enqueue = table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| poisoned(table))?
         .complete_cleanup(
             &table.checkpoint_idle,
             &outcome,
@@ -277,18 +295,18 @@ pub(super) async fn finish_cleanup(
             state.settle(&table.service.config.compaction)
         })?;
         let work = compaction_work(table)?;
-        work.lock().map_err(|_| failed())?.settled();
+        work.lock().map_err(|_| poisoned(table))?.settled();
     }
     if enqueue {
         table.service.checkpoint_lane.request(table);
     } else if outcome.is_ok() && !table.index_stopped.load(Ordering::Acquire) {
         let has_remaining = {
-            let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+            let p = table.publication.lock().map_err(|_| poisoned(table))?;
             p.index.view.checkpoint_csn() < p.index.view.indexed_csn()
         };
         let parked = compaction_work(table)?
             .lock()
-            .map_err(|_| failed())?
+            .map_err(|_| poisoned(table))?
             .ready();
         if has_remaining || parked {
             table.service.maintenance_lane.request(table);

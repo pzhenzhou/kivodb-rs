@@ -25,6 +25,8 @@ struct Control {
     done: watch::Receiver<Option<CatalogCloseReport>>,
 }
 enum Command {
+    #[cfg(test)]
+    SetTime(u64),
     Drop {
         name: String,
         options: DropOptions,
@@ -90,6 +92,8 @@ struct Owner<O: MetadataObjects, L: TableLifecycle> {
     view: View,
     pending: Option<Pending<L::Prepared>>,
     stopped: Option<Stop>,
+    #[cfg(test)]
+    time: Option<u64>,
 }
 impl Catalog {
     pub(crate) async fn start<O: MetadataObjects, L: TableLifecycle>(
@@ -141,6 +145,8 @@ impl Catalog {
             view,
             pending: None,
             stopped: None,
+            #[cfg(test)]
+            time: None,
         };
         tokio::spawn(async move {
             owner.run(receiver, done).await;
@@ -151,6 +157,11 @@ impl Catalog {
                 done: complete,
             }),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_time(&self, time: u64) {
+        self.send(Command::SetTime(time)).unwrap();
     }
 
     fn send(&self, command: Command) -> Result<(), CatalogError> {
@@ -292,6 +303,8 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
     ) {
         while let Some(command) = receiver.recv().await {
             match command {
+                #[cfg(test)]
+                Command::SetTime(time) => self.time = Some(time),
                 Command::Drop {
                     name,
                     options,
@@ -341,17 +354,36 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         done.send_replace(Some(report));
     }
 
+    fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(time) = self.time {
+            return time;
+        }
+        now_ms()
+    }
+
+    // A pending reuse owns this ID even if a clock rollback makes its
+    // predecessor visible again in the installed snapshot.
+    fn installed(&self, operation: &str) -> Option<&disk::Snapshot> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.receipt.operation_id == operation)
+        {
+            return None;
+        }
+        Some(&self.view.snapshot)
+    }
+
     fn create_receipt(&self, operation: &str, now: u64) -> Option<&DdlReceipt> {
-        self.view
-            .snapshot
+        self.installed(operation)?
             .receipts
             .iter()
             .find(|r| r.operation_id == operation && r.expires_at_ms > now)
     }
 
     fn drop_receipt(&self, operation: &str, now: u64) -> Option<&DropReceipt> {
-        self.view
-            .snapshot
+        self.installed(operation)?
             .drops
             .iter()
             .find(|r| r.operation_id == operation && r.expires_at_ms > now)
@@ -373,7 +405,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         if self.stopped.is_some() {
             return Err(CatalogError::Fenced);
         }
-        let now = now_ms();
+        let now = self.now_ms();
         if self.drop_receipt(&options.operation_id, now).is_some() {
             return Err(CatalogError::Conflict("DDL ID belongs to DROP".into()));
         }
@@ -523,7 +555,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         }
         let request = disk::encode(&("drop", &name, options.if_exists), 4096)?;
         let hash = digest(request.as_slice());
-        let now = now_ms();
+        let now = self.now_ms();
         if self.create_receipt(&options.operation_id, now).is_some() {
             return Err(CatalogError::Conflict("DDL ID belongs to CREATE".into()));
         }
@@ -673,7 +705,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
     }
 
     async fn resolve_drop(&mut self, operation: String) -> Result<DropReceipt, CatalogError> {
-        let now = now_ms();
+        let now = self.now_ms();
         if let Some(receipt) = self.drop_receipt(&operation, now) {
             return Ok(receipt.clone());
         }
@@ -690,7 +722,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
     }
 
     async fn resolve(&mut self, operation: String) -> Result<DdlReceipt, CatalogError> {
-        let now = now_ms();
+        let now = self.now_ms();
         if let Some(receipt) = self.create_receipt(&operation, now) {
             return Ok(receipt.clone());
         }

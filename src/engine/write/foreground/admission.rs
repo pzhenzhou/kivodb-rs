@@ -1,7 +1,7 @@
 //! Put admission and request ownership transfer.
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -338,7 +338,7 @@ impl WriteTable {
             table: self.inner.clone(),
             operation: OnceLock::new(),
             completion,
-            lease: Mutex::new(lease),
+            lease,
             bytes: AtomicU64::new(prepared.bytes),
             remap: prepared.remap,
             q_workspace: AtomicU64::new(prepared.q_work),
@@ -418,7 +418,7 @@ impl WriteTable {
                         table: self.inner.clone(),
                         operation: OnceLock::new(),
                         completion,
-                        lease: Mutex::new(lease),
+                        lease,
                         bytes: AtomicU64::new(prepared.bytes),
                         remap: prepared.remap,
                         q_workspace: AtomicU64::new(prepared.q_work),

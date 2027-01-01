@@ -33,11 +33,11 @@ pub(in crate::write) fn request(
     let gate = table.gate.lock().map_err(|_| failed())?;
     let (target, snapshot) = head(table, &gate)?;
     let work = compaction_work(table)?;
-    let (observer, joined) = match work
-        .lock()
-        .map_err(|_| failed())?
-        .begin_check(target, request == Request::Automatic)?
-    {
+    let (observer, joined) = match work.lock().map_err(|_| failed())?.begin_check(
+        target,
+        request == Request::Automatic,
+        &table.service.health,
+    )? {
         BeginCheck::Existing(observer) => return Ok(observer),
         BeginCheck::Started(observer, joined) => (observer, joined),
     };

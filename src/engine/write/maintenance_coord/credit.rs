@@ -157,6 +157,7 @@ fn discount(demand: &mut CreditDemand, borrower: &Borrower) {
 }
 
 fn direct(tables: &TableRegistry, mut demand: CreditDemand, borrowers: Vec<Borrower>) {
+    let total_deficit = demand.floating_deficit;
     let mut candidates = Vec::new();
     for (borrower, table) in tables.borrowers(borrowers) {
         match eligibility(&table) {
@@ -173,28 +174,39 @@ fn direct(tables: &TableRegistry, mut demand: CreditDemand, borrowers: Vec<Borro
             .min(b.floating_used)
             .saturating_add(demand.global_q_deficit.min(b.q_used));
         (
-            !b.local_deficit,
+            !b.local_history_deficit,
             *work,
             Reverse(coverage),
             Reverse(b.floating_used),
             Reverse(b.q_used),
         )
     });
-    for (_, borrower, table) in candidates {
-        if !borrower.local_deficit && demand.floating_deficit == 0 && demand.global_q_deficit == 0 {
-            break;
-        }
-        if !borrower.local_deficit
-            && demand.floating_deficit.min(borrower.floating_used) == 0
-            && demand.global_q_deficit.min(borrower.q_used) == 0
-        {
-            continue;
-        }
+    let generation = demand.generation;
+    let schedule = |table: &Arc<Table>| {
         table
             .credit_pressure_generation
-            .store(demand.generation, Ordering::Release);
-        table.service.maintenance_lane.request(&table);
-        discount(&mut demand, &borrower);
+            .store(generation, Ordering::Release);
+        table.service.maintenance_lane.request(table);
+    };
+    // Mandatory history work and shared borrowers contribute at most once.
+    candidates.retain(|(_, borrower, table)| {
+        if borrower.local_history_deficit
+            || demand.floating_deficit.min(borrower.floating_used) > 0
+            || demand.global_q_deficit.min(borrower.q_used) > 0
+        {
+            schedule(table);
+            discount(&mut demand, borrower);
+            return false;
+        }
+        borrower.local_credit_deficit > 0
+    });
+    // Each head can use the same projected shared bytes. A larger deficit
+    // on another table must not force this table to checkpoint.
+    let shared_credit_covered = total_deficit - demand.floating_deficit;
+    for (_, borrower, table) in candidates {
+        if borrower.local_credit_deficit > shared_credit_covered {
+            schedule(&table);
+        }
     }
 }
 
@@ -276,5 +288,92 @@ mod tests {
         assert_eq!(tables.scans(), scans);
         stop.send_replace(());
         task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_floor_selection_is_per_waiter() {
+        use crate::write::credit_progress_tests::{fill, standard};
+        use crate::write::tests::until;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, tables) = standard(&dir, &["a", "b", "c"]).await;
+        let (a, b, c) = (&tables[0], &tables[1], &tables[2]);
+        for t in [a, c] {
+            fill(t, 1).await;
+        }
+        // Separate the ledger under test from the background coordinator.
+        let ledger = Arc::new(Ledger::with_write_credit(
+            1,
+            WriteCreditConfig::from_limits(1500, 3, 1000),
+        ));
+        for t in [a, b, c] {
+            ledger.register_write_table(t.identity().clone());
+        }
+        let claim = |t: &crate::write::WriteTable, n| {
+            vec![Claim::history(RAW_RETAINED, t.identity(), n, 1500)]
+        };
+        let reserve = |t, n| {
+            ledger
+                .reserve(&mut ledger.lock(), claim(t, n), "hold")
+                .unwrap()
+        };
+        let _holds = [reserve(a, 100), reserve(b, 140), reserve(c, 100)];
+        let wait = |t: &crate::write::WriteTable, n| {
+            let WriteAdmission::Wait { waiter } = write_credit::admit_write(
+                &ledger,
+                t.identity(),
+                claim(t, n),
+                1,
+                Duration::from_secs(60),
+                "test",
+            )
+            .unwrap() else {
+                panic!("expected blocked head")
+            };
+            waiter
+        };
+        // B holds 40 of 1200 floating bytes. A and C have spent their
+        // 100-byte floors and need respectively 20 and 100 bytes more.
+        let _heads = [wait(a, 1180), wait(c, 1260)];
+        let scan = || {
+            let (demand, borrowers) = ledger.credit_demand().unwrap();
+            assert_eq!(demand.floating_deficit, 100);
+            for (table, deficit, float) in [(a, 20, 0), (b, 0, 40), (c, 100, 0)] {
+                let borrower = borrowers
+                    .iter()
+                    .find(|b| &b.identity == table.identity())
+                    .unwrap();
+                assert!(!borrower.local_history_deficit);
+                assert_eq!(
+                    (borrower.local_credit_deficit, borrower.floating_used),
+                    (deficit, float)
+                );
+            }
+            let generation = demand.generation;
+            for t in [a, b, c] {
+                t.inner
+                    .credit_pressure_generation
+                    .store(0, Ordering::Release);
+            }
+            direct(&a.tables, demand, borrowers);
+            [a, b, c]
+                .map(|t| t.inner.credit_pressure_generation.load(Ordering::Acquire) == generation)
+        };
+        let pinned = scan();
+        fill(b, 1).await;
+        let ready = scan();
+        b.inner.checkpoint_hooks.hold();
+        b.request_maintenance().unwrap();
+        until(|| b.inner.checkpoint_hooks.entered()).await;
+        let advancing = scan();
+        b.inner.checkpoint_hooks.release();
+        db.close().await.unwrap();
+        assert_eq!(
+            [pinned, ready, advancing],
+            [
+                [true, false, true],
+                [false, true, true],
+                [false, false, true]
+            ]
+        );
     }
 }

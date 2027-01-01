@@ -410,7 +410,7 @@ pub(in crate::write) trait CheckpointHost: Send + Sync + 'static {
     fn cancel_queued_checkpoint(&self);
     fn checkpoint_workers_limit(&self) -> usize;
     fn try_acquire_checkpoint_space(&self) -> Option<OwnedSemaphorePermit>;
-    fn take_queued_checkpoint(&self) -> crate::checkpoint::build::Input;
+    fn take_queued_checkpoint(&self) -> Option<crate::checkpoint::build::Input>;
     fn spawn_checkpoint_worker(&self, fut: BoxFuture<'static, ()>);
 }
 
@@ -458,7 +458,9 @@ impl<T: CheckpointHost> CheckpointLane<T> {
                 return;
             };
             let table = queue.ready.pop_front().expect("queue front");
-            let input = table.take_queued_checkpoint();
+            let Some(input) = table.take_queued_checkpoint() else {
+                continue;
+            };
             queue.workers += 1;
             let lane = owner.clone();
             let turn = owner.turn.clone();

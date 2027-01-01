@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use super::model::{self, Kind, Model, Op, Random};
 use super::report::Report;
 use super::{Result, Table, config, create, oracle, queries, stages};
@@ -17,10 +19,26 @@ struct Write {
     op: Op,
     result: std::result::Result<CommitResult, EngineError>,
 }
-async fn writer(t: WriteTable, name: Table, seed: u64, active: Arc<AtomicUsize>) -> Vec<Write> {
+async fn writer(
+    t: WriteTable,
+    name: Table,
+    seed: u64,
+    active: Arc<AtomicUsize>,
+    mut progress: watch::Receiver<usize>,
+) -> Vec<Write> {
     let mut rng = Random(seed);
     let mut journal = Vec::new();
     for index in 0..150 {
+        // Keep real writes outstanding across both query modes and distinct
+        // automatic cuts, even if a single query outlasts a burst of writes.
+        if matches!(index, 45 | 90 | 135)
+            && progress
+                .wait_for(|stage| *stage >= index / 45)
+                .await
+                .is_err()
+        {
+            break;
+        }
         for op in model::generated(name, index / 25, index, &mut rng) {
             let result = async { op.submit(&t)?.wait().await }.await;
             journal.push(Write { op, result });
@@ -45,44 +63,39 @@ struct Observation {
 
 struct WindowProgress {
     last_checkpoint: u64,
-    last_files: u64,
     start_checks: u64,
     advances: usize,
-    decreases: usize,
+    reads: [usize; 2],
 }
 
 impl WindowProgress {
-    fn new(start_checkpoint: u64, start_files: u64, start_checks: u64) -> Self {
+    fn new(start_checkpoint: u64, start_checks: u64) -> Self {
         Self {
             last_checkpoint: start_checkpoint,
-            last_files: start_files,
             start_checks,
             advances: 0,
-            decreases: 0,
+            reads: [0, 0],
         }
     }
 
-    fn observe(&mut self, checkpoint: u64, base_files: u64) {
+    fn observe(&mut self, checkpoint: u64, visibility: Visibility) {
         self.advances += usize::from(checkpoint > self.last_checkpoint);
         self.last_checkpoint = checkpoint;
-        self.decreases += usize::from(base_files < self.last_files);
-        self.last_files = base_files;
+        self.reads[match visibility {
+            Visibility::RealTime => 0,
+            Visibility::Indexed => 1,
+        }] += 1;
     }
 
-    fn satisfied(&self, cumulative_checks: u64) -> bool {
-        self.advances >= 2
-            && self.decreases > 0
-            && cumulative_checks.saturating_sub(self.start_checks) >= 1
+    fn stage(&self, checks: u64) -> usize {
+        if self.reads.contains(&0) {
+            return 0;
+        }
+        self.advances.min(2) + usize::from(self.advances >= 2 && checks > self.start_checks)
     }
 }
 
-fn observe_maintenance(
-    t: &WriteTable,
-    name: Table,
-    c: u64,
-    report: &mut Report,
-    progress: &mut WindowProgress,
-) -> u64 {
+fn observe_maintenance(t: &WriteTable, name: Table, c: u64, report: &mut Report) -> u64 {
     let sample = t.maintenance_sample();
     let cp = t.checkpoint_sample();
     report.line(&format!(
@@ -121,7 +134,6 @@ fn observe_maintenance(
             false,
         );
     }
-    progress.observe(c, sample.base_files);
     sample.compaction.checks
 }
 
@@ -148,31 +160,58 @@ async fn main_phase(
     report: &mut Report,
 ) -> Result<(Model, arrow_schema::SchemaRef)> {
     let mut model = Model::default();
-    let initial = model::fixture(name, 10000, 5, 3);
-    stages::write(t, name, "bootstrap", &initial, &mut model, report).await?;
+    // One partition, four distinct keys and one row per automatic cut.
+    // Observe the actual install even if sampling misses its input layout.
+    t.start_install_window();
+    for i in 0..4 {
+        let op = model::fixture(name, 10000 + 18 * i, 5, 3);
+        let receipt = stages::write(t, name, "bootstrap", &op, &mut model, report).await?;
+        t.await_checkpointed(receipt.commit_point()).await?;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while t.maintenance_sample().base_files >= 4 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (packing, end) = t.finish_install_window();
+    report.line(&format!("automatic rewrite history={:?} start={:?} end={end:?} installs={} merges={} witnesses={:?}",t.identity(),packing.start,packing.rewrites,packing.merges,packing.witnesses));
+    report.coverage(
+        "L2",
+        "base file count decreases",
+        packing.merges,
+        packing.merges > 0 && end.files < 4,
+    );
     let schema = oracle::schema(t, name).await?;
     let active = Arc::new(AtomicUsize::new(2));
+    let (release, stage) = watch::channel(0);
+    let (start, start_checks) = t.start_install_window();
+    let mut progress = WindowProgress::new(start.checkpoint, start_checks);
     let read = async {
-        // Both writers use the public write API. Only automatic maintenance
-        // can install a physical rewrite during this observation window.
-        let (start, start_checks) = t.start_install_window();
         let mut seen = Vec::new();
-        let mut progress = WindowProgress::new(start.checkpoint, start.files, start_checks);
-        let mut latest_checks = start_checks;
-        'queries: while active.load(Ordering::Acquire) > 0 || seen.is_empty() {
-            for v in [Visibility::RealTime, Visibility::Indexed] {
-                for mut case in queries::cases(name) {
-                    // Expected errors have a separate oracle in the final exact pass.
-                    if case.id.starts_with('E') {
-                        continue;
-                    }
+        'queries: while active.load(Ordering::Acquire) > 0 {
+            for case in queries::cases(name) {
+                // Expected errors have a separate oracle in the final exact pass.
+                if case.id.starts_with('E') {
+                    continue;
+                }
+                for v in [Visibility::RealTime, Visibility::Indexed] {
+                    let mut case = queries::Case {
+                        id: case.id,
+                        req: case.req.clone(),
+                    };
                     case.req.visibility = v;
                     let lo = watermark(t.watermarks()?, v);
                     let (output, error) = oracle::actual(t, case.req.clone()).await;
                     let p = t.watermarks()?;
                     let c = p.checkpointed().csn;
                     let hi = watermark(p, v);
-                    latest_checks = observe_maintenance(t, name, c, report, &mut progress);
+                    let checks = observe_maintenance(t, name, c, report);
+                    if active.load(Ordering::Acquire) > 0 {
+                        progress.observe(c, v);
+                        let next = progress.stage(checks);
+                        if next > *release.borrow() {
+                            release.send_replace(next);
+                        }
+                    }
                     seen.push(Observation {
                         case,
                         lo,
@@ -187,66 +226,41 @@ async fn main_phase(
             }
         }
 
-        // Let automatic maintenance drain without starting more query sweeps.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while !progress.satisfied(latest_checks) {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            tokio::time::sleep_until(deadline.min(now + Duration::from_millis(25))).await;
-            let c = t.watermarks()?.checkpointed().csn;
-            latest_checks = observe_maintenance(t, name, c, report, &mut progress);
-        }
+        drop(release);
+        let (window, _) = t.finish_install_window();
+        report.line(&format!(
+            "concurrent start={:?} start_checks={} end_checks={} advances={} reads={:?}",
+            window.start, window.start_checks, window.end_checks, progress.advances, progress.reads
+        ));
         report.coverage(
             "L2",
             "automatic checkpoint advances >= 2",
             progress.advances,
             progress.advances >= 2,
         );
-        let (window, end) = t.finish_install_window();
-        if !progress.satisfied(latest_checks) {
-            let sample = t.maintenance_sample();
-            report.line(&format!(
-                "missed automatic rewrite active={} compaction={:?}",
-                sample.compaction_active, sample.compaction
-            ));
-        }
-        report.line(&format!(
-            "automatic rewrite history={:?} start={:?} end={end:?} start_checks={} end_checks={} installs={} merges={} sampled_decreases={} witnesses={:?}",
-            t.identity(),
-            window.start,
-            window.start_checks,
-            window.end_checks,
-            window.rewrites,
-            window.merges,
-            progress.decreases,
-            window.witnesses
-        ));
-        report.coverage(
-            "L2",
-            "base file count decreases",
-            progress.decreases,
-            progress.decreases > 0,
-        );
-        let checks = window.checks();
         report.coverage(
             "L2",
             "automatic compaction checks >= 1",
-            checks,
-            checks >= 1,
+            window.checks(),
+            window.checks() >= 1,
+        );
+        report.coverage(
+            "L2",
+            "concurrent RealTime and Indexed observations",
+            progress.reads,
+            !progress.reads.contains(&0),
         );
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(seen)
     };
     let (left, right, seen) = tokio::join!(
-        writer(t.clone(), name, seed, active.clone()),
-        writer(t.clone(), name, seed ^ 0xa501, active.clone()),
+        writer(t.clone(), name, seed, active.clone(), stage.clone()),
+        writer(t.clone(), name, seed ^ 0xa501, active.clone(), stage),
         read
     );
     let mut journal = left;
     journal.extend(right);
     journal.sort_by_key(|w| w.result.as_ref().map_or(0, |r| r.original.csn));
-    let mut previous = 1; // The bootstrap Put is the first commit in this history.
+    let mut previous = start.checkpoint;
     for Write { op, result } in journal {
         let invalid = op.kind == Kind::Update && op.batch.num_columns() == name.keys().len();
         let label = format!(
@@ -478,23 +492,18 @@ fn automatic(dir: &tempfile::TempDir, profile: &str) -> crate::common::config::K
 
 #[test]
 fn window_progress_counts_only_in_window_advances_and_checks() {
-    let mut progress = WindowProgress::new(3, 2, 4);
-    progress.observe(3, 2);
-    assert_eq!((progress.advances, progress.decreases), (0, 0));
-    assert!(!progress.satisfied(4));
-
-    progress.observe(4, 3);
-    assert_eq!((progress.advances, progress.decreases), (1, 0));
-    assert!(!progress.satisfied(5));
-
-    progress.observe(5, 4);
-    assert_eq!((progress.advances, progress.decreases), (2, 0));
-    assert!(!progress.satisfied(5));
-
-    progress.observe(5, 1);
-    assert_eq!((progress.advances, progress.decreases), (2, 1));
-    assert!(!progress.satisfied(4));
-    assert!(progress.satisfied(5));
+    // Four bootstrap cuts and a merge check do not count toward concurrent work.
+    let mut progress = WindowProgress::new(4, 1);
+    progress.observe(4, Visibility::RealTime);
+    assert_eq!(progress.advances, 0);
+    assert_eq!(progress.stage(1), 0);
+    progress.observe(5, Visibility::RealTime);
+    assert_eq!(progress.stage(2), 0);
+    progress.observe(5, Visibility::Indexed);
+    assert_eq!(progress.stage(2), 1);
+    progress.observe(6, Visibility::Indexed);
+    assert_eq!(progress.stage(1), 2);
+    assert_eq!(progress.stage(2), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

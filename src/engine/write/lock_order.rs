@@ -25,7 +25,7 @@
 //! Rank 11: ExactMaintenance   WriteService::exact_maintenance (exact PK rewrite requests)
 //! Rank 12: TableLeaf          Leaf mutexes that NEVER acquire another write mutex:
 //!                             query registries, protection registry state, TableRegistry::tables, Table::{pk_source, operation_source,
-//!                             file_writers, checkpoint_writers}, Accepted::lease,
+//!                             file_writers, checkpoint_writers},
 //!                             checkpoint_state::PendingPublication::fence, checkpoint_build::Ready::state,
 //!                             operation_id::State, Lease::claims
 //! ```
@@ -89,6 +89,11 @@ const DOCUMENTED_NESTINGS: &[(LockRank, LockRank, &str)] = &[
         LockRank::TableMaintenance,
         LockRank::TableLeaf,
         "publication::install authority swap",
+    ),
+    (
+        LockRank::ResourcesLedger,
+        LockRank::TableLeaf,
+        "Lease::resize, resize_retained and Lease::shrink",
     ),
     (
         LockRank::ResourcesLedger,
@@ -230,6 +235,7 @@ mod tests {
         // Valid multi-subsystem chains observed in production.
         let valid_chains: &[&[LockRank]] = &[
             &[LockRank::ResourcesLedger, LockRank::TableGate],
+            &[LockRank::ResourcesLedger, LockRank::TableLeaf],
             &[
                 LockRank::TablePublication,
                 LockRank::TableCheckpoint,
@@ -274,6 +280,7 @@ mod tests {
             (LockRank::TableGarbage, LockRank::TableGate),
             (LockRank::CompactionWork, LockRank::TableCheckpoint),
             (LockRank::TableLeaf, LockRank::TableGate),
+            (LockRank::TableLeaf, LockRank::ResourcesLedger),
             (LockRank::TablePublication, LockRank::TablePublication),
             (LockRank::TableGate, LockRank::ResourcesLedger),
         ];

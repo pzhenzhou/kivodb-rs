@@ -563,6 +563,8 @@ impl Drop for Registration {
                 progress.error
             }
         };
+        // Publish the terminal counters before list and Close can observe removal.
+        self.metrics.finished(self.entry.started.elapsed(), error);
         // A poisoned registry keeps its stale row. The counter lives outside
         // the lock, so Close still observes the end of this registration.
         let removed = self
@@ -575,7 +577,6 @@ impl Drop for Registration {
         self.registry
             .active
             .send_modify(|active| *active = active.saturating_sub(1));
-        self.metrics.finished(self.entry.started.elapsed(), error);
     }
 }
 

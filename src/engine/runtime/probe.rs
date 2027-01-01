@@ -14,6 +14,9 @@ pub(crate) struct Probe {
     pub writers_sealed: tokio::sync::Notify,
     pub drained: tokio::sync::Notify,
     pub mutation: Pause,
+    pub prepare_history: Pause,
+    pub drained_history: Pause,
+    pub abandons: AtomicUsize,
 
     pub physical: Pause,
     pub names: Mutex<BTreeMap<&'static str, String>>,
@@ -21,6 +24,7 @@ pub(crate) struct Probe {
     pub compaction: Mutex<Option<Hold>>,
 }
 
+#[derive(Debug)]
 pub(crate) struct Hold {
     pub entered: oneshot::Sender<()>,
     pub release: mpsc::Receiver<()>,

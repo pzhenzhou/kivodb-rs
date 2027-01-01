@@ -240,3 +240,142 @@ async fn closed_resolution_preserves_known_results_and_rejects_absence() {
 
 #[path = "checkpoint_tests/lifecycle.rs"]
 mod lifecycle;
+
+fn poison_checkpoint(t: &WriteTable) {
+    std::thread::scope(|scope| {
+        assert!(
+            scope
+                .spawn(|| {
+                    let _state = t.inner.checkpoint.lock().unwrap();
+                    panic!("injected checkpoint poison");
+                })
+                .join()
+                .is_err()
+        );
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Queue,
+    Start,
+    Build,
+    Cleanup,
+    Publication,
+}
+
+async fn poison_during(stage: Stage) {
+    let dir = tempfile::tempdir().unwrap();
+    let c = super::publication_tests::configured(&dir);
+    let (_, service, tables) = fixture(&c, &["one"]).await;
+    let table = &tables[0];
+    super::publication_tests::bind(table, &c).await;
+    let put = table.put(batch(vec![1])).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
+    let permit = match stage {
+        Stage::Queue => Some(
+            service
+                .checkpoint_space
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap(),
+        ),
+        Stage::Start => Some(
+            service
+                .checkpoint_cpu
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap(),
+        ),
+        Stage::Build => {
+            table.inner.checkpoint_hooks.hold();
+            None
+        }
+        _ => None,
+    };
+    let build = table.request_checkpoint().unwrap();
+    let observer = match stage {
+        Stage::Cleanup => {
+            build.wait().await.unwrap();
+            table.inner.cleanup_hooks.hold();
+            let t = table.clone();
+            let task = tokio::spawn(async move { t.discard_local_checkpoint().await });
+            until(|| table.inner.cleanup_hooks.entered()).await;
+            task
+        }
+        Stage::Publication => {
+            build.wait().await.unwrap();
+            let hooks = &table.inner.publication_hooks;
+            hooks.arm(CheckpointPhase::PrepareInstall);
+            let publication = table.publish_checkpoint().unwrap();
+            until(|| hooks.entered.load(Ordering::Acquire)).await;
+            tokio::spawn(async move { publication.wait().await.map(|_| ()) })
+        }
+        _ => {
+            if stage == Stage::Build {
+                until(|| table.inner.checkpoint_hooks.entered()).await;
+            }
+            tokio::spawn(async move { build.wait().await.map(|_| ()) })
+        }
+    };
+    poison_checkpoint(table);
+    let owner = table.clone();
+    let close = tokio::spawn(async move { owner.close().await });
+    until(|| table.inner.closing.load(Ordering::Acquire)).await;
+    let failed = service.health.is_failed();
+    if stage != Stage::Cleanup {
+        until(|| observer.is_finished()).await;
+    }
+    let joined_early = close.is_finished();
+    let active = *table.inner.checkpoint_tasks.borrow();
+    drop(permit);
+    table.inner.cleanup_hooks.release();
+    table.inner.checkpoint_hooks.release();
+    table.inner.publication_hooks.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), observer).await;
+    assert!(
+        matches!(result, Ok(Ok(Err(EngineError::ComponentFailed { .. })))),
+        "{result:?}, failed={failed}"
+    );
+    let report = tokio::time::timeout(Duration::from_secs(5), close)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!report.failures.is_empty());
+    assert!(failed);
+    if stage != Stage::Queue {
+        assert!(!joined_early);
+        assert_eq!(active, 1);
+    }
+    assert_eq!(*table.inner.checkpoint_tasks.borrow(), 0);
+    assert_eq!(service.checkpoint_cpu.available_permits(), 1);
+    // A publishing bundle still owns its permit in the poisoned round.
+    // Releasing its last owner must free the permit without inspecting it.
+    drop(tables);
+    until(|| service.checkpoint_space.available_permits() == 1).await;
+    service.wal.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poison_checkpoint_queue() {
+    poison_during(Stage::Queue).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poison_checkpoint_start() {
+    poison_during(Stage::Start).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poison_checkpoint_build() {
+    poison_during(Stage::Build).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poison_checkpoint_cleanup() {
+    poison_during(Stage::Cleanup).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poison_checkpoint_publication() {
+    poison_during(Stage::Publication).await;
+}

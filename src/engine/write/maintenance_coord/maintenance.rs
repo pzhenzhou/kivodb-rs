@@ -136,11 +136,13 @@ pub(super) fn sample(table: &Table) -> MaintenanceSample {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .populate_retry_sample(&mut sample);
-    let summary = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .orphan_summary();
+    let summary = match table.checkpoint.lock() {
+        Ok(state) => state.orphan_summary(),
+        Err(_) => {
+            sample.failure = Some(super::table_core::poisoned(table));
+            return sample;
+        }
+    };
     sample.compaction_active = summary.compacting;
     match compaction_lock(table).and_then(|state| state.sample(&table.service.config.compaction)) {
         Ok((compaction, busy)) => {
@@ -376,11 +378,10 @@ pub(super) async fn turn(table: &Arc<Table>) {
         bound,
         attempts,
         failure,
-    } = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .maintenance_capture();
+    } = match table.checkpoint.lock() {
+        Ok(state) => state.maintenance_capture(),
+        Err(_) => return mark_service_failed(&table.service),
+    };
     if round.working || pending || blocked || !cfg.publish || !bound {
         return;
     }
@@ -519,11 +520,10 @@ pub(super) async fn turn(table: &Arc<Table>) {
         let result = checkpointing::discard_local(table).await;
         match result {
             Ok(()) => {
-                table
-                    .checkpoint
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear_round_failure();
+                match table.checkpoint.lock() {
+                    Ok(mut state) => state.clear_round_failure(),
+                    Err(_) => return mark_service_failed(&table.service),
+                }
                 if let Some(end) = retry {
                     let Ok(mut p) = table.publication.lock() else {
                         mark_service_failed(&table.service);

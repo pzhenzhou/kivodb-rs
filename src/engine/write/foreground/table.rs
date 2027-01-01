@@ -92,9 +92,13 @@ impl WriteTable {
             analytics_full_rebases: AtomicU64::new(0),
             #[cfg(test)]
             analytics_overlay_rows: AtomicU64::new(0),
-            checkpoint: Mutex::new(CheckpointState::new(service.pressure.clone())),
+            checkpoint: Mutex::new(CheckpointState::new(
+                service.pressure.clone(),
+                service.health.clone(),
+            )),
             compaction: Mutex::new(Arc::new(CompactionState::default())),
             checkpoint_idle: watch::channel(true).0,
+            checkpoint_tasks: watch::channel(0).0,
             maintenance: Mutex::new(MaintenanceState::default()),
             credit_pressure_generation: AtomicU64::new(0),
             maintenance_scheduled: AtomicBool::new(false),
@@ -686,17 +690,31 @@ impl WriteTable {
             q: Some(Arc::new(lease.take("Q retained"))),
             workspace,
         };
-        self.inner
+        // Restore is the only writer. A rejected append can release charged
+        // claims, so finish the private candidate outside publication.
+        let mut next = self
+            .inner
             .publication
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| crate::write::failed())?
             .runs
-            .append_reserved(
-                self.identity(),
-                record,
-                self.inner.service.config.write.retained_bytes,
-                reservation,
-            )
+            .clone();
+        next.append_reserved(
+            self.identity(),
+            record,
+            self.inner.service.config.write.retained_bytes,
+            reservation,
+        )?;
+        let old = {
+            let mut publication = self
+                .inner
+                .publication
+                .lock()
+                .map_err(|_| crate::write::failed())?;
+            std::mem::replace(&mut publication.runs, next)
+        };
+        drop(old);
+        Ok(())
     }
 
     pub(super) fn available(&self) -> Result<(), EngineError> {

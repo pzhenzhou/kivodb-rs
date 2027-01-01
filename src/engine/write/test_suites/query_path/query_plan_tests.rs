@@ -256,21 +256,34 @@ async fn cancel_ends_the_stream_with_cancelled_and_releases_the_query() {
         .await
         .unwrap();
     assert_eq!(db.queries().unwrap().len(), 1);
-    cursor.cancel();
-    let mut batches = 0;
-    let error = loop {
-        match cursor.next().await {
-            Ok(Some(_)) => batches += 1,
-            Ok(None) => panic!("a cancelled stream must not end successfully"),
-            Err(error) => break error,
-        }
-    };
-    assert!(matches!(error, EngineError::Cancelled), "{error:?}");
-    // Only batches already in the queue or in the blocked send arrive.
-    assert!(batches <= crate::query::RESULT_QUEUE + 1, "{batches}");
-    drop(cursor);
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    *table.inner.query_metrics.before_finish.lock().unwrap() =
+        Some(crate::runtime::probe::Hold { entered, release });
+    let driver = tokio::spawn(async move {
+        cursor.cancel();
+        let mut batches = 0;
+        let error = loop {
+            match cursor.next().await {
+                Ok(Some(_)) => batches += 1,
+                Ok(None) => panic!("a cancelled stream must not end successfully"),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error, EngineError::Cancelled), "{error:?}");
+        // Only batches already in the queue or in the blocked send arrive.
+        assert!(batches <= crate::query::RESULT_QUEUE + 1, "{batches}");
+        drop(cursor);
+    });
+    paused.await.unwrap();
+    let visible = db.queries().unwrap().len();
+    let before = table.read_sample().query_errors.cancelled;
+    resume.send(()).unwrap();
+    driver.await.unwrap();
+    assert_eq!((visible, before), (1, 0));
     until(|| db.queries().unwrap().is_empty() && readers(&table) == 0).await;
     assert_eq!(table.read_sample().query_errors.cancelled, 1);
+    assert_eq!(table.read_sample().queries_total, 1);
     db.close().await.unwrap();
 }
 

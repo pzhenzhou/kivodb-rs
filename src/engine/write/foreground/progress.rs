@@ -160,7 +160,7 @@ impl IndexTracker for WriteTable {
             .inner
             .checkpoint
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .map_err(|_| super::table_core::poisoned(&self.inner))?;
         Watermarks::new(
             self.identity().clone(),
             publication.runs.committed_csn(),
@@ -215,7 +215,7 @@ impl IndexTracker for WriteTable {
                     .inner
                     .checkpoint
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .map_err(|_| super::table_core::poisoned(&self.inner))?
                     .publication_failure()
                 {
                     return Err(error);
@@ -243,7 +243,7 @@ impl CheckpointTracker for WriteTable {
             .inner
             .gate
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| super::table_core::poisoned(&self.inner))?
             .dropped
         {
             return Err(EngineError::Dropped);
@@ -255,7 +255,11 @@ impl CheckpointTracker for WriteTable {
         let mut health = self.inner.service.health.subscribe();
         loop {
             {
-                let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+                let gate = self
+                    .inner
+                    .gate
+                    .lock()
+                    .map_err(|_| super::table_core::poisoned(&self.inner))?;
                 if gate.dropped {
                     return Err(EngineError::Dropped);
                 }
@@ -263,7 +267,7 @@ impl CheckpointTracker for WriteTable {
                     .inner
                     .publication
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .map_err(|_| super::table_core::poisoned(&self.inner))?;
                 if publication.index.view.checkpoint_csn() >= target.csn {
                     return Ok(target);
                 }
@@ -271,17 +275,16 @@ impl CheckpointTracker for WriteTable {
                     .inner
                     .checkpoint
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(blocked) = checkpoint_state
-                    .publication_failure()
-                    .or_else(|| checkpoint_state.failure())
-                    .or_else(|| {
-                        self.inner
-                            .maintenance
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .active_failure()
-                    })
+                    .map_err(|_| super::table_core::poisoned(&self.inner))?;
+                if let Some(blocked) = checkpoint_state.failure() {
+                    return Err(blocked);
+                }
+                if let Some(blocked) = self
+                    .inner
+                    .maintenance
+                    .lock()
+                    .map_err(|_| super::table_core::poisoned(&self.inner))?
+                    .active_failure()
                 {
                     return Err(blocked);
                 }

@@ -249,3 +249,30 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
     assert_eq!(table.put(batch(vec![9])).await.unwrap().original.csn, 3);
     close(&service, &[table]).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_rejection_releases_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let (_, service, tables) = fixture(&c, &["one"]).await;
+    let table = &tables[0];
+    let put = table.put(batch(vec![1])).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
+    let pin = table.pin_committed(0, 1).unwrap();
+    let mut record = pin.record(1).unwrap().record.clone();
+    let before = service.resources.write_credit_snapshot(table.identity());
+    for (csn, reason) in [
+        (1, "nonconsecutive raw record"),
+        (2, "duplicate operation identity"),
+    ] {
+        record.csn = csn;
+        assert!(
+            matches!(table.replay(record.clone()), Err(EngineError::Corruption { reason: observed }) if observed == reason)
+        );
+        let after = service.resources.write_credit_snapshot(table.identity());
+        assert_eq!(after.exclusive_used, before.exclusive_used);
+        assert_eq!(after.floating_used, before.floating_used);
+    }
+    drop(pin);
+    close(&service, &tables).await;
+}

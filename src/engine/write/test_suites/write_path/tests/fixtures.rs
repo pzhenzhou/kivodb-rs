@@ -34,6 +34,7 @@ pub(in crate::write) struct Hooks {
     pub(in crate::write) prepare: Mutex<(bool, bool, bool)>,
     pub(super) changed: Condvar,
     pub prepared: AtomicUsize,
+    pub(in crate::write) next_ingest: crate::runtime::probe::Pause,
     pub(in crate::write) pause_ingest: AtomicBool,
     pub(in crate::write) ingest_entered: AtomicBool,
     pub(super) resume: Notify,
@@ -88,6 +89,7 @@ impl Hooks {
     }
 
     pub async fn before_ingest(&self) {
+        self.next_ingest.wait().await;
         if self.pause_ingest.load(Ordering::Acquire) {
             self.ingest_entered.store(true, Ordering::Release);
             while self.pause_ingest.load(Ordering::Acquire) {

@@ -84,12 +84,9 @@ impl ServiceLifecycle for WriteTable {
                         break;
                     }
                 }
-                let mut checkpoint_done = table.checkpoint_idle.subscribe();
-                while !*checkpoint_done.borrow_and_update() {
-                    if checkpoint_done.changed().await.is_err() {
-                        break;
-                    }
-                }
+                // The lane and gate are sealed. A poisoned round cannot publish
+                // idle, but every spawned owner still releases its task guard.
+                table.drain_checkpoint_tasks().await;
                 for mut done in [
                     table.timer_done.subscribe(),
                     table.maintenance_idle.subscribe(),
@@ -131,15 +128,16 @@ impl ServiceLifecycle for WriteTable {
                 if let Err(e) = super::publication::drain_confirmed(&table).await {
                     file_failures.push(e);
                 }
+                // A confirmed local continuation can outlive its failed observer.
+                table.drain_checkpoint_tasks().await;
                 let cleanup_failure = checkpointing::cleanup(&table).await.err();
                 if let Err(error) = crate::write::exact::close(&table).await {
                     file_failures.push(error);
                 }
-                let checkpoint_failure = table
-                    .checkpoint
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .close_failure();
+                let checkpoint_failure = match table.checkpoint.lock() {
+                    Ok(state) => state.close_failure(),
+                    Err(_) => Some(super::table_core::poisoned(&table)),
+                };
                 let maintenance_failure = table
                     .maintenance
                     .lock()

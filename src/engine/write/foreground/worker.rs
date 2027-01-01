@@ -119,7 +119,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                     .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
                 owner.tighten(cost)?;
-                let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
+                let lease = &owner.lease;
                 if raw_cost > lease.amount("raw retained") {
                     return Err(input::invalid("raw reservation model bound exceeded"));
                 }
@@ -131,7 +131,6 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 }
                 lease.resize("Q retained", state, "encoded keys")?;
                 owner.q_workspace.store(scratch, Ordering::Release);
-                drop(lease);
                 sample.ipc = now.elapsed().saturating_add(sizing_elapsed);
                 Ok::<_, EngineError>(Prepared {
                     accepted: owner,
@@ -272,11 +271,11 @@ fn decide(
         // on the successful WAL-to-I publication path.
         let mut next = publication.clone();
         let reservation = {
-            let mut lease = p.accepted.lease.lock().unwrap_or_else(|e| e.into_inner());
+            let lease = &p.accepted.lease;
             super::runs::RevisionReservation {
                 admitted: Some(p.accepted.remap),
-                raw: Some(lease.take("raw retained")),
-                q: Some(Arc::new(lease.take("Q retained"))),
+                raw: Some(lease.take_many(&["raw retained"])),
+                q: Some(Arc::new(lease.take_many(&["Q retained"]))),
                 workspace: p.accepted.q_workspace.load(Ordering::Acquire),
             }
         };

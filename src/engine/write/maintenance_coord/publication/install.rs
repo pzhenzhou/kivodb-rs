@@ -281,17 +281,18 @@ pub(super) fn spawn_publication(
     table: Arc<Table>,
     work: impl Future<Output = Result<CommitPoint, EngineError>> + Send + 'static,
 ) {
+    let task = table.checkpoint_task();
     table
         .service
         .executors
         .checkpoint
         .clone()
         .spawn(async move {
-            let (compacting, resolving) = table
-                .checkpoint
-                .lock()
-                .expect("publication state")
-                .publication_task_flags();
+            let _task = task;
+            let (compacting, resolving) = match table.checkpoint.lock() {
+                Ok(state) => state.publication_task_flags(),
+                Err(_) => return mark_service_failed(&table.service),
+            };
             if compacting && !resolving {
                 let _ = compaction_update(&table, |state| {
                     state.commit_start(Instant::now());
@@ -309,11 +310,10 @@ pub(super) fn spawn_publication(
                 }
             };
             if compacting {
-                let (_, unresolved) = table
-                    .checkpoint
-                    .lock()
-                    .expect("publication state")
-                    .publication_task_flags();
+                let (_, unresolved) = match table.checkpoint.lock() {
+                    Ok(state) => state.publication_task_flags(),
+                    Err(_) => return mark_service_failed(&table.service),
+                };
                 let _ = compaction_update(&table, |state| {
                     state.end_commit(Instant::now(), unresolved, &table.service.config.compaction);
                     Ok(())

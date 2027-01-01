@@ -351,7 +351,7 @@ impl WriteService {
             resources: resources.clone(),
             cpu: Arc::new(Semaphore::new(config.write.prepare_workers)),
             finalizers: Arc::new(Semaphore::new(config.write.commit_workers)),
-            health: ServiceHealth::default(),
+            health: Arc::new(ServiceHealth::default()),
             index_lane,
             checkpoint_lane,
             maintenance_lane,

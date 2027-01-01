@@ -71,7 +71,7 @@ pub struct EngineLifecycle<O: MetadataObjects> {
     wal: Arc<WalStore>,
     limits: Limits,
     #[cfg(test)]
-    probe: Arc<crate::runtime::probe::Probe>,
+    pub(crate) probe: Arc<crate::runtime::probe::Probe>,
     writers: Arc<WriteService>,
     slots: Arc<Semaphore>,
     tables: Arc<Mutex<HashMap<TableHistory, Arc<TableRuntime>>>>,
@@ -222,7 +222,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         if self.closed.load(Ordering::Acquire) {
             return Err(crate::domain::error::EngineError::Closed);
         }
-        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        let tables = self.tables.lock().map_err(|_| self.registry_failure())?;
         let runtime = tables
             .get(identity)
             .ok_or(crate::domain::error::EngineError::NotFound)?;
@@ -238,9 +238,12 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             && self
                 .tables
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(identity)
-                .is_some_and(|r| r.state.load(Ordering::Acquire) == ACTIVE)
+                .map_err(|_| self.registry_failure())
+                .is_ok_and(|tables| {
+                    tables
+                        .get(identity)
+                        .is_some_and(|r| r.state.load(Ordering::Acquire) == ACTIVE)
+                })
     }
 
     fn reserve(
@@ -256,7 +259,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             .clone()
             .try_acquire_owned()
             .map_err(|_| CatalogError::ResourceExhausted)?;
-        let mut tables = self.tables.lock().map_err(|_| CatalogError::Closed)?;
+        let mut tables = self.tables.lock().map_err(|_| self.tables_failed())?;
         if self.closed.load(Ordering::Acquire) {
             return Err(CatalogError::Closed);
         }
@@ -311,7 +314,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
     }
 
     fn release_runtime(&self, runtime: &Arc<TableRuntime>) -> Result<(), CatalogError> {
-        let mut tables = self.tables.lock().map_err(|_| CatalogError::Closed)?;
+        let mut tables = self.tables.lock().map_err(|_| self.tables_failed())?;
         let id = runtime.definition.identity();
         // The abort owner is exclusive and reserve rejects duplicate identities.
         let removed = tables.remove(id).ok_or(CatalogError::Closed)?;
@@ -333,7 +336,14 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
                 "cannot abandon a restored history".into(),
             ));
         };
+        self.require_owner(token)?;
         self.discard_runtime(&token.runtime).await?;
+        #[cfg(test)]
+        self.probe.drained_history.wait().await;
+        // Drain crosses an await. Require intact ownership before deleting WAL.
+        self.require_owner(token)?;
+        #[cfg(test)]
+        self.probe.abandons.fetch_add(1, Ordering::Relaxed);
         self.writers
             .abandon_wal_history(history)
             .await
@@ -346,12 +356,29 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         self.release_runtime(&token.runtime)
     }
 
-    fn owns(&self, token: &PreparedTable) -> bool {
-        self.tables
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    fn registry_failure(&self) -> EngineError {
+        self.writers.mark_failed();
+        EngineError::ComponentFailed {
+            component: "table lifecycle",
+            reason: "tables mutex poisoned".into(),
+        }
+    }
+
+    fn tables_failed(&self) -> CatalogError {
+        CatalogError::RecoveryRequired(self.registry_failure().to_string())
+    }
+
+    fn require_owner(&self, token: &PreparedTable) -> Result<(), CatalogError> {
+        let tables = self.tables.lock().map_err(|_| self.tables_failed())?;
+        if !tables
             .get(token.runtime.definition.identity())
             .is_some_and(|r| Arc::ptr_eq(r, &token.runtime))
+        {
+            return Err(CatalogError::Conflict(
+                "prepared table ownership mismatch".into(),
+            ));
+        }
+        Ok(())
     }
 }
 fn schema(definition: &TableDef) -> Result<SchemaDefinition, CatalogError> {
@@ -392,6 +419,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             runtime,
             origin: PreparedOrigin::Create(history),
         };
+        #[cfg(test)]
+        self.probe.prepare_history.wait().await;
         let result = async {
             let base = super::authority::initialize(
                 self.objects.write.as_ref(),
@@ -519,8 +548,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CatalogError::Closed);
         }
-        if !self.owns(token)
-            || token.runtime.operation != proof.operation()
+        self.require_owner(token)?;
+        if token.runtime.operation != proof.operation()
             || token.runtime.definition.identity() != proof.identity()
             || proof.generation() == 0
             || proof.publication().is_empty()
@@ -551,7 +580,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         if token.runtime.state.load(Ordering::Acquire) == ABORTED {
             return Ok(());
         }
-        if !self.owns(token) || token.runtime.state.load(Ordering::Acquire) != PREPARED {
+        if token.runtime.state.load(Ordering::Acquire) != PREPARED {
             return Err(CatalogError::Conflict(
                 "cannot abort committed table".into(),
             ));
@@ -564,7 +593,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         identity: TableHistory,
         operation: String,
     ) -> Result<(), CatalogError> {
-        let tables = self.tables.lock().map_err(|_| CatalogError::Closed)?;
+        let tables = self.tables.lock().map_err(|_| self.tables_failed())?;
         let runtime = tables.get(&identity).ok_or(CatalogError::NotFound)?;
         runtime
             .writer
@@ -580,7 +609,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         if let Some(runtime) = self
             .tables
             .lock()
-            .map_err(|_| CatalogError::Closed)?
+            .map_err(|_| self.tables_failed())?
             .get(&identity)
         {
             runtime
@@ -603,7 +632,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         let runtime = self
             .tables
             .lock()
-            .map_err(|_| CatalogError::Closed)?
+            .map_err(|_| self.tables_failed())?
             .get(def.identity())
             .cloned()
             .ok_or(CatalogError::NotFound)?;
