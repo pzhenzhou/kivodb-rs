@@ -368,6 +368,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
 
     let cfg = &table.service.config.checkpoint;
     let MaintenanceCapture {
+        credit_ready,
         round,
         pending,
         blocked,
@@ -383,7 +384,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     if round.working || pending || blocked || !cfg.publish || !bound {
         return;
     }
-    let Ok(backlog_driving) = super::table_core::checkpoint_pressure(table) else {
+    let Ok(pressure) = super::table_core::checkpoint_pressure(table) else {
         mark_service_failed(&table.service);
         return;
     };
@@ -392,9 +393,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
             mark_service_failed(&table.service);
             return;
         };
-        let decision = owner.evaluate_driving(c, q, backlog_driving, bytes, rows, cfg);
+        let decision = owner.evaluate_driving(c, q, pressure.backlog, bytes, rows, cfg);
         owner.pressure(c < q && decision.0, &table.service.pressure);
-        decision
+        // Advisory demand is valid for this decision only. Never latch it in
+        // MaintenanceState::driving or authorize an optional rewrite.
+        if pressure.credit || credit_ready {
+            (true, false, false)
+        } else {
+            decision
+        }
     };
     if !table
         .maintenance
@@ -560,9 +567,14 @@ pub(super) async fn turn(table: &Arc<Table>) {
         if compacting && !exact_rewrite {
             compaction::request(table, compaction::Request::Automatic).map(|_| ())
         } else {
-            checkpointing::request_build(table).map(|_| {
+            let intent = if pressure.credit && advance {
+                checkpointing::BuildIntent::Credit
+            } else {
+                checkpointing::BuildIntent::Normal
+            };
+            checkpointing::request_build(table, intent).map(|_| {
                 use crate::common::metrics::Pressure;
-                let trigger = if backlog_driving {
+                let trigger = if pressure.backlog || pressure.credit {
                     Pressure::Urgent
                 } else {
                     Pressure::Normal

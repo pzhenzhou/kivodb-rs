@@ -14,9 +14,16 @@ pub(super) async fn create<S: crate::storage::analytics::file_write::DataObjects
     db: &Database<S>,
     name: &str,
 ) -> WriteTable {
+    db.writer(&create_identity(db.catalog(), name).await)
+        .unwrap()
+}
+
+pub(super) async fn create_identity(
+    catalog: &crate::catalog::Catalog,
+    name: &str,
+) -> crate::common::identity::TableHistory {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({"name":name,"columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
-    let r = db
-        .catalog()
+    catalog
         .create_table(
             spec,
             CreateOptions {
@@ -25,9 +32,10 @@ pub(super) async fn create<S: crate::storage::analytics::file_write::DataObjects
             },
         )
         .await
-        .unwrap();
-    db.writer(&r.identity).unwrap()
+        .unwrap()
+        .identity
 }
+
 pub(super) async fn checkpoint(t: &WriteTable) {
     let token = t.request_maintenance().unwrap();
     tokio::time::timeout(Duration::from_secs(15), t.await_checkpointed(token))
@@ -227,18 +235,11 @@ async fn handoff_quota_waits_and_release_recovers_without_manual_request() {
     let (_, service, tables) = fixture(&c, &["retry"]).await;
     let t = &tables[0];
     bind(t, &c).await;
-    let all = service
-        .resources
-        .reserve(
-            &mut service.resources.lock(),
-            vec![crate::resources::Claim::global(
-                "index handoff",
-                c.write.index_handoff_pool_bytes,
-                c.write.index_handoff_pool_bytes,
-            )],
-            "test handoff exhaustion",
-        )
-        .unwrap();
+    let all = crate::write::tests::handoff_lease(
+        t,
+        c.write.index_handoff_pool_bytes,
+        "test handoff exhaustion",
+    );
     let put = t.put(batch(vec![1])).await.unwrap();
     t.request_maintenance().unwrap();
     until(|| {

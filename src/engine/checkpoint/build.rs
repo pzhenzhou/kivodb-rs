@@ -91,8 +91,22 @@ impl Directory {
         Ok(())
     }
 }
-pub(crate) struct Failure {
-    pub error: EngineError,
+/// Only consolidation admission can interrupt a cut. Errors from running
+/// queries, encoding, cleanup and publication retain their normal meaning.
+#[derive(Debug)]
+pub(crate) enum BuildExit {
+    Failed(EngineError),
+    Interrupted(EngineError),
+}
+
+impl From<EngineError> for BuildExit {
+    fn from(error: EngineError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+pub(crate) struct Failure<E = EngineError> {
+    pub error: E,
     pub debt: Option<Directory>,
     pub cleanup_failure: Option<EngineError>,
     pub utilization: Utilization,

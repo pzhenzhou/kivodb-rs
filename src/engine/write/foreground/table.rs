@@ -80,7 +80,7 @@ impl WriteTable {
                 pending: HashMap::new(),
                 accepted: 0,
                 pending_bytes: 0,
-                pending_remap: 0,
+                pending_remap: Default::default(),
                 suffix: Default::default(),
             }),
             publication: Mutex::new(PublicationState {
@@ -96,6 +96,7 @@ impl WriteTable {
             compaction: Mutex::new(Arc::new(CompactionState::default())),
             checkpoint_idle: watch::channel(true).0,
             maintenance: Mutex::new(MaintenanceState::default()),
+            credit_pressure_generation: AtomicU64::new(0),
             maintenance_scheduled: AtomicBool::new(false),
             maintenance_idle: watch::channel(true).0,
             timer_done: watch::channel(true).0,
@@ -180,6 +181,25 @@ impl WriteTable {
         view.protection = Some(root);
         view.view_generation += 1;
         publication.index.view = Arc::new(view);
+        Ok(())
+    }
+
+    pub(crate) fn withdraw_bootstrap(&self) -> Result<(), EngineError> {
+        let manifest = self
+            .inner
+            .publication
+            .lock()
+            .map_err(|_| EngineError::Closed)?
+            .index
+            .view
+            .base
+            .clone();
+        if let Some(manifest) = manifest {
+            self.inner
+                .service
+                .protection
+                .withdraw_bootstrap(self.identity(), &manifest)?;
+        }
         Ok(())
     }
 
@@ -647,6 +667,7 @@ impl WriteTable {
             result => result?,
         };
         let reservation = runs::RevisionReservation {
+            admitted: None,
             raw: Some(lease.take("raw retained")),
             q: Some(Arc::new(lease.take("Q retained"))),
             workspace,
@@ -705,7 +726,7 @@ impl WriteTable {
     /// Capture T=Q once. Repeated requests coalesce through LocalReady. This
     /// method neither waits for I nor publishes remote checkpoint authority.
     pub fn request_checkpoint(&self) -> Result<PendingCheckpointBuild, EngineError> {
-        checkpointing::request_build(&self.inner)
+        checkpointing::request_build(&self.inner, checkpointing::BuildIntent::Normal)
     }
 
     /// Check immediately for structurally eligible maintenance at fixed C.

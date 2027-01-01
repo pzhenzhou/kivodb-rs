@@ -121,7 +121,13 @@ fn m9_member_map_allocation_bound() {
         (640, 4),
         (5120, 5),
     ] {
-        assert_eq!(MapCost::at(n).replace, h * NODE_BYTES);
+        let cost = MapCost::at(n);
+        assert_eq!(cost.replace, h * NODE_BYTES);
+        if matches!(n, 10 | 80 | 640) {
+            let before = MapCost::at(n - 1);
+            assert_eq!(cost.peak, before.peak + 2 * NODE_BYTES);
+            assert_eq!(cost.remove, before.remove + 4 * NODE_BYTES);
+        }
     }
     let path = CanonicalPath::new(vec!["key".into()], 64).unwrap();
     let key = |i| Arc::new(Key::new(1, (Container::Tail(i), 0), path.clone(), 0));

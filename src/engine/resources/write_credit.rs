@@ -7,12 +7,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::{self, Instant};
 
 use super::{Claim, Key, Lease, Ledger, Transaction};
 use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
+
+mod demand;
+pub(crate) use demand::{Borrower, CreditDemand};
 
 pub(crate) const RAW_RETAINED: &str = "raw retained";
 pub(crate) const Q_RETAINED: &str = "Q retained";
@@ -119,8 +122,17 @@ pub(super) struct WriteCreditState {
     floating_used: u64,
     waiting_bytes: u64,
     next_waiter_id: u64,
+    demand_generation: u64,
+    changed: Arc<Notify>,
     tables: HashMap<TableHistory, TableCredit>,
     rr_order: VecDeque<TableHistory>,
+}
+
+enum Front {
+    Empty,
+    Blocked,
+    Delivered,
+    Refunded,
 }
 
 impl WriteCreditState {
@@ -133,7 +145,7 @@ impl WriteCreditState {
         }
     }
 
-    pub(super) fn float_avail(&self) -> u64 {
+    fn float_avail(&self) -> u64 {
         self.floating_limit.saturating_sub(self.floating_used)
     }
 
@@ -177,17 +189,6 @@ impl WriteCreditState {
                 self.waiting_bytes = self.waiting_bytes.saturating_sub(waiter.raw_bytes);
                 let _ = waiter.grant.send(Err(reason.clone()));
             }
-            // Return unused exclusive allowance immediately back to floating pool.
-            let unused = table.excl_avail();
-            if unused > 0 {
-                table.exclusive_limit -= unused;
-                self.exclusive_allocated = self.exclusive_allocated.saturating_sub(unused);
-                if let Some(cfg) = self.config {
-                    self.floating_limit = cfg
-                        .total_write_limit
-                        .saturating_sub(self.exclusive_allocated);
-                }
-            }
         }
         self.rr_order.retain(|id| id != identity);
         self.gc_closed_table(identity);
@@ -195,21 +196,17 @@ impl WriteCreditState {
     }
 
     fn gc_closed_table(&mut self, identity: &TableHistory) {
-        let remove = self.tables.get(identity).is_some_and(|t| {
-            t.closed && t.exclusive_used == 0 && t.floating_used == 0 && t.waiters.is_empty()
-        });
-        if remove
-            && let Some(removed) = self.tables.remove(identity)
-            && removed.exclusive_limit > 0
-        {
-            self.exclusive_allocated = self
-                .exclusive_allocated
-                .saturating_sub(removed.exclusive_limit);
-            if let Some(cfg) = self.config {
-                self.floating_limit = cfg
-                    .total_write_limit
-                    .saturating_sub(self.exclusive_allocated);
-            }
+        let Some(table) = self.tables.get_mut(identity).filter(|t| t.closed) else {
+            return;
+        };
+        // A closed table retains only the exclusive bytes still pinned.
+        let unused = table.excl_avail();
+        table.exclusive_limit -= unused;
+        self.exclusive_allocated -= unused;
+        self.floating_limit += unused;
+        if table.exclusive_used == 0 && table.floating_used == 0 {
+            debug_assert!(table.waiters.is_empty());
+            self.tables.remove(identity);
         }
     }
 
@@ -219,7 +216,7 @@ impl WriteCreditState {
         }
     }
 
-    pub(super) fn table_max(&mut self, identity: &TableHistory) -> u64 {
+    fn table_max(&mut self, identity: &TableHistory) -> u64 {
         if !self.enabled {
             return u64::MAX;
         }
@@ -228,7 +225,7 @@ impl WriteCreditState {
         excl.saturating_add(self.floating_limit)
     }
 
-    pub(super) fn table_available(&mut self, identity: &TableHistory) -> u64 {
+    fn table_available(&mut self, identity: &TableHistory) -> u64 {
         if !self.enabled {
             return u64::MAX;
         }
@@ -237,7 +234,7 @@ impl WriteCreditState {
         excl.saturating_add(self.float_avail())
     }
 
-    pub(super) fn has_waiters(&self, identity: &TableHistory) -> bool {
+    fn has_waiters(&self, identity: &TableHistory) -> bool {
         self.tables
             .get(identity)
             .is_some_and(|t| !t.waiters.is_empty())
@@ -271,35 +268,23 @@ impl WriteCreditState {
         }
         if let Some(table) = self.tables.get_mut(identity) {
             table.release(amount, &mut self.floating_used);
-            if table.closed {
-                let unused = table.excl_avail();
-                if unused > 0 {
-                    table.exclusive_limit -= unused;
-                    self.exclusive_allocated = self.exclusive_allocated.saturating_sub(unused);
-                    if let Some(cfg) = self.config {
-                        self.floating_limit = cfg
-                            .total_write_limit
-                            .saturating_sub(self.exclusive_allocated);
-                    }
-                }
-            }
         }
         self.gc_closed_table(identity);
     }
 
-    pub(super) fn heaviest_floating_table(&self) -> Option<TableHistory> {
-        self.tables
-            .iter()
-            .filter(|(_, t)| !t.closed && t.floating_used > 0)
-            .max_by(|(id_a, a), (id_b, b)| {
-                a.floating_used
-                    .cmp(&b.floating_used)
-                    .then_with(|| id_b.table_id.cmp(&id_a.table_id))
-            })
-            .map(|(id, _)| id.clone())
+    fn expire_waiters(&mut self, charges: &mut HashMap<Key, u64>, now: Instant) {
+        if self.prune_expired(now) {
+            // Every observer of expiry must reconsider the new FIFO heads
+            // before a fresh request can claim the released capacity.
+            self.grant_waiters(charges, None);
+        }
     }
 
-    pub(super) fn expire_waiters(&mut self, now: Instant) {
+    fn prune_expired(&mut self, now: Instant) -> bool {
+        if self.rr_order.is_empty() {
+            return false;
+        }
+        let mut expired = false;
         let mut empty_tables = Vec::new();
         for (id, table) in &mut self.tables {
             let before = table.waiters.len();
@@ -311,6 +296,7 @@ impl WriteCreditState {
                     true
                 }
             });
+            expired |= before != table.waiters.len();
             if before > 0 && table.waiters.is_empty() {
                 empty_tables.push(id.clone());
             }
@@ -318,18 +304,17 @@ impl WriteCreditState {
         if !empty_tables.is_empty() {
             self.rr_order.retain(|id| !empty_tables.contains(id));
         }
+        expired
     }
 
-    pub(super) fn enqueue_waiter(
+    fn enqueue_waiter(
         &mut self,
         identity: &TableHistory,
         credit_needed: u64,
         raw_bytes: u64,
         claims: Vec<Claim>,
         deadline: Instant,
-        now: Instant,
-    ) -> Result<(u64, GrantReceiver), EngineError> {
-        self.expire_waiters(now);
+    ) -> Result<(u64, GrantReceiver, bool), EngineError> {
         let limit = self.config.map_or(64 << 20, |cfg| cfg.wait_bytes_limit);
         if self.waiting_bytes.saturating_add(raw_bytes) > limit {
             return Err(EngineError::ResourceExhausted {
@@ -354,20 +339,34 @@ impl WriteCreditState {
         if was_empty && !self.rr_order.iter().any(|queued| queued == identity) {
             self.rr_order.push_back(identity.clone());
         }
-        Ok((id, rx))
+        self.demand_changed();
+        Ok((id, rx, was_empty))
     }
 
-    pub(super) fn cancel_waiter(&mut self, identity: &TableHistory, waiter_id: u64) {
-        let mut became_empty = false;
+    fn cancel_waiter(
+        &mut self,
+        identity: &TableHistory,
+        waiter_id: u64,
+        charges: &mut HashMap<Key, u64>,
+    ) {
+        let exposed_head;
         if let Some(table) = self.tables.get_mut(identity)
             && let Some(pos) = table.waiters.iter().position(|w| w.id == waiter_id)
             && let Some(removed) = table.waiters.remove(pos)
         {
             self.waiting_bytes = self.waiting_bytes.saturating_sub(removed.raw_bytes);
-            became_empty = table.waiters.is_empty();
+            exposed_head = pos == 0 && !table.waiters.is_empty();
+            if table.waiters.is_empty() {
+                self.rr_order.retain(|id| id != identity);
+            }
+        } else {
+            return;
         }
-        if became_empty {
-            self.rr_order.retain(|id| id != identity);
+        if exposed_head {
+            // A smaller successor may fit without another lease release.
+            self.wake_waiters(charges, None, Instant::now());
+        } else {
+            self.demand_changed();
         }
     }
 
@@ -383,97 +382,83 @@ impl WriteCreditState {
         if self.rr_order.is_empty() {
             return;
         }
-        self.expire_waiters(now);
+        self.prune_expired(now);
+        self.grant_waiters(charges, released_table);
+    }
 
-        // Step A: Own-table exclusive wakeup (never touches floating pool).
-        if let Some(tid) = released_table {
+    fn grant_waiters(&mut self, charges: &mut HashMap<Key, u64>, released: Option<&TableHistory>) {
+        self.demand_changed();
+        // Drain the released table's exclusive floor before sharing the pool.
+        if let Some(id) = released.filter(|id| self.has_waiters(id)) {
             loop {
-                let can_grant = self.tables.get(tid).and_then(|table| {
-                    let front = table.waiters.front()?;
-                    let credit_fits = !self.enabled || front.credit_needed <= table.excl_avail();
-                    if credit_fits && claims_fit(charges, &front.claims) {
-                        Some(())
-                    } else {
-                        None
+                match self.try_grant_front(charges, id, 0) {
+                    Front::Empty => {
+                        self.rr_order.retain(|queued| queued != id);
+                        break;
                     }
-                });
-                if can_grant.is_none() {
-                    break;
-                }
-                let table = self.tables.get_mut(tid).expect("checked table");
-                let waiter = table.waiters.pop_front().expect("checked front");
-                self.waiting_bytes = self.waiting_bytes.saturating_sub(waiter.raw_bytes);
-                apply_claims(charges, &waiter.claims);
-                if self.enabled && waiter.credit_needed > 0 {
-                    table.charge(waiter.credit_needed, &mut self.floating_used);
-                }
-                let empty_now = table.waiters.is_empty();
-                match waiter.grant.send(Ok(waiter.claims)) {
-                    Ok(()) => {
-                        if empty_now {
-                            self.rr_order.retain(|id| id != tid);
-                        }
-                    }
-                    Err(Ok(returned_claims)) => {
-                        undo_claims(charges, &returned_claims);
-                        if self.enabled && waiter.credit_needed > 0 {
-                            self.release_bytes(tid, waiter.credit_needed);
-                        }
-                        if empty_now {
-                            self.rr_order.retain(|id| id != tid);
-                        }
-                    }
-                    Err(Err(_)) => unreachable!("sent Ok"),
+                    Front::Blocked => break,
+                    Front::Delivered | Front::Refunded => {}
                 }
             }
         }
 
-        // Step B: Cross-table round-robin wakeup across exclusive + floating.
         let mut remaining = self.rr_order.len();
         while remaining > 0 {
-            let Some(tid) = self.rr_order.pop_front() else {
-                break;
-            };
+            let id = self.rr_order.pop_front().expect("remaining credit queues");
             remaining -= 1;
-            let float_avail = self.float_avail();
-            let Some(table) = self.tables.get_mut(&tid) else {
-                continue;
-            };
-            let Some(front) = table.waiters.front() else {
-                continue;
-            };
-            let credit_fits = !self.enabled
-                || front.credit_needed <= table.excl_avail().saturating_add(float_avail);
-            if !(credit_fits && claims_fit(charges, &front.claims)) {
-                self.rr_order.push_back(tid);
-                continue;
-            }
-            let waiter = table.waiters.pop_front().expect("checked front");
-            self.waiting_bytes = self.waiting_bytes.saturating_sub(waiter.raw_bytes);
-            apply_claims(charges, &waiter.claims);
-            if self.enabled && waiter.credit_needed > 0 {
-                table.charge(waiter.credit_needed, &mut self.floating_used);
-            }
-            let has_more = !table.waiters.is_empty();
-            match waiter.grant.send(Ok(waiter.claims)) {
-                Ok(()) => {
-                    if has_more {
-                        self.rr_order.push_back(tid);
-                        remaining = self.rr_order.len();
-                    }
+            match self.try_grant_front(charges, &id, self.float_avail()) {
+                Front::Empty => {}
+                Front::Blocked => self.rr_order.push_back(id),
+                Front::Delivered => {
+                    self.rr_order.push_back(id);
+                    remaining = self.rr_order.len();
                 }
-                Err(Ok(returned_claims)) => {
-                    undo_claims(charges, &returned_claims);
-                    if self.enabled && waiter.credit_needed > 0 {
-                        self.release_bytes(&tid, waiter.credit_needed);
-                    }
-                    if has_more {
-                        self.rr_order.push_front(tid);
-                        remaining = self.rr_order.len();
-                    }
+                Front::Refunded => {
+                    self.rr_order.push_front(id);
+                    remaining = self.rr_order.len();
                 }
-                Err(Err(_)) => unreachable!("sent Ok"),
             }
+        }
+    }
+
+    fn try_grant_front(
+        &mut self,
+        charges: &mut HashMap<Key, u64>,
+        id: &TableHistory,
+        floating: u64,
+    ) -> Front {
+        let Some(table) = self.tables.get_mut(id) else {
+            return Front::Empty;
+        };
+        let Some(front) = table.waiters.front() else {
+            return Front::Empty;
+        };
+        if (self.enabled && front.credit_needed > table.excl_avail().saturating_add(floating))
+            || !claims_fit(charges, &front.claims)
+        {
+            return Front::Blocked;
+        }
+        let waiter = table.waiters.pop_front().expect("checked front");
+        self.waiting_bytes -= waiter.raw_bytes;
+        apply_claims(charges, &waiter.claims);
+        if self.enabled {
+            table.charge(waiter.credit_needed, &mut self.floating_used);
+        }
+        let result = match waiter.grant.send(Ok(waiter.claims)) {
+            Ok(()) => Front::Delivered,
+            Err(Ok(claims)) => {
+                undo_claims(charges, &claims);
+                if self.enabled {
+                    table.release(waiter.credit_needed, &mut self.floating_used);
+                }
+                Front::Refunded
+            }
+            Err(Err(_)) => unreachable!("sent a grant"),
+        };
+        if table.waiters.is_empty() {
+            Front::Empty
+        } else {
+            result
         }
     }
 
@@ -536,10 +521,7 @@ fn undo_claims(charges: &mut HashMap<Key, u64>, claims: &[Claim]) {
 /// Outcome of attempting to acquire write capacity under `Ledger`.
 pub(crate) enum WriteAdmission {
     Granted(Lease),
-    Wait {
-        waiter: WriteCreditWaiter,
-        heaviest_floating: Option<TableHistory>,
-    },
+    Wait { waiter: WriteCreditWaiter },
 }
 
 /// RAII handle for a queued writer. Dropping before `acquire` finishes removes
@@ -605,73 +587,103 @@ impl Drop for WriteCreditWaiter {
     }
 }
 
+enum Immediate {
+    Granted,
+    Blocked { table_limit: u64 },
+}
+
 impl Transaction<'_> {
-    pub(super) fn cancel_write_waiter(&mut self, identity: &TableHistory, id: u64) {
-        self.state.write_credit.cancel_waiter(identity, id);
-    }
-
-    pub(super) fn available_write_credit(&mut self, identity: &TableHistory) -> u64 {
-        self.state.write_credit.table_available(identity)
-    }
-
-    pub(super) fn has_write_waiters(&self, identity: &TableHistory) -> bool {
-        self.state.write_credit.has_waiters(identity)
-    }
-
-    pub(super) fn heaviest_floating_table(&self) -> Option<TableHistory> {
-        self.state.write_credit.heaviest_floating_table()
-    }
-
-    pub(super) fn try_grant_write(
+    fn try_admission(
         &mut self,
         identity: &TableHistory,
         claims: &[Claim],
-        credit_needed: u64,
+        needed: u64,
+        phase: &'static str,
         now: Instant,
-    ) -> bool {
-        self.state.write_credit.expire_waiters(now);
-        if self.has_write_waiters(identity)
-            || !self.claims_fit(claims)
-            || self
-                .state
-                .write_credit
-                .try_charge(identity, credit_needed, false)
-                .is_err()
-        {
-            return false;
-        }
-        self.apply_claims(claims);
-        true
+    ) -> Result<Immediate, EngineError> {
+        let state = &mut *self.state;
+        state
+            .write_credit
+            .try_grant_write(&mut state.charges, identity, claims, needed, phase, now)
     }
 
-    pub(super) fn enqueue_write(
+    fn queue_write(
         &mut self,
         identity: &TableHistory,
         credit_needed: u64,
         raw_bytes: u64,
         claims: Vec<Claim>,
         deadline: Instant,
-        now: Instant,
     ) -> Result<(u64, GrantReceiver), EngineError> {
-        self.state.write_credit.enqueue_waiter(
+        use crate::common::metrics::Pressure;
+        let blocker = if let Some(c) = claims.iter().find(|c| c.amount > self.available(c)) {
+            match c.key.dimension {
+                "accepted requests" => Pressure::AcceptedRequests,
+                "accepted bytes" => Pressure::AcceptedBytes,
+                RAW_RETAINED => Pressure::Raw,
+                Q_RETAINED if c.key.history.is_some() => Pressure::History,
+                Q_RETAINED => Pressure::Global,
+                _ => Pressure::Credit,
+            }
+        } else {
+            Pressure::Credit
+        };
+        let (waiter_id, rx, first) = self.state.write_credit.enqueue_waiter(
             identity,
             credit_needed,
             raw_bytes,
             claims,
             deadline,
-            now,
-        )
+        )?;
+        if first { blocker } else { Pressure::Fifo }.add(1);
+        Ok((waiter_id, rx))
     }
 
-    pub(super) fn check_write_credit(
+    fn cancel_write_waiter(&mut self, identity: &TableHistory, id: u64) {
+        let state = &mut *self.state;
+        state
+            .write_credit
+            .cancel_waiter(identity, id, &mut state.charges);
+    }
+
+    fn available_write_credit(&mut self, identity: &TableHistory) -> u64 {
+        self.state.write_credit.table_available(identity)
+    }
+}
+
+impl WriteCreditState {
+    // Immediate admission and the queued path use the same accounting for
+    // claims. Test FIFO eligibility and charge credit in this transaction.
+    fn try_grant_write(
+        &mut self,
+        charges: &mut HashMap<Key, u64>,
+        identity: &TableHistory,
+        claims: &[Claim],
+        credit_needed: u64,
+        phase: &'static str,
+        now: Instant,
+    ) -> Result<Immediate, EngineError> {
+        let table_limit = self.check_write_credit(identity, credit_needed, phase)?;
+        self.expire_waiters(charges, now);
+        if self.has_waiters(identity)
+            || !claims_fit(charges, claims)
+            || self.try_charge(identity, credit_needed, false).is_err()
+        {
+            return Ok(Immediate::Blocked { table_limit });
+        }
+        apply_claims(charges, claims);
+        Ok(Immediate::Granted)
+    }
+
+    fn check_write_credit(
         &mut self,
         identity: &TableHistory,
         credit_needed: u64,
         phase: &'static str,
     ) -> Result<u64, EngineError> {
-        let table_max = self.state.write_credit.table_max(identity);
+        let table_max = self.table_max(identity);
         if credit_needed > table_max {
-            let available = self.available_write_credit(identity);
+            let available = self.table_available(identity);
             return Err(EngineError::ReservationRejected(Arc::new(
                 ResourceRejection {
                     dimension: "write credit",
@@ -721,16 +733,16 @@ pub(crate) fn admit_write(
             )));
         }
     }
-    let table_max = tx.check_write_credit(identity, credit_needed, phase)?;
-
-    // Step 2: Fast path (no queued waiters on this table and all claims + credits fit).
     let now = Instant::now();
-    if tx.try_grant_write(identity, &claims, credit_needed, now) {
+    let Immediate::Blocked {
+        table_limit: table_max,
+    } = tx.try_admission(identity, &claims, credit_needed, phase, now)?
+    else {
         return Ok(WriteAdmission::Granted(Lease::from_reserved(
             ledger.clone(),
             claims,
         )));
-    }
+    };
 
     // Step 3: Non-blocking path (`timeout == 0`).
     if timeout.is_zero() {
@@ -763,26 +775,8 @@ pub(crate) fn admit_write(
     }
 
     // Step 4: Backpressure wait path (`timeout > 0`).
-    use crate::common::metrics::Pressure;
-    let blocker = if tx.has_write_waiters(identity) {
-        Pressure::Fifo
-    } else if let Some(c) = claims.iter().find(|c| c.amount > tx.available(c)) {
-        match c.key.dimension {
-            "accepted requests" => Pressure::AcceptedRequests,
-            "accepted bytes" => Pressure::AcceptedBytes,
-            RAW_RETAINED => Pressure::Raw,
-            Q_RETAINED if c.key.history.is_some() => Pressure::History,
-            Q_RETAINED => Pressure::Global,
-            _ => Pressure::Credit,
-        }
-    } else {
-        Pressure::Credit
-    };
     let deadline = now + timeout;
-    let (waiter_id, rx) =
-        tx.enqueue_write(identity, credit_needed, raw_bytes, claims, deadline, now)?;
-    blocker.add(1);
-    let heaviest_floating = tx.heaviest_floating_table();
+    let (waiter_id, rx) = tx.queue_write(identity, credit_needed, raw_bytes, claims, deadline)?;
     drop(tx);
     Ok(WriteAdmission::Wait {
         waiter: WriteCreditWaiter {
@@ -795,239 +789,8 @@ pub(crate) fn admit_write(
             rx,
             settled: false,
         },
-        heaviest_floating,
     })
 }
 
-pub(crate) fn waiting(ledger: &Ledger, identity: &TableHistory) -> bool {
-    ledger.lock().has_write_waiters(identity)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn table_id(name: &str) -> TableHistory {
-        TableHistory {
-            table_id: name.into(),
-            history_id: "h1".into(),
-        }
-    }
-
-    fn raw_claims(id: &TableHistory, bytes: u64, limit: u64) -> Vec<Claim> {
-        vec![Claim::history(RAW_RETAINED, id, bytes, limit)]
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn waiter_wakes_on_release_and_times_out_cleanly() {
-        // 1000 B total -> 200 B exclusive pool (100 B/table for 2 logs), 800 B floating.
-        let cfg = WriteCreditConfig::from_limits(1000, 2, 500);
-        let ledger = Arc::new(Ledger::with_write_credit(1, cfg));
-        let a = table_id("a");
-        ledger.register_write_table(a.clone());
-
-        // Consume all 900 B available to table A (100 exclusive + 800 floating).
-        let holder = match admit_write(
-            &ledger,
-            &a,
-            raw_claims(&a, 900, 1000),
-            100,
-            Duration::ZERO,
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Granted(lease) => lease,
-            WriteAdmission::Wait { .. } => panic!("expected immediate grant"),
-        };
-
-        // Timeout case: waiter with 2s timeout expires cleanly and zeros waiting_bytes.
-        let waiter = match admit_write(
-            &ledger,
-            &a,
-            raw_claims(&a, 200, 1000),
-            120,
-            Duration::from_secs(2),
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Wait { waiter, .. } => waiter,
-            WriteAdmission::Granted(_) => panic!("expected wait"),
-        };
-        assert_eq!(ledger.write_credit_snapshot(&a).waiting_bytes, 120);
-        let task = tokio::spawn(waiter.acquire());
-        time::advance(Duration::from_secs(2)).await;
-        let err = task.await.unwrap().unwrap_err();
-        assert!(matches!(
-            err,
-            EngineError::AdmissionTimeout {
-                needed_bytes: 200,
-                ..
-            }
-        ));
-        assert_eq!(ledger.write_credit_snapshot(&a).waiting_bytes, 0);
-        assert_eq!(ledger.write_credit_snapshot(&a).waiters, 0);
-
-        // Wakeup case: waiter with 5s timeout wakes when holder drops at t = 1s.
-        let waiter = match admit_write(
-            &ledger,
-            &a,
-            raw_claims(&a, 200, 1000),
-            120,
-            Duration::from_secs(5),
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Wait { waiter, .. } => waiter,
-            WriteAdmission::Granted(_) => panic!("expected wait"),
-        };
-        let task = tokio::spawn(waiter.acquire());
-        time::advance(Duration::from_secs(1)).await;
-        drop(holder);
-        let lease = task.await.unwrap().unwrap();
-        assert_eq!(ledger.write_credit_snapshot(&a).waiting_bytes, 0);
-        drop(lease);
-        let snap = ledger.write_credit_snapshot(&a);
-        assert_eq!((snap.exclusive_used, snap.floating_used), (0, 0));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cancel_safety_and_wait_cap_and_multi_table_fairness() {
-        // 1000 B total, 2 tables => exclusive_per_table = 100 B each, floating = 800 B, W_wait = 250 B.
-        let cfg = WriteCreditConfig::from_limits(1000, 2, 250);
-        let ledger = Arc::new(Ledger::with_write_credit(1, cfg));
-        let a = table_id("a");
-        let b = table_id("b");
-        ledger.register_write_table(a.clone());
-        ledger.register_write_table(b.clone());
-
-        // Table A borrows all 800 B floating + its 100 B exclusive = 900 B.
-        let hold_a = match admit_write(
-            &ledger,
-            &a,
-            raw_claims(&a, 900, 1000),
-            100,
-            Duration::ZERO,
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Granted(lease) => lease,
-            WriteAdmission::Wait { .. } => panic!("expected immediate grant for A"),
-        };
-        assert_eq!(ledger.lock().heaviest_floating_table(), Some(a.clone()));
-
-        // Table B STILL succeeds immediately using its own 100 B M_exclusive!
-        let hold_b = match admit_write(
-            &ledger,
-            &b,
-            raw_claims(&b, 100, 1000),
-            50,
-            Duration::ZERO,
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Granted(lease) => lease,
-            WriteAdmission::Wait { .. } => panic!("table B must use its M_exclusive immediately"),
-        };
-
-        // Now queue one waiter on A (150 B raw) and one waiter on B (100 B raw) => total 250 B == W_wait.
-        let wait_a = match admit_write(
-            &ledger,
-            &a,
-            raw_claims(&a, 200, 1000),
-            150,
-            Duration::from_secs(5),
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Wait {
-                waiter,
-                heaviest_floating,
-            } => {
-                assert_eq!(heaviest_floating, Some(a.clone()));
-                waiter
-            }
-            WriteAdmission::Granted(_) => panic!("expected A to wait"),
-        };
-        let wait_b = match admit_write(
-            &ledger,
-            &b,
-            raw_claims(&b, 200, 1000),
-            100,
-            Duration::from_secs(5),
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Wait { waiter, .. } => waiter,
-            WriteAdmission::Granted(_) => panic!("expected B to wait"),
-        };
-
-        // W_wait overflow must fast-reject in 0 ms.
-        let overflow = admit_write(
-            &ledger,
-            &b,
-            raw_claims(&b, 50, 1000),
-            1,
-            Duration::from_secs(5),
-            "test",
-        );
-        assert!(matches!(
-            overflow,
-            Err(EngineError::ResourceExhausted {
-                resource: "write backpressure wait bytes"
-            })
-        ));
-
-        // Cancel wait_a (dropping waiter before acquire) -> immediately frees 150 B of W_wait.
-        drop(wait_a);
-        assert_eq!(ledger.write_credit_snapshot(&a).waiting_bytes, 100);
-        assert_eq!(ledger.write_credit_snapshot(&a).waiters, 0);
-
-        // Queue another waiter on A, then drop hold_a: both B (earlier in RR) and A must wake cleanly!
-        let wait_a2 = match admit_write(
-            &ledger,
-            &a,
-            raw_claims(&a, 200, 1000),
-            50,
-            Duration::from_secs(5),
-            "test",
-        )
-        .unwrap()
-        {
-            WriteAdmission::Wait { waiter, .. } => waiter,
-            WriteAdmission::Granted(_) => panic!("expected A2 to wait"),
-        };
-
-        // Drop hold_a BEFORE dropping wait_b -> wait_b receives a race grant via oneshot!
-        // Dropping wait_b without calling acquire() must refund its grant cleanly!
-        drop(hold_a);
-        drop(wait_b);
-        let lease_a2 = wait_a2.acquire().await.unwrap();
-        drop((hold_b, lease_a2));
-
-        let snap_a = ledger.write_credit_snapshot(&a);
-        let snap_b = ledger.write_credit_snapshot(&b);
-        assert_eq!(
-            (
-                snap_a.exclusive_used,
-                snap_a.floating_used,
-                snap_a.waiting_bytes
-            ),
-            (0, 0, 0)
-        );
-        assert_eq!(
-            (
-                snap_b.exclusive_used,
-                snap_b.floating_used,
-                snap_b.waiting_bytes
-            ),
-            (0, 0, 0)
-        );
-    }
-}
+mod tests;

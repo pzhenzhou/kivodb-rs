@@ -30,7 +30,7 @@ struct Deferred {
     completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
 }
 
-use super::checkpoint_dispatch::Dispatch;
+use super::checkpoint_dispatch::{Dispatch, PublicationBarrier};
 use super::checkpoint_round::DirectoryCleanup;
 use super::checkpoint_stats::Stats;
 use crate::storage::analytics::file_write::UploadStats;
@@ -54,6 +54,8 @@ pub(in crate::write) struct CheckpointState {
     install_window: Option<super::install_window::InstallWindow>,
     pressure: super::checkpoint_round::Activity,
     deferred: Option<Deferred>,
+    // Publication belongs to the accepted cut even if its waiter leaves.
+    credit_cut: bool,
     round: Round,
     stats: Stats,
     dispatch: Dispatch,
@@ -79,6 +81,7 @@ impl Default for CheckpointState {
             install_window: None,
             pressure: Default::default(),
             deferred: None,
+            credit_cut: false,
             round: Round::Idle,
             stats: Stats::default(),
             dispatch: Default::default(),
@@ -165,7 +168,16 @@ impl CheckpointState {
     pub(in crate::write) fn record_excluded(&mut self, head: Head) {
         self.dispatch.head = Some(head);
         self.dispatch.pending = None;
-        self.dispatch.blocked = None;
+        self.dispatch.barrier = None;
+    }
+
+    pub(in crate::write) fn mark_unknown(&mut self, index_changed: &watch::Sender<u64>) {
+        debug_assert!(self.dispatch.pending.is_some());
+        self.set_step(Step::Resolve);
+        if self.dispatch.barrier.is_none() {
+            self.dispatch.barrier = Some(PublicationBarrier::Unknown);
+            index_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     pub(in crate::write) fn block_publication(
@@ -173,7 +185,7 @@ impl CheckpointState {
         error: EngineError,
         index_changed: &watch::Sender<u64>,
     ) {
-        self.dispatch.blocked = Some(error);
+        self.dispatch.barrier = Some(PublicationBarrier::Terminal(error));
         index_changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
@@ -200,7 +212,7 @@ impl CheckpointState {
     }
 
     pub fn publication_failure(&self) -> Option<EngineError> {
-        self.dispatch.blocked.clone()
+        self.dispatch.publication_failure()
     }
 
     /// Public projection of the round.
@@ -209,18 +221,21 @@ impl CheckpointState {
     }
 
     pub fn failure(&self) -> Option<EngineError> {
-        self.dispatch
-            .blocked
-            .clone()
+        self.publication_failure()
             .or_else(|| self.outcome.failure.clone())
             .or_else(|| self.outcome.cleanup_failure.clone())
     }
 
     pub(in crate::write) fn close_failure(&self) -> Option<EngineError> {
-        self.publication_failure().or_else(|| {
-            self.failure()
-                .filter(|error| error.retry_class() != crate::api::RetryClass::Capacity)
-        })
+        self.publication_failure()
+            .or_else(|| {
+                self.outcome
+                    .failure
+                    .as_ref()
+                    .filter(|error| error.retry_class() != crate::api::RetryClass::Capacity)
+                    .cloned()
+            })
+            .or_else(|| self.outcome.cleanup_failure.clone())
     }
 
     /// No round exists: a new build or a handed-off proposal can start.
@@ -330,12 +345,29 @@ impl CheckpointState {
         }
     }
 
+    pub(in crate::write) fn mark_credit_cut(&mut self) {
+        debug_assert!(matches!(self.round, Round::Queued { .. }));
+        self.credit_cut = true;
+    }
+
+    pub(in crate::write) fn credit_ready(&self) -> bool {
+        self.credit_cut
+            && matches!(
+                self.round,
+                Round::Ready {
+                    attempted: false,
+                    ..
+                }
+            )
+    }
+
     pub(in crate::write) fn maintenance_capture(&self) -> MaintenanceCapture {
         MaintenanceCapture {
+            credit_ready: self.credit_ready(),
             round: self.snapshot(),
             target: self.target.as_ref().map(|t| t.csn),
             pending: self.dispatch.pending.is_some(),
-            blocked: self.dispatch.blocked.is_some(),
+            blocked: self.dispatch.barrier.is_some(),
             bound: self.remote.is_some(),
             attempts: self.dispatch.attempts as usize,
             failure: self
@@ -397,6 +429,9 @@ impl CheckpointState {
     /// calls this once with its final round, so Close never sees a transient
     /// idle value.
     fn enter(&mut self, idle: &watch::Sender<bool>, round: Round) {
+        if !matches!(round, Round::Building | Round::Ready { .. }) {
+            self.credit_cut = false;
+        }
         self.pressure.observe(&round);
         self.round = round;
         idle.send_replace(!self.round.working());
@@ -536,7 +571,7 @@ impl CheckpointState {
     pub(in crate::write) fn complete_build(
         &mut self,
         idle: &watch::Sender<bool>,
-        built: Result<Bundle, checkpoint::build::Failure>,
+        built: Result<Bundle, checkpoint::build::Failure<checkpoint::build::BuildExit>>,
     ) {
         let round = match built {
             Ok(bundle) => {
@@ -550,9 +585,18 @@ impl CheckpointState {
             }
             Err(failure) => {
                 self.utilization = failure.utilization;
-                self.outcome.failure = Some(failure.error.clone());
-                self.outcome.cleanup_failure = failure.cleanup_failure;
-                self.completion.send_replace(Some(Err(failure.error)));
+                use checkpoint::build::BuildExit;
+                let error = match failure.error {
+                    BuildExit::Failed(error) => {
+                        self.outcome.failure = Some(error.clone());
+                        error
+                    }
+                    BuildExit::Interrupted(error) => error,
+                };
+                if let Some(cleanup) = failure.cleanup_failure {
+                    self.outcome.cleanup_failure = Some(cleanup);
+                }
+                self.completion.send_replace(Some(Err(error)));
                 failure
                     .debt
                     .map_or(Round::Idle, |directory| Round::Debt { directory })
@@ -592,7 +636,14 @@ impl CheckpointState {
             self.stats.cleaned(cleanup_bytes);
             self.started = None;
 
-            if compacting {
+            // Exclusion tells maintenance to discard the rejected proposal.
+            // Once cleanup succeeds, Close has no remaining authority failure.
+            if compacting
+                || matches!(
+                    self.outcome.failure,
+                    Some(EngineError::PublicationExcluded { .. })
+                )
+            {
                 self.outcome.failure = None;
             }
         }
@@ -663,8 +714,8 @@ impl CheckpointState {
                 operation: "checkpoint publication disabled",
             });
         }
-        if let Some(error) = &self.dispatch.blocked {
-            return Err(error.clone());
+        if let Some(error) = self.publication_failure() {
+            return Err(error);
         }
         self.round
             .check_publishable(self.dispatch.pending.is_some())?;
@@ -832,7 +883,7 @@ impl CheckpointState {
                 continuation: Default::default(),
             })
             .map_err(|_| failed())?;
-        self.dispatch.clear_unknown(&p.current.publication);
+        self.dispatch.barrier = None;
         self.outcome.failure = None;
         self.set_step(Step::Install);
         if matches!(p.mode, InstallMode::Advancing(_))
@@ -920,7 +971,6 @@ impl CheckpointState {
 
     pub(in crate::write) fn finish_publication(
         &mut self,
-        identity: &TableHistory,
         idle: &watch::Sender<bool>,
         result: &Result<CommitPoint, EngineError>,
     ) -> FinishPublication {
@@ -930,10 +980,16 @@ impl CheckpointState {
         let pending = self.dispatch.pending.is_some();
         let attempts = self.dispatch.attempts as usize;
         let failure = result.as_ref().err().cloned();
-        self.outcome.failure = self.dispatch.round_failure(identity, &failure);
+        let disposition = failure
+            .as_ref()
+            .and_then(|error| self.dispatch.disposition(error));
+        self.outcome.failure = failure
+            .as_ref()
+            .filter(|error| pending || error.retry_class() != crate::api::RetryClass::Lifecycle)
+            .cloned();
         // A failed compaction proposal is cleaned at once; the bundle decides
         // `compacting` before and after the round ends.
-        let compaction_failure = if self.compacting() && !pending && self.dispatch.blocked.is_none()
+        let compaction_failure = if self.compacting() && !pending && self.dispatch.barrier.is_none()
         {
             failure.clone()
         } else {
@@ -947,7 +1003,7 @@ impl CheckpointState {
         );
         let published = self.published.clone();
         FinishPublication {
-            pending,
+            disposition,
             attempts,
             failure,
             compaction_failure,
@@ -1014,4 +1070,70 @@ impl CheckpointState {
     pub(in crate::write) fn test_has_pending(&self) -> bool {
         self.dispatch.pending.is_some()
     }
+}
+
+#[test]
+fn close_failure_keeps_cleanup_after_capacity_and_prefers_authority() {
+    let mut state = CheckpointState::default();
+    state.outcome.failure = Some(EngineError::Object(ObjectError::ResourceExhausted));
+    assert!(state.close_failure().is_none());
+    state.outcome.cleanup_failure = Some(EngineError::LocalIo(
+        std::io::Error::other("cleanup").into(),
+    ));
+    assert!(matches!(
+        state.close_failure(),
+        Some(EngineError::LocalIo(_))
+    ));
+    state.outcome.failure = Some(EngineError::Object(ObjectError::Authorization(
+        "publish".into(),
+    )));
+    assert!(matches!(
+        state.close_failure(),
+        Some(EngineError::Object(ObjectError::Authorization(_)))
+    ));
+    state.block_publication(checkpoint::corrupt("authority"), &watch::channel(0).0);
+    assert!(matches!(
+        state.close_failure(),
+        Some(EngineError::Corruption { .. })
+    ));
+}
+
+#[tokio::test]
+async fn interrupted_cut_preserves_cleanup_debt_and_unrelated_failures() {
+    use crate::checkpoint::build::{BuildExit, Directory, Failure};
+    let mut state = CheckpointState::default();
+    let idle = watch::channel(false).0;
+    let dir = tempfile::tempdir().unwrap();
+    let permit = Arc::new(tokio::sync::Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .unwrap();
+    state.complete_build(
+        &idle,
+        Err(Failure {
+            error: BuildExit::Interrupted(EngineError::Closed),
+            cleanup_failure: Some(EngineError::LocalIo(
+                std::io::Error::other("cleanup").into(),
+            )),
+            debt: Some(Directory::reserved(dir.path().join("cut"), permit)),
+            utilization: Default::default(),
+        }),
+    );
+    assert!(matches!(state.round, Round::Debt { .. }));
+    assert!(state.outcome.failure.is_none());
+    assert!(matches!(
+        state.close_failure(),
+        Some(EngineError::LocalIo(_))
+    ));
+    let mut state = CheckpointState::default();
+    state.complete_build(
+        &idle,
+        Err(Failure {
+            error: BuildExit::Failed(EngineError::Closed),
+            cleanup_failure: None,
+            debt: None,
+            utilization: Default::default(),
+        }),
+    );
+    assert!(matches!(state.close_failure(), Some(EngineError::Closed)));
 }

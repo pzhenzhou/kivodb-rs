@@ -81,6 +81,7 @@ mod tests;
 
 pub use self::error::{AppendError, WalError};
 pub use self::storage::{RecoveryReader, WalStorage};
+pub(crate) use self::store::NewHistory;
 pub use self::store::{WalRecoveryReader, WalStore};
 pub use crate::common::identity::{CommitPoint, CommitSeq, ManifestGeneration, TableHistory};
 

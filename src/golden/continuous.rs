@@ -76,6 +76,55 @@ impl WindowProgress {
     }
 }
 
+fn observe_maintenance(
+    t: &WriteTable,
+    name: Table,
+    c: u64,
+    report: &mut Report,
+    progress: &mut WindowProgress,
+) -> u64 {
+    let sample = t.maintenance_sample();
+    let cp = t.checkpoint_sample();
+    report.line(&format!(
+        "sample table={} checkpoint={c} base_files={} compaction.checks={} phase={:?} \
+         failure={:?} last_remote_error={:?} attempts={} builds={} target={:?} \
+         waiting_for_workspace={} pause_age={:?} checkpoint_lag={} uncheckpointed_bytes={} \
+         queue_time={:?} turns={} compaction_active={} compaction.paused={:?} \
+         compaction.failure={:?} q_retained_bytes={}",
+        name.name(),
+        sample.base_files,
+        sample.compaction.checks,
+        cp.phase,
+        cp.failure,
+        cp.last_remote_error,
+        cp.attempts,
+        cp.builds,
+        cp.target.map(|target| target.csn),
+        cp.waiting_for_workspace,
+        cp.pause_age,
+        sample.checkpoint_lag,
+        sample.uncheckpointed_bytes,
+        sample.queue_time,
+        sample.turns,
+        sample.compaction_active,
+        sample.compaction.paused,
+        sample.compaction.failure,
+        t.golden_retained_bytes(),
+    ));
+    if let Some(e) = sample.failure {
+        report.item(
+            "operation",
+            "automatic maintenance",
+            name.name(),
+            &format!("{e:?}"),
+            "success",
+            false,
+        );
+    }
+    progress.observe(c, sample.base_files);
+    sample.compaction.checks
+}
+
 async fn run_table(
     t: &WriteTable,
     name: Table,
@@ -110,8 +159,7 @@ async fn main_phase(
         let mut seen = Vec::new();
         let mut progress = WindowProgress::new(start.checkpoint, start.files, start_checks);
         let mut latest_checks = start_checks;
-        let mut drain_deadline = None;
-        loop {
+        'queries: while active.load(Ordering::Acquire) > 0 || seen.is_empty() {
             for v in [Visibility::RealTime, Visibility::Indexed] {
                 for mut case in queries::cases(name) {
                     // Expected errors have a separate oracle in the final exact pass.
@@ -124,22 +172,7 @@ async fn main_phase(
                     let p = t.watermarks()?;
                     let c = p.checkpointed().csn;
                     let hi = watermark(p, v);
-                    let sample = t.maintenance_sample();
-                    let cp = t.checkpoint_sample();
-                    report.line(&format!("sample table={} checkpoint={c} base_files={} compaction.checks={} phase={:?} failure={:?} last_remote_error={:?} attempts={} builds={} target={:?} waiting_for_workspace={} pause_age={:?} checkpoint_lag={} uncheckpointed_bytes={} queue_time={:?} turns={} compaction_active={} compaction.paused={:?} compaction.failure={:?} q_retained_bytes={}",
-                        name.name(),sample.base_files,sample.compaction.checks,cp.phase,cp.failure,cp.last_remote_error,cp.attempts,cp.builds,cp.target.map(|t|t.csn),cp.waiting_for_workspace,cp.pause_age,sample.checkpoint_lag,sample.uncheckpointed_bytes,sample.queue_time,sample.turns,sample.compaction_active,sample.compaction.paused,sample.compaction.failure,t.golden_retained_bytes()));
-                    if let Some(e) = sample.failure {
-                        report.item(
-                            "operation",
-                            "automatic maintenance",
-                            name.name(),
-                            &format!("{e:?}"),
-                            "success",
-                            false,
-                        );
-                    }
-                    latest_checks = sample.compaction.checks;
-                    progress.observe(c, sample.base_files);
+                    latest_checks = observe_maintenance(t, name, c, report, &mut progress);
                     seen.push(Observation {
                         case,
                         lo,
@@ -147,25 +180,23 @@ async fn main_phase(
                         output,
                         error,
                     });
-                    if active.load(Ordering::Acquire) == 0 && progress.satisfied(latest_checks) {
-                        break;
+                    if active.load(Ordering::Acquire) == 0 {
+                        break 'queries;
                     }
                 }
-                if active.load(Ordering::Acquire) == 0 && progress.satisfied(latest_checks) {
-                    break;
-                }
             }
-            if active.load(Ordering::Acquire) == 0 {
-                if progress.satisfied(latest_checks) {
-                    break;
-                }
-                let deadline = *drain_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Let automatic maintenance drain without starting more query sweeps.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !progress.satisfied(latest_checks) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
             }
+            tokio::time::sleep_until(deadline.min(now + Duration::from_millis(25))).await;
+            let c = t.watermarks()?.checkpointed().csn;
+            latest_checks = observe_maintenance(t, name, c, report, &mut progress);
         }
         report.coverage(
             "L2",

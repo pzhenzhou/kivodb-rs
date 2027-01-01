@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[path = "publication_tests/nonblocking.rs"]
 mod nonblocking;
+#[path = "publication_tests/resolution.rs"]
+mod resolution;
 
 use bytes::Bytes;
 
@@ -86,6 +88,9 @@ pub(crate) struct Memory {
     pub(super) manifest_fault: Mutex<Option<(usize, u64)>>,
     pub(super) attempts: Mutex<Vec<(ObjectBytes, WriteCondition)>>,
     previous: Mutex<Option<Object>>,
+    current_read_error: Mutex<Option<ObjectError>>,
+    current_put_error: Mutex<Option<ObjectError>>,
+    before_current: Hooks,
 }
 pub(super) struct UploadHold {
     pub entered: tokio::sync::Semaphore,
@@ -211,6 +216,9 @@ impl MetadataObjects for Memory {
             return Err(ObjectError::Transient("confirmation unavailable".into()));
         }
         if target.key().as_str().ends_with("CURRENT.json") {
+            if let Some(error) = self.current_read_error.lock().unwrap().take() {
+                return Err(error);
+            }
             match self.current_mode(target.key()) {
                 1 => return Err(ObjectError::Transient("hidden CURRENT".into())),
                 2 | 3 => return Ok(self.previous.lock().unwrap().clone().unwrap()),
@@ -275,6 +283,10 @@ impl MetadataObjects for Memory {
                 .lock()
                 .unwrap()
                 .push((bytes.clone(), condition.clone()));
+            self.before_current.at(CheckpointPhase::Publish).await;
+            if let Some(error) = self.current_put_error.lock().unwrap().take() {
+                return Err(error);
+            }
             match self.current_mode(&key) {
                 1 | 3 => {
                     self.write(key, bytes, condition)?;
@@ -355,24 +367,27 @@ pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
         .unwrap();
     memory
 }
-pub(super) async fn create_table(db: &crate::database::Database<Memory>, name: &str) -> WriteTable {
-    let spec = serde_json::from_value(serde_json::json!({
-        "name": name, "columns": {"id":{"type":"int64"}}, "keys":{"pk":["id"]},
-        "primary_key":"pk", "value":{"nullable":true}
-    }))
-    .unwrap();
-    let receipt = db
-        .catalog()
-        .create_table(
-            spec,
-            crate::catalog::CreateOptions {
-                operation_id: format!("create-{name}"),
-                if_not_exists: false,
-            },
-        )
+async fn local_proposal(
+    table: &WriteTable,
+    config: &KivoConfig,
+) -> (Arc<Memory>, crate::common::identity::CommitPoint, String) {
+    let memory = bind(table, config).await;
+    let point = table.put(batch(vec![1])).await.unwrap().commit_point();
+    table.await_indexed(point.clone()).await.unwrap();
+    let id = table
+        .request_checkpoint()
+        .unwrap()
+        .wait()
         .await
+        .unwrap()
+        .publication
         .unwrap();
-    db.writer(&receipt.identity).unwrap()
+    (memory, point, id)
+}
+
+pub(super) async fn create_table(db: &crate::database::Database<Memory>, name: &str) -> WriteTable {
+    db.writer(&super::maintenance_tests::create_identity(db.catalog(), name).await)
+        .unwrap()
 }
 
 /// Repeated range reads pay for packing the small, disjoint checkpoint
@@ -530,37 +545,22 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
     let c = configured(&dir);
     let (_, service, tables) = fixture(&c, &["fence"]).await;
     let t = &tables[0];
-    let memory = bind(t, &c).await;
-    let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_indexed(put.commit_point()).await.unwrap();
-    let local = t.request_checkpoint().unwrap().wait().await.unwrap();
+    let (memory, _, id) = local_proposal(t, &c).await;
     let key = crate::authority::current_key(t.identity()).unwrap();
-    *memory.previous.lock().unwrap() = Some(
-        memory
-            .read(ReadTarget::Latest(key.clone()), 65536)
-            .await
-            .unwrap(),
-    );
     memory.mode.store(2, Ordering::Release);
     assert!(matches!(
         t.publish_checkpoint().unwrap().wait().await,
         Err(EngineError::PublicationUnknown { .. })
     ));
     assert!(matches!(
-        t.resume_publication(local.publication.as_ref().unwrap())
-            .unwrap()
-            .wait()
-            .await,
+        t.resume_publication(&id).unwrap().wait().await,
         Err(EngineError::PublicationUnknown { .. })
     ));
     assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
     assert!(t.inner.checkpoint.lock().unwrap().test_has_pending());
     memory.mode.store(0, Ordering::Release);
     assert!(matches!(
-        t.recover_publication(local.publication.as_ref().unwrap())
-            .unwrap()
-            .wait()
-            .await,
+        t.recover_publication(&id).unwrap().wait().await,
         Err(EngineError::PublicationExcluded { .. })
     ));
     assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
@@ -624,14 +624,11 @@ async fn close_retains_unknown_sources_and_reports_original_identity() {
     let c = configured(&dir);
     let (_, service, tables) = fixture(&c, &["unknown_close"]).await;
     let t = &tables[0];
-    let memory = bind(t, &c).await;
-    let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_indexed(put.commit_point()).await.unwrap();
-    let local = t.request_checkpoint().unwrap().wait().await.unwrap();
+    let (memory, _, id) = local_proposal(t, &c).await;
     memory.mode.store(1, Ordering::Release);
     assert!(t.publish_checkpoint().unwrap().wait().await.is_err());
     let report = t.close().await.unwrap();
-    assert!(report.failures.iter().any(|e| matches!(e, EngineError::PublicationUnknown { publication_id, .. } if Some(publication_id) == local.publication.as_ref())));
+    assert!(report.failures.iter().any(|e| matches!(e, EngineError::PublicationUnknown { publication_id, .. } if publication_id == &id)));
     assert!(t.checkpoint_sample().local_directory.unwrap().exists());
     assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     service.wal.close().await.unwrap();
@@ -639,6 +636,8 @@ async fn close_retains_unknown_sources_and_reports_original_identity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
+    use crate::write::lanes::MaintenanceHost;
+
     let dir = tempfile::tempdir().unwrap();
     let c = configured(&dir);
     let (_, service, tables) = fixture(&c, &["handoff"]).await;
@@ -646,24 +645,21 @@ async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
     t.await_indexed(put.commit_point()).await.unwrap();
+    // Own both manual rounds. Releasing the handoff reservation also enables
+    // automatic maintenance to discard the failed proposal and retry.
+    until(|| t.inner.try_claim_maintenance()).await;
+    t.inner.begin_maintenance_turn();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     let key = crate::authority::current_key(t.identity()).unwrap();
     let old = memory
         .read(ReadTarget::Latest(key.clone()), 65536)
         .await
         .unwrap();
-    let reservation = service
-        .resources
-        .reserve(
-            &mut service.resources.lock(),
-            vec![crate::resources::Claim::global(
-                "index handoff",
-                c.write.index_handoff_pool_bytes,
-                c.write.index_handoff_pool_bytes,
-            )],
-            "test handoff exhaustion",
-        )
-        .unwrap();
+    let reservation = crate::write::tests::handoff_lease(
+        t,
+        c.write.index_handoff_pool_bytes,
+        "test handoff exhaustion",
+    );
     assert!(matches!(
         t.publish_checkpoint().unwrap().wait().await,
         Err(EngineError::ReservationRejected(e)) if e.dimension == "index handoff"
@@ -695,6 +691,7 @@ async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
     assert_eq!(waiter.wait().await.unwrap(), put.commit_point());
     assert_eq!(t.watermarks().unwrap().checkpointed().csn, 1);
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
+    t.inner.release_maintenance();
     t.put(batch(vec![2])).await.unwrap();
     assert!(matches!(
         t.resolve_operation(put.operation).await.unwrap().state,
@@ -761,10 +758,7 @@ async fn automatic_resolution_rejects_divergence_and_lost_install_owner() {
         c.checkpoint.retry_interval = Duration::from_millis(20);
         let (_, service, tables) = fixture(&c, &["fence_guard"]).await;
         let t = &tables[0];
-        let memory = bind(t, &c).await;
-        let put = t.put(batch(vec![1])).await.unwrap();
-        t.await_indexed(put.commit_point()).await.unwrap();
-        t.request_checkpoint().unwrap().wait().await.unwrap();
+        let (memory, _, _) = local_proposal(t, &c).await;
         memory.mode.store(2, Ordering::Release);
         assert!(matches!(
             t.publish_checkpoint().unwrap().wait().await,
@@ -817,10 +811,7 @@ async fn explicit_and_automatic_resolution_share_active_round_budget() {
     c.checkpoint.retry_round_timeout = Duration::from_secs(2);
     let (_, service, tables) = fixture(&c, &["join_resolution"]).await;
     let t = &tables[0];
-    let memory = bind(t, &c).await;
-    let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_indexed(put.commit_point()).await.unwrap();
-    let local = t.request_checkpoint().unwrap().wait().await.unwrap();
+    let (memory, _, id) = local_proposal(t, &c).await;
     t.inner.publication_hooks.arm(CheckpointPhase::Resolve);
     memory.mode.store(2, Ordering::Release);
     let error = t.publish_checkpoint().unwrap().wait().await.unwrap_err();
@@ -829,7 +820,6 @@ async fn explicit_and_automatic_resolution_share_active_round_budget() {
         "the explicit CAS must be dispatched: {error:?}"
     );
     memory.delay_ms.store(1_000, Ordering::Release);
-    let id = local.publication.unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let first = t.resume_publication(&id).unwrap();
     let before = memory.attempts.lock().unwrap().len();
@@ -891,10 +881,7 @@ async fn unclassified_cas_failure_retains_authority_obligation_without_auto_retr
     c.checkpoint.retry_interval = Duration::from_millis(10);
     let (_, service, tables) = fixture(&c, &["unclassified"]).await;
     let t = &tables[0];
-    let memory = bind(t, &c).await;
-    let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_indexed(put.commit_point()).await.unwrap();
-    t.request_checkpoint().unwrap().wait().await.unwrap();
+    let (memory, _, _) = local_proposal(t, &c).await;
     memory.mode.store(5, Ordering::Release);
     assert!(matches!(
         t.publish_checkpoint().unwrap().wait().await,
@@ -923,10 +910,7 @@ async fn deadline_before_first_cas_does_not_create_unknown_publication() {
     c.checkpoint.retry_round_timeout = Duration::from_secs(2);
     let (_, service, tables) = fixture(&c, &["before_cas_deadline"]).await;
     let t = &tables[0];
-    let memory = bind(t, &c).await;
-    let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_indexed(put.commit_point()).await.unwrap();
-    t.request_checkpoint().unwrap().wait().await.unwrap();
+    let (memory, _, _) = local_proposal(t, &c).await;
     t.inner.publication_hooks.arm(CheckpointPhase::Publish);
     let waiter = t.publish_checkpoint().unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
@@ -984,3 +968,6 @@ fn control_errors_keep_checkpoint_error_categories() {
         EngineError::Object(ObjectError::OutcomeUnknown(key)) if key == "k"
     ));
 }
+
+#[path = "publication_tests/histories.rs"]
+mod histories;

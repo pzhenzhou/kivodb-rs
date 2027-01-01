@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 use super::Table;
 use crate::checkpoint::analytics::sort::{Assignments, Row, Sorter};
-use crate::checkpoint::build::{Directory, Input};
+use crate::checkpoint::build::{BuildExit, Directory, Input};
 use crate::checkpoint::{corrupt, key_error};
 use crate::common::config::CheckpointConfig;
 use crate::domain::error::EngineError;
@@ -78,7 +78,7 @@ impl<'a> Pending<'a> {
         data: &mut Sorter,
         dir: &mut Directory,
         cfg: &CheckpointConfig,
-    ) -> Result<(), EngineError> {
+    ) -> Result<(), BuildExit> {
         self.rows.push((key, row));
         if self.rows.len() == self.values.chunk_rows() {
             self.flush(data, dir, cfg)?;
@@ -91,7 +91,7 @@ impl<'a> Pending<'a> {
         data: &mut Sorter,
         dir: &mut Directory,
         cfg: &CheckpointConfig,
-    ) -> Result<Assignments, EngineError> {
+    ) -> Result<Assignments, BuildExit> {
         self.flush(data, dir, cfg)?;
         Ok(self.values)
     }
@@ -101,7 +101,7 @@ impl<'a> Pending<'a> {
         data: &mut Sorter,
         dir: &mut Directory,
         cfg: &CheckpointConfig,
-    ) -> Result<(), EngineError> {
+    ) -> Result<(), BuildExit> {
         if self.rows.is_empty() {
             return Ok(());
         }
@@ -113,14 +113,22 @@ impl<'a> Pending<'a> {
                 .iter()
                 .map(|(key, _)| key.clone())
                 .collect();
-            let fetched = tokio::runtime::Handle::current().block_on(
-                self.table
-                    .service
-                    .queries
-                    .consolidate(self.view.clone(), keys, self.deadline),
-            );
+            let fetched =
+                tokio::runtime::Handle::current().block_on(self.table.service.queries.consolidate(
+                    self.view.clone(),
+                    keys,
+                    self.deadline,
+                    || {
+                        let gate = self
+                            .table
+                            .gate
+                            .lock()
+                            .map_err(|_| crate::write::table_core::poisoned(self.table))?;
+                        gate.check_lifecycle()
+                    },
+                ));
             let (batch, _grant) = match fetched {
-                Err(EngineError::ResourceExhausted { .. }) if count > 1 => {
+                Err(BuildExit::Failed(EngineError::ResourceExhausted { .. })) if count > 1 => {
                     width = count / 2;
                     continue;
                 }
@@ -142,12 +150,12 @@ impl<'a> Pending<'a> {
                     .record(winner.csn)
                     .expect("winner revision");
                 let crate::wal::CommitBody::Data { mutations, .. } = &original.record.body else {
-                    return Err(corrupt("assignment winner"));
+                    return Err(corrupt("assignment winner").into());
                 };
                 if keys.logical_primary_at(i).map_err(key_error)?.as_bytes()
                     != mutations[winner.mutation as usize].primary_key
                 {
-                    return Err(corrupt("assignment cut primary"));
+                    return Err(corrupt("assignment cut primary").into());
                 }
                 winner.cluster = keys
                     .cluster_at(&slots, i)

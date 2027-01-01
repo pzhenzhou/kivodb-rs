@@ -6,20 +6,7 @@ use tokio::sync::oneshot;
 use tokio::task;
 
 use super::*;
-use crate::common::identity::CommitSeq;
-use crate::wal::tests::{config, definition, result_only};
-fn id(name: &str) -> TableHistory {
-    TableHistory {
-        table_id: name.into(),
-        history_id: "epoch".into(),
-    }
-}
-fn group(name: &str, csn: CommitSeq) -> AppendGroup {
-    AppendGroup {
-        identity: id(name),
-        records: vec![result_only(csn, 1)],
-    }
-}
+use crate::wal::tests::{config, definition, group, id, replay};
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -45,24 +32,6 @@ fn setup(dir: &tempfile::TempDir) -> (Arc<WalStore>, WalConfig) {
     }
     (store, config)
 }
-fn recover(store: &WalStore, name: &str) -> Vec<CommitRecord> {
-    let mut reader = store
-        .recover(RecoveryBaseline {
-            checkpoint: CommitPoint {
-                history: id(name),
-                csn: 0,
-            },
-            manifest_generation: 1,
-            schemas: vec![],
-        })
-        .unwrap();
-    let mut records = Vec::new();
-    while let Some(record) = reader.next().unwrap() {
-        records.push(record);
-    }
-    store.finish_recovery(reader).unwrap();
-    records
-}
 #[test]
 fn sync_failure_fails_executor_and_never_resumes_queued_writes() {
     runtime().block_on(async {
@@ -77,7 +46,7 @@ fn sync_failure_fails_executor_and_never_resumes_queued_writes() {
         assert!(matches!(b.wait().await, Err(ExecutionError::Append(AppendError::Rejected { source })) if matches!(*source, WalError::Failed)));
         assert!(executor.close().await.is_err());
         let store = WalStore::open(config,"db".into()).unwrap();
-        assert!(recover(&store,"b").is_empty()); store.close().unwrap();
+        assert!(replay(&store, "b", 1).is_empty()); store.close().unwrap();
     });
 }
 #[test]
@@ -138,7 +107,7 @@ fn returned_unknown_write_keeps_original_result_for_recovery() {
         ));
         executor.close().await.unwrap();
         let store = WalStore::open(config, "db".into()).unwrap();
-        assert_eq!(recover(&store, "a"), vec![record]);
+        assert_eq!(replay(&store, "a", 1), vec![record]);
         store.close().unwrap();
     });
 }

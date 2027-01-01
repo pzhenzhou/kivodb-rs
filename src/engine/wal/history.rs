@@ -722,6 +722,62 @@ impl WalStorage for HistoryLog {
         }
         let resources = gate.resources.take().expect("close owns idle resources");
         drop(gate);
+        self.finish_close(resources, completion)
+    }
+}
+
+impl HistoryLog {
+    /// Keep the exclusive history lease through the transition to Closing.
+    /// A concurrent append or recovery must never start after the empty check.
+    pub(super) fn close_empty(
+        &self,
+        id: &TableHistory,
+        schema: &SchemaDefinition,
+    ) -> Result<(), WalError> {
+        let mut completion = CloseCompletion {
+            shared: &self.shared,
+            armed: false,
+        };
+        let mut operation = self.shared.enter()?;
+        let resources = operation.resources();
+        let history = resources
+            .history_for(id)
+            .ok_or_else(|| corrupt("abandon history identity"))?;
+        let metadata = &history.metadata;
+        if metadata.initial_schema != *schema
+            || metadata.last_csn != 0
+            || metadata.reclaimed_through != 0
+            || metadata.retired
+            || !matches!(
+                history.state,
+                HistoryState::Ready | HistoryState::NeedsRecovery
+            )
+        {
+            return Err(WalError::Conflict {
+                reason: "history is not empty and idle at its initial schema".into(),
+            });
+        }
+        resources.check_indexes(id)?;
+        {
+            let mut gate = self.shared.gate.lock().map_err(|_| WalError::Failed)?;
+            if gate.state != State::Open || gate.active_appends != 0 || gate.failed {
+                return Err(WalError::Conflict {
+                    reason: "history is busy or closing".into(),
+                });
+            }
+            gate.state = State::Closing;
+            completion.armed = true;
+        }
+        let resources = operation.resources.take().expect("exclusive history lease");
+        drop(operation);
+        self.finish_close(resources, completion)
+    }
+
+    fn finish_close(
+        &self,
+        resources: Resources,
+        mut completion: CloseCompletion<'_>,
+    ) -> Result<(), WalError> {
         let error = resources.shutdown(Path::new(&self.shared.config.dir));
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.close_error = error;

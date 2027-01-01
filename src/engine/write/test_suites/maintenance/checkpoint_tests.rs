@@ -26,11 +26,15 @@ impl Hooks {
         assert!(!timeout.timed_out() && state.2);
     }
 
-    fn hold(&self) {
+    pub(super) fn entered(&self) -> bool {
+        self.state.lock().unwrap().1
+    }
+
+    pub(super) fn hold(&self) {
         self.state.lock().unwrap().0 = true;
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.state.lock().unwrap().2 = true;
         self.changed.notify_all();
     }
@@ -54,7 +58,7 @@ async fn checkpoint_close_joins_build_and_keeps_cleanup_debt() {
     t.await_indexed(result.commit_point()).await.unwrap();
     t.inner.checkpoint_hooks.hold();
     drop(t.request_checkpoint().unwrap());
-    until(|| t.inner.checkpoint_hooks.state.lock().unwrap().1).await;
+    until(|| t.inner.checkpoint_hooks.entered()).await;
     let other_result = other.put(batch(vec![2])).await.unwrap();
     other
         .await_indexed(other_result.commit_point())
@@ -105,7 +109,7 @@ async fn checkpoint_close_joins_build_and_keeps_cleanup_debt() {
     t.inner.cleanup_hooks.hold();
     let observer = t.clone();
     let discard = tokio::spawn(async move { observer.discard_local_checkpoint().await });
-    until(|| t.inner.cleanup_hooks.state.lock().unwrap().1).await;
+    until(|| t.inner.cleanup_hooks.entered()).await;
     assert_eq!(t.checkpoint_sample().phase, CheckpointPhase::Cleaning);
     t.inner.cleanup_hooks.release();
     assert!(discard.await.unwrap().is_err());
@@ -233,3 +237,6 @@ async fn closed_resolution_preserves_known_results_and_rejects_absence() {
     ));
     service.wal.close().await.unwrap();
 }
+
+#[path = "checkpoint_tests/lifecycle.rs"]
+mod lifecycle;

@@ -299,5 +299,7 @@ mod recovery;
 mod validated;
 
 mod fixtures;
-pub(super) use fixtures::{append, baseline, config, definition, fixtures, identity, result_only};
+pub(super) use fixtures::{
+    append, baseline, config, definition, fixtures, group, id, identity, replay, result_only,
+};
 use fixtures::{rejection, reopened_fixture};

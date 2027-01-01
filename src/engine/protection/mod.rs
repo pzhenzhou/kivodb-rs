@@ -384,6 +384,27 @@ impl Registry {
         Ok(())
     }
 
+    /// Only a drained, definitively rejected CREATE can release its bootstrap.
+    pub(crate) fn withdraw_bootstrap(
+        &self,
+        history: &crate::common::identity::TableHistory,
+        manifest: &ObjectIdentity,
+    ) -> Result<(), EngineError> {
+        let key = authority_key(history);
+        let mut state = self.state.lock().map_err(poisoned)?;
+        if !manifest.key.as_str().starts_with("rust-v1/")
+            || state.authorities.get(&key).map(Arc::as_ref) != Some(manifest)
+        {
+            return Err(failure::corrupt("bootstrap authority changed"));
+        }
+        let previous = state.authorities.remove(&key);
+        state.epoch = state.epoch.saturating_add(1);
+        drop(state);
+        drop(previous);
+        self.changed.notify_one();
+        Ok(())
+    }
+
     /// Prepare all owned metadata before acquiring the publication locks.
     pub(crate) fn prepare_authority(
         self: &Arc<Self>,
@@ -542,6 +563,10 @@ mod provenance_tests;
 
 #[cfg(test)]
 impl Registry {
+    pub(crate) fn test_authorities(&self) -> usize {
+        self.state.lock().unwrap().authorities.len()
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.state.lock().unwrap().epoch
     }

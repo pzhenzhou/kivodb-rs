@@ -121,6 +121,7 @@ enum Command {
 }
 enum Maintenance {
     Create(SchemaDefinition),
+    Abandon(NewHistory),
     Reclaim(ReclaimBoundary),
     Retire,
 }
@@ -391,8 +392,8 @@ impl WalExecutor {
         &self,
         identity: TableHistory,
         schema: SchemaDefinition,
-    ) -> Result<(), WalError> {
-        self.try_maintenance(identity, Maintenance::Create(schema))
+    ) -> Result<NewHistory, WalError> {
+        self.try_maintenance(identity.clone(), Maintenance::Create(schema.clone()))
             .map_err(|e| match e {
                 MaintenanceAdmission::Busy => {
                     capacity("maintenance groups", 1, self.limits.queued_groups as u64)
@@ -400,8 +401,24 @@ impl WalExecutor {
                 MaintenanceAdmission::Rejected(e) => e,
             })?
             .wait()
-            .await
-            .map(|_| ())
+            .await?;
+        self.store.unpublished(identity, schema)
+    }
+
+    pub(crate) async fn abandon(&self, history: &NewHistory) -> Result<(), WalError> {
+        let mut capacity = self.maintenance_changes();
+        loop {
+            match self.try_maintenance(
+                history.identity.clone(),
+                Maintenance::Abandon(history.clone()),
+            ) {
+                Ok(job) => return job.wait().await.map(|_| ()),
+                Err(MaintenanceAdmission::Busy) => {
+                    capacity.changed().await.map_err(|_| WalError::Closed)?;
+                }
+                Err(MaintenanceAdmission::Rejected(error)) => return Err(error),
+            }
+        }
     }
 
     pub(crate) fn try_reclaim(
@@ -604,9 +621,9 @@ async fn run(
                 if busy.contains(&j.identity) {
                     return false;
                 }
-                // Retirement closes its backend. It must first drain even an
+                // Closing a backend requires draining even an
                 // accepted append that is still encoding and holds admission.
-                !matches!(j.operation, Maintenance::Retire)
+                !matches!(j.operation, Maintenance::Retire | Maintenance::Abandon(_))
                     || !control
                         .gate
                         .lock()
@@ -630,19 +647,23 @@ async fn run(
                         match &job.operation {
                             Maintenance::Create(schema) => {
                                 child.create_managed(job.identity.clone(), schema.clone())?;
-                                return Ok(PurgeReport {
-                                    observed_bytes_before: 0,
-                                    observed_bytes_after: 0,
-                                });
+                            }
+                            Maintenance::Abandon(history) => {
+                                child.abandon_managed(history)?;
                             }
                             Maintenance::Reclaim(boundary) => {
                                 child.reclaim_managed(boundary.clone())?;
+                                return child.purge_managed(&job.identity);
                             }
                             Maintenance::Retire => {
                                 child.retire_managed(job.identity.clone())?;
+                                return child.purge_managed(&job.identity);
                             }
                         }
-                        child.purge_managed(&job.identity)
+                        Ok(PurgeReport {
+                            observed_bytes_before: 0,
+                            observed_bytes_after: 0,
+                        })
                     })();
                     let reply = job.reply.take();
                     drop(job);

@@ -9,7 +9,7 @@ use crate::checkpoint::compaction::{
     CompactionRequest, Cursor, Readers, UnavailableCompactionSource,
 };
 use crate::domain::error::EngineError;
-use crate::resources::{Claim, Retained};
+use crate::resources::Retained;
 use crate::write::lanes::MaintenanceHost;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -136,22 +136,13 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         ));
     }
     let output_files = fixture_files(&reader, compacted.clone()).await;
-    // One input and one mapped row cost 4,352 bytes before the bitmap.
-    // Arrow allocates at least 64 bytes even for this partial page.
-    let lease = table
-        .inner
-        .service
-        .resources
-        .reserve(
-            &mut table.inner.service.resources.lock(),
-            vec![Claim::global(
-                "index handoff",
-                8192,
-                c.write.index_handoff_pool_bytes,
-            )],
-            "bitmap allocation bound test",
-        )
-        .unwrap();
+    let required = view
+        .roots()
+        .physical_plan(&output_files, &output_files, 0)
+        .unwrap()
+        .required;
+    let lease =
+        crate::write::tests::handoff_lease(&table, required, "bitmap allocation bound test");
     assert!(matches!(
         view.roots().remap_overlay(
             view.schema(),
@@ -159,7 +150,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
             &output_files,
             |input, ordinal| Ok((input, ordinal)),
             lease,
-            4415,
+            required - 1,
         ),
         Err(EngineError::ResourceExhausted {
             resource: "compaction overlay work",
@@ -168,20 +159,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     let mut roots = view.roots().clone();
     let mut first_charge = None;
     for _ in 0..3 {
-        let lease = table
-            .inner
-            .service
-            .resources
-            .reserve(
-                &mut table.inner.service.resources.lock(),
-                vec![Claim::global(
-                    "index handoff",
-                    8192,
-                    c.write.index_handoff_pool_bytes,
-                )],
-                "overlay test",
-            )
-            .unwrap();
+        let lease = crate::write::tests::handoff_lease(&table, required, "overlay test");
         let (next, rows) = roots
             .remap_overlay(
                 view.schema(),
@@ -189,10 +167,11 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
                 &output_files,
                 |input, ordinal| Ok((input, ordinal)),
                 lease,
-                4416,
+                required,
             )
             .unwrap();
         assert_eq!(rows, 1);
+        assert!(next.remap_sample.charged <= required);
         roots = next;
         let used = table.inner.service.resources.used("index handoff");
         if let Some(first) = first_charge {
@@ -201,20 +180,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
             first_charge = Some(used);
         }
     }
-    let lease = table
-        .inner
-        .service
-        .resources
-        .reserve(
-            &mut table.inner.service.resources.lock(),
-            vec![Claim::global(
-                "index handoff",
-                8192,
-                c.write.index_handoff_pool_bytes,
-            )],
-            "missing mapping test",
-        )
-        .unwrap();
+    let lease = crate::write::tests::handoff_lease(&table, required, "missing mapping test");
     assert!(
         roots
             .remap_overlay(
@@ -223,7 +189,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
                 &output_files,
                 |_, _| Err(checkpoint::corrupt("missing compaction mapping")),
                 lease,
-                8192
+                required
             )
             .is_err()
     );

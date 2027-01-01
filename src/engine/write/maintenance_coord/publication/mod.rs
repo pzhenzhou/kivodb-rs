@@ -8,7 +8,7 @@ use tokio::sync::OwnedSemaphorePermit;
 pub(in crate::write) use super::checkpoint_state::remote_error;
 use super::checkpoint_state::{
     FenceAttempt, FinishPublication, PendingPublication, PreparedPublish, PublicationWaiter,
-    Remote, RemoteBounds, ResolutionStart, Step,
+    Remote, RemoteBounds, ResolutionStart,
 };
 use crate::authority::Head;
 use crate::common::identity::CommitPoint;
@@ -52,17 +52,7 @@ pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationWaiter,
         .gate
         .lock()
         .map_err(|_| crate::write::table_core::poisoned(table))?;
-    if gate.dropped {
-        return Err(EngineError::Dropped);
-    }
-    if let Some(operation) = &gate.drop_pending {
-        return Err(EngineError::DropPending {
-            operation: operation.clone(),
-        });
-    }
-    if gate.closed {
-        return Err(EngineError::Closed);
-    }
+    gate.check_lifecycle()?;
     let mut checkpoint_state = table
         .checkpoint
         .lock()
@@ -97,17 +87,7 @@ pub(in crate::write) fn resume(
         return Err(failed());
     }
     let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
-    if gate.dropped {
-        return Err(EngineError::Dropped);
-    }
-    if let Some(operation) = &gate.drop_pending {
-        return Err(EngineError::DropPending {
-            operation: operation.clone(),
-        });
-    }
-    if gate.closed {
-        return Err(EngineError::Closed);
-    }
+    gate.check_lifecycle()?;
     let started = table
         .checkpoint
         .lock()
@@ -172,15 +152,6 @@ pub(in crate::write) async fn drain_confirmed(table: &Arc<Table>) -> Result<(), 
     waiter.wait().await.map(|_| ())
 }
 
-/// Record the step of the running publication task.
-fn phase(table: &Table, step: Step) {
-    table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_step(step);
-}
-
 fn error(e: impl Display) -> EngineError {
     EngineError::ComponentFailed {
         component: "checkpoint publication",
@@ -234,18 +205,14 @@ async fn finish(table: &Arc<Table>, result: Result<CommitPoint, EngineError>) {
             }
             _ => AttemptStage::Publication,
         };
-        let outcome = checkpoint_state.finish_publication(
-            table.definition.identity(),
-            &table.checkpoint_idle,
-            &result,
-        );
+        let outcome = checkpoint_state.finish_publication(&table.checkpoint_idle, &result);
         if let Some(error) = &outcome.failure {
             table
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .record_publication_finished(
-                    outcome.pending,
+                    outcome.disposition,
                     error.clone(),
                     outcome.attempts,
                     &table.service.config.checkpoint,

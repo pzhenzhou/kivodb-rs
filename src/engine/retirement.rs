@@ -5,10 +5,24 @@ use tokio::sync::{Notify, watch};
 
 use super::*;
 
+pub(super) enum RetirementOwner {
+    Runtime(Arc<TableRuntime>),
+    Restored(OwnedSemaphorePermit),
+}
+
+impl RetirementOwner {
+    fn runtime(&self) -> Option<&Arc<TableRuntime>> {
+        match self {
+            Self::Runtime(runtime) => Some(runtime),
+            Self::Restored(_permit) => None,
+        }
+    }
+}
+
 struct Entry {
     identity: TableHistory,
     after: u64,
-    runtime: Option<Arc<TableRuntime>>,
+    owner: RetirementOwner,
     drained: bool,
     failed: bool,
 }
@@ -53,7 +67,7 @@ impl Owner {
         owner
     }
 
-    pub fn enqueue(&self, identity: TableHistory, after: u64, runtime: Option<Arc<TableRuntime>>) {
+    pub fn enqueue(&self, identity: TableHistory, after: u64, owner: RetirementOwner) {
         if !self
             .known
             .lock()
@@ -68,7 +82,7 @@ impl Owner {
             .push_back(Entry {
                 identity,
                 after,
-                runtime,
+                owner,
                 drained: false,
                 failed: false,
             });
@@ -121,7 +135,7 @@ impl Owner {
                     break;
                 };
                 if !entry.drained {
-                    if let Some(runtime) = &entry.runtime {
+                    if let Some(runtime) = entry.owner.runtime() {
                         match runtime.writer.close().await {
                             Ok(report) if report.failures.is_empty() => {
                                 runtime.writer.detach_retired().await
@@ -151,8 +165,8 @@ impl Owner {
                     && !entry.failed
                     && now >= entry.after
                     && entry
-                        .runtime
-                        .as_ref()
+                        .owner
+                        .runtime()
                         .is_none_or(|r| r.writer.retirement_ready())
                 {
                     let result = match self.writers.try_retire_wal(entry.identity.clone()).await {

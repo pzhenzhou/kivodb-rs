@@ -176,6 +176,10 @@ pub(in crate::write) struct Paths {
 }
 
 impl Paths {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &CanonicalPath> {
+        self.edits.iter().map(|(path, _)| path)
+    }
+
     pub(in crate::write) fn revision_credit(
         &self,
         updates: &crate::index::UpdateSegment,

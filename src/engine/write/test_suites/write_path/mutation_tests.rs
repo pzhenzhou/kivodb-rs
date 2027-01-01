@@ -582,3 +582,6 @@ mod projection;
 mod group_commit_tests;
 
 mod gc_lineage_tests;
+
+#[path = "tests/physical_completion.rs"]
+mod physical_completion;

@@ -1,23 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::tests::{config, definition, result_only};
+use super::tests::{config, definition, group, id, replay, result_only};
 use super::*;
 use crate::common::config::WriteConfig;
-use crate::common::identity::CommitSeq;
 
-fn id(name: &str) -> TableHistory {
-    TableHistory {
-        table_id: name.into(),
-        history_id: "epoch".into(),
-    }
-}
-fn group(name: &str, csn: CommitSeq) -> AppendGroup {
-    AppendGroup {
-        identity: id(name),
-        records: vec![result_only(csn, 1)],
-    }
-}
 async fn entered(fault: Arc<super::filesystem::SyncFault>) {
     tokio::task::spawn_blocking(move || fault.wait())
         .await
@@ -45,24 +32,6 @@ fn setup() -> (
         store.create_history(id(name), definition(1)).unwrap();
     }
     (dir, store, cfg)
-}
-fn replay(store: &WalStore, name: &str) -> Vec<CommitRecord> {
-    let mut reader = store
-        .recover(RecoveryBaseline {
-            checkpoint: CommitPoint {
-                history: id(name),
-                csn: 0,
-            },
-            manifest_generation: 0,
-            schemas: vec![],
-        })
-        .unwrap();
-    let mut result = Vec::new();
-    while let Some(record) = reader.next().unwrap() {
-        result.push(record);
-    }
-    store.finish_recovery(reader).unwrap();
-    result
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_sync_does_not_block_another_history_and_close_owns_canceled_work() {
@@ -104,8 +73,8 @@ async fn stalled_sync_does_not_block_another_history_and_close_owns_canceled_wor
     a_fault.release();
     executor.close().await.unwrap();
     let store = WalStore::open(cfg, "db".into()).unwrap();
-    assert_eq!(replay(&store, "a"), vec![result_only(1, 1)]);
-    assert_eq!(replay(&store, "b"), vec![result_only(1, 1)]);
+    assert_eq!(replay(&store, "a", 0), vec![result_only(1, 1)]);
+    assert_eq!(replay(&store, "b", 0), vec![result_only(1, 1)]);
     store.close().unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -187,8 +156,8 @@ async fn runtime_mutations_cannot_bypass_executor_and_fatal_failure_drains_infli
     assert!(c.wait().await.is_err());
     assert!(executor.close().await.is_err());
     let store = WalStore::open(cfg, "db".into()).unwrap();
-    assert_eq!(replay(&store, "b"), vec![result_only(1, 1)]);
-    assert!(replay(&store, "c").is_empty());
+    assert_eq!(replay(&store, "b", 0), vec![result_only(1, 1)]);
+    assert!(replay(&store, "c", 0).is_empty());
     store.close().unwrap();
 }
 #[test]
@@ -286,7 +255,7 @@ fn directory_publication_restarts_before_and_after_atomic_rename() {
             usize::from(point == "after_history_publish")
         );
         if point == "after_history_publish" {
-            assert!(replay(&store, "new").is_empty());
+            assert!(replay(&store, "new", 0).is_empty());
         }
         store.create_history(id("new"), definition(1)).unwrap();
         store.append_group(group("new", 1)).unwrap();
@@ -396,7 +365,7 @@ fn equal_file_positions_keep_reads_and_purge_rewrites_isolated_by_history() {
     store.close().unwrap();
     let store = WalStore::open(cfg.clone(), "db".into()).unwrap();
     for (index, name) in ["a", "b"].into_iter().enumerate() {
-        assert_eq!(replay(&store, name), expected[index]);
+        assert_eq!(replay(&store, name, 0), expected[index]);
     }
     // These calls share their caller thread, never the dependency's cache lane.
     for name in ["a", "b", "a", "b"] {
@@ -405,7 +374,7 @@ fn equal_file_positions_keep_reads_and_purge_rewrites_isolated_by_history() {
     store.close().unwrap();
     let store = WalStore::open(cfg, "db".into()).unwrap();
     for (index, name) in ["a", "b"].into_iter().enumerate() {
-        assert_eq!(replay(&store, name), expected[index]);
+        assert_eq!(replay(&store, name, 0), expected[index]);
     }
     store.close().unwrap();
 }

@@ -1,7 +1,6 @@
 //! Persistent member tiles. The logical window is 8192 rows. Splitting its
 //! cell slice at 64 offsets bounds copy-on-write before the destination is known.
-use std::alloc::Layout;
-
+use super::super::remap::{MapCost, NODE_BYTES, allocation, path_bytes, path_exhausted};
 use super::*;
 use crate::domain::path::{CanonicalPath, Cell, PathEffect, Shape, Stamp};
 use crate::storage::members::{self, Edits, Value};
@@ -51,55 +50,8 @@ pub(super) struct Members {
     charged: u64,
 }
 
-fn exhausted() -> EngineError {
-    EngineError::ResourceExhausted {
-        resource: "path tile reservation",
-    }
-}
-
-fn allocation<T>(n: usize) -> Result<u64, EngineError> {
-    let data = Layout::array::<T>(n).map_err(|_| exhausted())?;
-    Ok(Layout::new::<[usize; 2]>()
-        .extend(data)
-        .map_err(|_| exhausted())?
-        .0
-        .pad_to_align()
-        .size() as u64)
-}
-// imbl 7.0.0 OrdMap: at most 16 entries per leaf. A non-root leaf
-// has >=5 entries, a non-root branch >=8 children and a branch root
-// >=2 children. At height h >=2 this requires 10 * 8^(h-2) keys.
-// The larger allocation is a leaf (16 pairs + bookkeeping + Arc).
-const NODE_BYTES: u64 = 512;
 type Entry = (Arc<Key>, Arc<[Member]>);
 const _: () = assert!(size_of::<Entry>() <= 24 && align_of::<Entry>() <= 8);
-
-struct MapCost {
-    replace: u64,
-    insert: u64,
-    peak: u64,
-    remove: u64,
-}
-
-impl MapCost {
-    fn at(n: usize) -> Self {
-        let h = if n < 10 {
-            1
-        } else {
-            2 + u64::from((n / 10).ilog(8))
-        };
-        // A split can copy a path, split each node, install a new root
-        // and briefly hold an empty leaf during mem::take. Deletion can
-        // also rebalance a sibling at every level.
-        let peak = (2 * h + 2) * NODE_BYTES;
-        Self {
-            replace: h * NODE_BYTES,
-            insert: (2 * h + 1) * NODE_BYTES,
-            peak,
-            remove: 2 * peak,
-        }
-    }
-}
 
 /// The commit owner can add disjoint writes after lookup. Each earlier
 /// cell can create one key and can enlarge at most one touched slice.
@@ -173,10 +125,7 @@ impl Members {
     }
 
     fn tile_bytes(container: u64, path: &CanonicalPath, count: usize) -> Result<u64, EngineError> {
-        Ok(allocation::<Key>(1)?
-            + container
-            + allocation::<Member>(count)?
-            + allocation::<u8>(path.encoded().len())?)
+        Ok(allocation::<Key>(1)? + container + allocation::<Member>(count)? + path_bytes(path)?)
     }
 
     fn merge(&mut self, key: Key, changes: BTreeMap<u16, Member>) -> Result<u64, EngineError> {
@@ -594,6 +543,17 @@ impl Tile {
     }
 }
 
+pub(in crate::index::snapshot) struct MemberRemap {
+    pub bytes: u128,
+    pub owners: u64,
+    pub map: MapCost,
+    pub pricing: super::super::remap::RemapPricing,
+}
+
+fn recopy(inputs: usize) -> u64 {
+    inputs.saturating_sub(1).min(CHUNK as usize - 1) as u64 * size_of::<Member>() as u64
+}
+
 impl UpdateSegment {
     /// Before relocation, any two cells can land in different output chunks.
     /// After installation only the final slices survive. Arrow owners may span
@@ -602,7 +562,8 @@ impl UpdateSegment {
         &self,
         inputs: &[crate::storage::analytics::FileState],
         outputs: Option<&[crate::storage::analytics::FileState]>,
-    ) -> u64 {
+        allowance: u64,
+    ) -> Result<MemberRemap, EngineError> {
         let destination = outputs
             .into_iter()
             .flatten()
@@ -614,10 +575,9 @@ impl UpdateSegment {
         let mut cells = 0usize;
         let mut paths = 0u64;
         let mut removals = 0u64;
-        let mut bytes = 0u64;
+        let mut bytes = 0u128;
         for file in inputs {
             let source = Container::Base(FileKey::from_file(file.data()));
-            let before = cells;
             for (key, tile) in self.members.tiles(&source, None, 0..u64::MAX) {
                 for m in tile {
                     if let Some((a, _)) = &m.cell.value
@@ -626,40 +586,53 @@ impl UpdateSegment {
                         arrays.push(a);
                     }
                 }
-                cells = cells.saturating_add(tile.len());
+                cells = cells.checked_add(tile.len()).ok_or_else(path_exhausted)?;
                 let (copies, count, width) = if outputs.is_some() {
                     // Two COW paths to remove the old binding, one per new key.
-                    removals = removals.saturating_add(1);
+                    removals += 1;
                     (tile.len() as u64, 1, destination)
                 } else {
                     (1, tile.len(), source.bytes())
                 };
-                paths = paths.saturating_add(copies);
-                let data = Members::tile_bytes(width, key.path(), count).unwrap_or(u64::MAX);
-                bytes = bytes.saturating_add(copies.saturating_mul(data));
-            }
-            if outputs.is_some() {
-                // Each earlier cell can be recopied at most once by this input.
-                let copied = before.min((cells - before).saturating_mul(CHUNK as usize - 1));
-                bytes = bytes
-                    .saturating_add((copied as u64).saturating_mul(size_of::<Member>() as u64));
+                paths += copies;
+                bytes += copies as u128 * Members::tile_bytes(width, key.path(), count)? as u128;
             }
         }
+        // Each suffix cell pays at least one full destination chunk.
+        // It can add one key anywhere in the map and one relocated key.
+        let chunk = allocation::<Member>(CHUNK as usize)?;
+        let smax = usize::try_from(allowance / chunk).map_err(|_| path_exhausted())?;
+        let n = self.members.entries.len();
         let len = if outputs.is_some() {
-            self.members.entries.len().saturating_add(cells)
+            n.checked_add(cells)
+                .and_then(|v| v.checked_add(2 * smax))
+                .ok_or_else(path_exhausted)?
         } else {
-            self.members.entries.len()
+            n
         };
-        let cost = MapCost::at(len);
+        let map = MapCost::at(len);
+        let copy = recopy(inputs.len());
         let unit = if outputs.is_some() {
-            cost.peak
+            map.peak + copy + super::super::remap::POSITION
         } else {
-            cost.insert
+            map.insert
         };
-        bytes
-            .saturating_add(removals.saturating_mul(cost.remove))
-            .saturating_add(paths.saturating_mul(unit))
-            .saturating_add(crate::resources::arrow_memory::retained_bytes(arrays) as u64)
+        let owners = crate::resources::arrow_memory::retained_bytes(arrays) as u64;
+        bytes +=
+            owners as u128 + removals as u128 * map.remove as u128 + paths as u128 * unit as u128;
+        let member_unit = allocation::<Key>(1)?
+            + destination
+            + chunk
+            + map.remove
+            + map.peak
+            + copy
+            + super::super::remap::POSITION;
+        Ok(MemberRemap {
+            bytes,
+            owners,
+            map,
+            pricing: super::super::remap::RemapPricing { member_unit },
+        })
     }
 
     pub(super) fn remap_members(
@@ -667,14 +640,17 @@ impl UpdateSegment {
         source: &Container,
         resolve: impl Fn(u64) -> Result<(FileKey, u64), EngineError>,
         lease: &Arc<crate::resources::Lease>,
-    ) -> Result<u64, EngineError> {
+        budget: &mut super::super::remap::RemapBudget,
+    ) -> Result<(), EngineError> {
         let mut next = BTreeMap::<Key, BTreeMap<u16, Member>>::new();
         let prior = self.members.clone();
-        let mut bytes = 0;
         for (key, tile) in prior.tiles(source, None, 0..u64::MAX) {
+            budget.charge(budget.map.remove)?;
             for item in tile.iter() {
                 let (file, row) = resolve(key.block * WINDOW + u64::from(item.pos))?;
                 let (window, pos) = Container::Base(file).locate(row);
+                budget
+                    .charge(Members::tile_bytes(window.0.bytes(), key.path(), 1)? + NODE_BYTES)?;
                 self.observe(
                     key.field,
                     window.0.clone(),
@@ -690,12 +666,15 @@ impl UpdateSegment {
                     .insert(pos, row);
             }
             self.members.entries.remove(key);
-            bytes += MapCost::at(prior.entries.len()).remove;
         }
         for (key, rows) in next {
-            bytes += self.members.merge(key, rows)?;
+            // A prior cell is recopied once per later input that fills
+            // a new position in its chunk, at most CHUNK - 1 times.
+            let prior = self.members.entries.get(&key).map_or(0, |tile| tile.len());
+            budget.charge(budget.map.insert + (prior * size_of::<Member>()) as u64)?;
+            self.members.merge(key, rows)?;
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -816,3 +795,74 @@ fn m9_member_lookup_bounded_visits() {
 #[cfg(test)]
 #[path = "member_tests.rs"]
 mod tests;
+
+// Merge a distinct position per source into one destination chunk. The
+// triangular recopy term must be charged even with no ordinary columns.
+#[test]
+fn physical_completion_member_merge_fan_in() {
+    use super::super::remap::RemapBudget;
+    use crate::resources::{Lease, Ledger};
+    let chunk = allocation::<Member>(64).unwrap();
+    for (k, n) in [(1, 0), (2, 1), (64, 63), (65, 63)] {
+        assert_eq!(recopy(k), n * size_of::<Member>() as u64);
+    }
+    let p = CanonicalPath::new(vec!["xyz".into()], 64).unwrap();
+    assert_eq!((p.encoded().len(), path_bytes(&p).unwrap()), (9, 32));
+    let plan = UpdateSegment::default()
+        .member_remap_bytes(&[], Some(&[]), 5 * chunk)
+        .unwrap();
+    assert_eq!(plan.map.peak, MapCost::at(10).peak);
+    let d = crate::domain::record::RemapDemand::paths(1, 0, 0, [&p].into_iter()).unwrap();
+    assert_eq!(
+        plan.pricing.quote(d).unwrap(),
+        4096 + 2 * 24 + Members::tile_bytes(0, &p, 64).unwrap() + plan.map.peak + plan.map.remove
+    );
+    let path = CanonicalPath::new(vec!["a".into()], 64).unwrap();
+    let output = FileKey::new(vec![1], "output".into()).unwrap();
+    let dest = Container::Base(output.clone());
+    let lease = Arc::new(Lease::from_reserved(Arc::new(Ledger::default()), vec![]));
+    for n in [1u64, 2, 64] {
+        let mut segment = UpdateSegment::default();
+        let source = |i: u64| Container::Base(FileKey::new(vec![1], format!("input-{i}")).unwrap());
+        for i in 0..n {
+            let key = Key::new(5, (source(i), 0), path.clone(), 0);
+            let row = Member {
+                pos: 0,
+                cell: Cell::new(Stamp(i + 1, 0), None),
+                maximum: Shape::default(),
+                certificate: Arc::new([1; 7]),
+                remap: None,
+            };
+            segment
+                .members
+                .merge(key, BTreeMap::from([(0, row)]))
+                .unwrap();
+        }
+        let map = MapCost::at(2 * n as usize);
+        let unit = map.remove + map.peak + Members::tile_bytes(dest.bytes(), &path, 1).unwrap();
+        let expected = n * unit + n * (n - 1) / 2 * size_of::<Member>() as u64;
+        assert!(expected <= n * (unit + recopy(n as usize)));
+        let mut budget = RemapBudget::new(expected, map);
+        for i in 0..n {
+            if i + 1 == n {
+                let mut short = RemapBudget::new(expected - budget.charged - 1, map);
+                let mut private = segment.clone();
+                assert!(matches!(
+                    private.remap_members(
+                        &source(i),
+                        |_| Ok((output.clone(), i)),
+                        &lease,
+                        &mut short
+                    ),
+                    Err(EngineError::ResourceExhausted { .. })
+                ));
+                assert_eq!(private.members.ordinals(&dest).count(), i as usize);
+            }
+            segment
+                .remap_members(&source(i), |_| Ok((output.clone(), i)), &lease, &mut budget)
+                .unwrap();
+        }
+        assert_eq!(budget.charged, expected, "fan-in {n}");
+        assert_eq!(segment.members.ordinals(&dest).count(), n as usize);
+    }
+}

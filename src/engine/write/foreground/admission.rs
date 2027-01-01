@@ -12,6 +12,7 @@ use crate::api::{CommitResult, PendingWrite, Put, Writer};
 use crate::common::config;
 use crate::common::schema::ValueMode;
 use crate::domain::error::{EngineError, ResourceRejection};
+use crate::domain::record::RemapDemand;
 use crate::resources::{Claim, Lease, write_credit};
 use crate::write::{failed, input, worker};
 
@@ -103,7 +104,7 @@ struct PreparedSubmit {
     raw_bytes: u64,
     bytes: u64,
     q_work: u64,
-    remap: u64,
+    remap: RemapDemand,
     claims: Vec<Claim>,
 }
 
@@ -288,19 +289,9 @@ impl WriteTable {
             global,
             history,
         ];
-        // Assignments use only submitted columns. A materialized update
-        // becomes a Put and can add only one mask bit per input row.
-        let remap = if kind == Some(crate::write::mutation::Kind::Update) {
-            crate::index::snapshot::FileOverlay::suffix_reservation(
-                records.num_rows() as u64,
-                records.num_columns() as u64,
-                shape.expanded.saturating_add(retained),
-            )
-        } else {
-            crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64)
-        };
+        let remap = columns.remap_demand(&self.inner.definition, kind, &shape, key_bound, bytes)?;
         Ok(PreparedSubmit {
-            remap: remap.saturating_add(path_credit),
+            remap,
             columns,
             raw_bytes: retained,
             bytes,
@@ -398,14 +389,7 @@ impl WriteTable {
             "submit",
         )? {
             write_credit::WriteAdmission::Granted(lease) => lease,
-            write_credit::WriteAdmission::Wait {
-                waiter,
-                heaviest_floating,
-            } => {
-                // Strictly outside Ledger (Rank 0) and all table locks:
-                // drive the heaviest floating borrower to checkpoint first.
-                let target = heaviest_floating.unwrap_or_else(|| self.identity().clone());
-                self.tables.request_urgent_checkpoint(&target);
+            write_credit::WriteAdmission::Wait { waiter } => {
                 let _queued = self.inner.service.pressure.waiting();
                 waiter.acquire().await?
             }
@@ -546,15 +530,15 @@ fn suffix_backlog() -> EngineError {
 
 fn reserve_suffix(
     gate: &mut super::table_core::Gate,
-    bytes: u64,
+    demand: RemapDemand,
 ) -> Result<Option<watch::Receiver<()>>, EngineError> {
     use std::sync::atomic::Ordering;
-    let next = gate.pending_remap.checked_add(bytes).ok_or_else(failed)?;
+    let next = gate.pending_remap.checked_add(demand).ok_or_else(failed)?;
     if let Some(suffix) = gate.suffix.upgrade()
         && suffix
             .remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_sub(bytes)
+                n.checked_sub(suffix.pricing.quote(demand)?)
             })
             .is_err()
     {

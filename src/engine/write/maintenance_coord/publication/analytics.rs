@@ -446,7 +446,7 @@ pub(super) async fn start_analytics(
         current,
         bytes,
         prepared,
-        fence: Mutex::new(None),
+        fence: Default::default(),
     });
     table
         .checkpoint

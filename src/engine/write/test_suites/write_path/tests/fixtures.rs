@@ -8,6 +8,25 @@ use crate::api::{Put, ServiceLifecycle};
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::wal::{TableHistory, WalStore};
 
+pub(in crate::write) fn handoff_lease(
+    table: &WriteTable,
+    bytes: u64,
+    phase: &'static str,
+) -> crate::resources::Lease {
+    let svc = &table.inner.service;
+    svc.resources
+        .reserve(
+            &mut svc.resources.lock(),
+            vec![crate::resources::Claim::global(
+                "index handoff",
+                bytes,
+                svc.config.write.index_handoff_pool_bytes,
+            )],
+            phase,
+        )
+        .unwrap()
+}
+
 #[derive(Default)]
 pub(in crate::write) struct Hooks {
     pub(in crate::write) group: crate::write::group_commit_hooks::GroupHook,

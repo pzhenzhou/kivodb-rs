@@ -131,12 +131,6 @@ impl Transaction<'_> {
             .all(|claim| claim.amount <= self.available(claim))
     }
 
-    pub(super) fn apply_claims(&mut self, claims: &[Claim]) {
-        for claim in claims {
-            *self.state.charges.entry(claim.key.clone()).or_default() += claim.amount;
-        }
-    }
-
     fn expire_encoding(&mut self, now: tokio::time::Instant) {
         self.state.encoding.expire(now);
     }
@@ -267,6 +261,24 @@ impl Ledger {
             encoding_wait_limit,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn credit_changes(&self) -> Arc<tokio::sync::Notify> {
+        self.lock().state.write_credit.changes()
+    }
+
+    pub(crate) fn credit_pressure(&self, id: &TableHistory, selected: u64) -> bool {
+        self.lock().state.write_credit.pressure(id, selected)
+    }
+
+    pub(crate) fn credit_demand(
+        &self,
+    ) -> Option<(write_credit::CreditDemand, Vec<write_credit::Borrower>)> {
+        let mut tx = self.lock();
+        let state = &mut *tx.state;
+        state
+            .write_credit
+            .demand(&mut state.charges, tokio::time::Instant::now())
     }
 
     pub(crate) fn register_write_table(&self, identity: TableHistory) {

@@ -29,6 +29,7 @@ use crate::common::config::KivoConfig;
 use crate::common::identity::{CommitPoint, OperationId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
+use crate::domain::record::RemapDemand;
 use crate::gc;
 use crate::index::base::{OperationSource, PkSnapshot};
 use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
@@ -478,6 +479,7 @@ pub(crate) struct Table {
     pub(in crate::write) compaction: Mutex<Arc<CompactionState>>,
     pub(in crate::write) checkpoint_idle: watch::Sender<bool>,
     pub(in crate::write) maintenance: Mutex<MaintenanceState>,
+    pub(in crate::write) credit_pressure_generation: AtomicU64,
     pub(in crate::write) maintenance_scheduled: AtomicBool,
     pub(in crate::write) maintenance_idle: watch::Sender<bool>,
     pub(in crate::write) timer_done: watch::Sender<bool>,
@@ -646,7 +648,7 @@ pub(in crate::write) struct Accepted {
     pub(in crate::write) lease: Mutex<Lease>,
     pub(in crate::write) bytes: AtomicU64,
     pub(in crate::write) q_workspace: AtomicU64,
-    pub(in crate::write) remap: u64,
+    pub(in crate::write) remap: RemapDemand,
     pub(in crate::write) accepted: Instant,
     pub(in crate::write) wal_started: Arc<AtomicBool>,
 }
@@ -732,7 +734,10 @@ impl Drop for Accepted {
             gate.pending.remove(operation);
         }
         gate.accepted -= 1;
-        gate.pending_remap -= self.remap;
+        gate.pending_remap = gate
+            .pending_remap
+            .checked_sub(self.remap)
+            .expect("accepted remap demand");
         gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
         drop(gate);
         #[cfg(test)]
@@ -745,17 +750,7 @@ impl Drop for Accepted {
 }
 
 pub(in crate::write) fn check_available(table: &Table, gate: &Gate) -> Result<(), EngineError> {
-    if gate.dropped {
-        return Err(EngineError::Dropped);
-    }
-    if let Some(operation) = &gate.drop_pending {
-        return Err(EngineError::DropPending {
-            operation: operation.clone(),
-        });
-    }
-    if gate.closed {
-        return Err(EngineError::Closed);
-    }
+    gate.check_lifecycle()?;
     if !gate.active {
         return Err(EngineError::NotFound);
     }
@@ -1085,15 +1080,21 @@ pub(super) fn checkpoint_debt(table: &Table) -> Result<(u64, u64, u64, u64), Eng
     ))
 }
 
-pub(super) fn checkpoint_pressure(table: &Table) -> Result<bool, EngineError> {
+pub(super) struct CheckpointPressure {
+    pub(super) backlog: bool,
+    pub(super) credit: bool,
+}
+
+pub(super) fn checkpoint_pressure(table: &Table) -> Result<CheckpointPressure, EngineError> {
+    let selected = table.credit_pressure_generation.load(Ordering::Acquire);
+    let credit = table
+        .service
+        .resources
+        .credit_pressure(table.definition.identity(), selected);
     let backlog = table
         .backlog
         .lock()
         .map_err(|_| failed())?
         .needs_checkpoint(&table.service.config);
-    Ok(backlog
-        || crate::resources::write_credit::waiting(
-            &table.service.resources,
-            table.definition.identity(),
-        ))
+    Ok(CheckpointPressure { backlog, credit })
 }

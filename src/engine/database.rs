@@ -66,6 +66,16 @@ impl<O: MetadataObjects> Clone for Database<O> {
     }
 }
 impl<O: MetadataObjects> Database<O> {
+    #[cfg(test)]
+    pub(crate) fn test_history_slots(&self) -> usize {
+        self.inner.lifecycle.test_history_slots()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_protection(&self) -> Arc<crate::protection::Registry> {
+        self.inner.lifecycle.protection()
+    }
+
     /// Return cumulative memory and disk cache byte counters for this database.
     /// These counters include all tables and do not reset when a query ends.
     pub fn cache_sample(&self) -> CacheSample {

@@ -6,6 +6,7 @@ use imbl::{HashMap, Vector};
 use crate::api::RetainedResult;
 use crate::common::identity::{CommitSeq, OperationId, TableHistory};
 use crate::domain::error::EngineError;
+use crate::domain::record::RemapDemand;
 pub(crate) use crate::storage::runs::ReaderLease;
 use crate::storage::runs::slice_records;
 pub use crate::storage::runs::{RawRecord, RunPin};
@@ -24,6 +25,7 @@ pub(super) struct RunStore {
     pub(super) total_raw_bytes: u64,
     covered_raw_bytes: u64,
     covered_mutations: u64,
+    covered_remap: RemapDemand,
     covered_results: u64,
 }
 pub(super) struct LagMetrics {
@@ -113,6 +115,7 @@ impl RunStore {
             for raw in trimmed {
                 self.covered_raw_bytes = raw.cumulative_bytes;
                 self.covered_mutations = raw.cumulative_mutations;
+                self.covered_remap = raw.cumulative_remap;
                 self.covered_results = raw.cumulative_results;
                 self.bytes = self.bytes.saturating_sub(raw.logical_bytes());
                 removed.push(raw);
@@ -278,6 +281,23 @@ impl RunStore {
             *payload = crate::storage::retain_reservation(payload.clone(), retention.clone())
                 .map_err(super::input_shape::invalid)?;
         }
+        // Price the pinned arrays observed by Q. Attaching the retention
+        // owner changes the capacities Arrow reports for sliced buffers.
+        // Live writes still own a private candidate before WAL append.
+        let demand = RemapDemand::committed(&record)?;
+        if let Some(admitted) = reservation.admitted
+            && admitted.checked_sub(demand).is_none()
+        {
+            return Err(EngineError::ResourceExhausted {
+                resource: "physical admission bound",
+            });
+        }
+        let cumulative_remap = self
+            .prefix_remap(self.committed)
+            .checked_add(demand)
+            .ok_or(EngineError::ResourceExhausted {
+                resource: "history remap counter",
+            })?;
         let cumulative_results =
             self.prefix_results(self.committed) + u64::from(result_charge != 0);
         self.committed = record.csn;
@@ -288,6 +308,7 @@ impl RunStore {
             logical_bytes: charge,
             cumulative_bytes: self.total_raw_bytes,
             cumulative_mutations,
+            cumulative_remap,
             cumulative_results,
             retention,
             run: crate::common::identity::RunId::fresh(),
@@ -312,12 +333,29 @@ pub(super) fn raw_bytes(
 
 #[derive(Default)]
 pub(super) struct RevisionReservation {
+    pub admitted: Option<RemapDemand>,
     pub raw: Option<crate::resources::Lease>,
     pub q: Option<Arc<crate::resources::Lease>>,
     pub workspace: u64,
 }
 
 impl RunStore {
+    fn prefix_remap(&self, csn: CommitSeq) -> RemapDemand {
+        if csn <= self.base {
+            self.covered_remap
+        } else {
+            self.runs[(csn - self.base - 1) as usize].cumulative_remap
+        }
+    }
+
+    pub(super) fn remap_since(&self, h: CommitSeq) -> Option<RemapDemand> {
+        if !(self.base..=self.committed).contains(&h) {
+            return None;
+        }
+        self.prefix_remap(self.committed)
+            .checked_sub(self.prefix_remap(h))
+    }
+
     /// The covered prefix survives trim even when no raw record remains.
     pub(super) fn prefix_mutations(&self, csn: CommitSeq) -> u64 {
         if csn <= self.base {
@@ -373,6 +411,53 @@ mod tests {
     }
 
     #[test]
+    fn physical_completion_full_row_fallback_checks_the_private_decision() {
+        let mut decided = record(1);
+        let CommitBody::Data {
+            effect_digest,
+            mutations,
+            payload,
+            ..
+        } = &mut decided.body
+        else {
+            unreachable!()
+        };
+        *effect_digest = Some([1; 32]);
+        *payload = Some(crate::write::tests::batch(vec![1]).records);
+        mutations.push(crate::wal::Mutation {
+            primary_key: vec![1],
+            kind: crate::wal::MutationKind::Put,
+            payload_row: Some(0),
+        });
+        let demand = RemapDemand::committed(&decided).unwrap();
+        assert_eq!(demand, RemapDemand::replacements(1));
+        assert_eq!((demand.member_cells, demand.member_path_bytes), (0, 0));
+
+        let live = RunStore::recovered(0);
+        let stage = |admitted| {
+            let mut private = live.clone();
+            let reservation = RevisionReservation {
+                admitted: Some(admitted),
+                ..Default::default()
+            };
+            private.append_reserved(&identity(), decided.clone(), u64::MAX, reservation)?;
+            Ok::<_, EngineError>(private)
+        };
+        assert!(matches!(
+            stage(RemapDemand {
+                fixed: demand.fixed - 1,
+                ..demand
+            }),
+            Err(EngineError::ResourceExhausted {
+                resource: "physical admission bound"
+            })
+        ));
+        assert_eq!(live.committed_csn(), 0);
+        let accepted = stage(demand).unwrap();
+        assert_eq!(accepted.remap_since(0), Some(demand));
+    }
+
+    #[test]
     fn mutation_prefix_survives_a_full_trim_and_empty_revision() {
         let mut store = RunStore::recovered(9);
         for (csn, count) in [(10, 3), (11, 0), (12, 2)] {
@@ -389,6 +474,10 @@ mod tests {
                 store.trim(10);
             }
         }
+        assert_eq!(store.remap_since(10), Some(RemapDemand::replacements(2)));
+        assert_eq!(store.remap_since(11), Some(RemapDemand::replacements(2)));
+        assert_eq!(store.remap_since(12), Some(RemapDemand::default()));
+        assert_eq!(store.remap_since(9), None);
         assert_eq!(store.prefix_mutations(10), 3);
         assert_eq!(store.prefix_mutations(11), 3);
         assert_eq!(store.prefix_mutations(12), 5);

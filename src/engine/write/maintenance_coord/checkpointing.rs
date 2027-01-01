@@ -59,7 +59,15 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
     Ok(checkpoint::build::Input::IndexedView(view.clone()))
 }
 
-pub(super) fn request_build(table: &Arc<Table>) -> Result<PendingCheckpointBuild, EngineError> {
+pub(super) enum BuildIntent {
+    Normal,
+    Credit,
+}
+
+pub(super) fn request_build(
+    table: &Arc<Table>,
+    intent: BuildIntent,
+) -> Result<PendingCheckpointBuild, EngineError> {
     let gate = table.gate.lock().map_err(|_| failed())?;
     check_available(table, &gate)?;
     let input = capture_build_input(table)?;
@@ -74,6 +82,9 @@ pub(super) fn request_build(table: &Arc<Table>) -> Result<PendingCheckpointBuild
         EnqueueBuild::Existing(waiter) | EnqueueBuild::ImmediateNoop(waiter) => return Ok(waiter),
         EnqueueBuild::Queued(waiter) => waiter,
     };
+    if matches!(intent, BuildIntent::Credit) {
+        state.mark_credit_cut();
+    }
     drop(state);
     drop(gate);
     table.service.checkpoint_lane.request(table);
@@ -103,17 +114,7 @@ pub(super) async fn discard_local(table: &Arc<Table>) -> Result<(), EngineError>
     let mut idle = table.checkpoint_idle.subscribe();
     let task = {
         let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if gate.dropped {
-            return Err(EngineError::Dropped);
-        }
-        if let Some(operation) = &gate.drop_pending {
-            return Err(EngineError::DropPending {
-                operation: operation.clone(),
-            });
-        }
-        if gate.closed {
-            return Err(EngineError::Closed);
-        }
+        gate.check_lifecycle()?;
         match begin_cleanup(table) {
             Ok(directory) => {
                 let owner = table.clone();
@@ -182,11 +183,14 @@ pub(super) async fn turn(
     }
     drop(cpu);
     let built = backend.build(input, directory, config, deadline).await;
-    table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .complete_build(&table.checkpoint_idle, built);
+    let credit_ready = {
+        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        state.complete_build(&table.checkpoint_idle, built);
+        state.credit_ready()
+    };
+    if credit_ready {
+        table.service.maintenance_lane.request(table);
+    }
 }
 
 pub(super) async fn cleanup(table: &Arc<Table>) -> Result<(), EngineError> {

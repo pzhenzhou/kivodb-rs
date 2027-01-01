@@ -23,6 +23,26 @@ pub(crate) fn variable(ty: &LogicalType) -> bool {
 const NODE: u64 = 512;
 const ELEMENT: u64 = 48;
 
+fn nodes(ty: &LogicalType) -> u128 {
+    match ty {
+        LogicalType::Struct { fields } => {
+            1 + fields.iter().map(|f| nodes(&f.logical_type)).sum::<u128>()
+        }
+        LogicalType::List { element, .. } => 1 + nodes(element),
+        LogicalType::Dynamic => 3, // Variant struct, metadata and value
+        _ => 1,
+    }
+}
+
+/// Header and scalar space per normalized row, including empty children.
+pub(crate) fn normalized_row(ty: &LogicalType) -> u128 {
+    u128::from(NODE + ELEMENT) * nodes(ty)
+}
+
+pub(crate) fn normalized_payload(cells: u64, bytes: u64) -> u128 {
+    u128::from(ELEMENT) * u128::from(cells) + 2 * u128::from(bytes)
+}
+
 pub(crate) fn document(width: u64) -> u64 {
     3 * (NODE + ELEMENT) + 2 * width
 }

@@ -13,6 +13,7 @@ use crate::api::CommitResult;
 use crate::common::identity::{CommitSeq, OperationId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
+use crate::domain::record::RemapDemand;
 use crate::gc::{GcReport, GraphSource};
 use crate::index::IndexSnapshot;
 use crate::object_store::MaintenanceObjects;
@@ -54,8 +55,8 @@ impl ServiceHealth {
 
 /// One monotone suffix allowance. Waiting submitters retain only a
 /// receiver, so retiring the physical owner wakes all of them.
-#[derive(Default)]
 pub(in crate::write) struct PhysicalSuffix {
+    pub pricing: crate::index::snapshot::remap::RemapPricing,
     pub remaining: std::sync::atomic::AtomicU64,
     pub retired: watch::Sender<()>,
 }
@@ -71,9 +72,26 @@ pub(in crate::write) struct Gate<W> {
         HashMap<OperationId, watch::Sender<Option<Result<CommitResult, EngineError>>>>,
     pub(in crate::write) accepted: usize,
     pub(in crate::write) pending_bytes: u64,
-    pub(in crate::write) pending_remap: u64,
+    pub(in crate::write) pending_remap: RemapDemand,
     /// The physical proposal owns the strong reference until it is resolved.
     pub(in crate::write) suffix: Weak<PhysicalSuffix>,
+}
+
+impl<W> Gate<W> {
+    pub(in crate::write) fn check_lifecycle(&self) -> Result<(), EngineError> {
+        if self.dropped {
+            return Err(EngineError::Dropped);
+        }
+        if let Some(operation) = &self.drop_pending {
+            return Err(EngineError::DropPending {
+                operation: operation.clone(),
+            });
+        }
+        if self.closed {
+            return Err(EngineError::Closed);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default)]

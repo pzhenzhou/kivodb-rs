@@ -27,6 +27,15 @@ struct StoreIdentity {
     format_version: u32,
     database_id: String,
 }
+/// The weak handle prevents a stale abandonment from closing a replacement
+/// that happens to have the same schema and identity.
+#[derive(Clone)]
+pub(crate) struct NewHistory {
+    pub(super) identity: TableHistory,
+    initial: Arc<SchemaDefinition>,
+    log: Weak<HistoryLog>,
+}
+
 #[derive(Clone)]
 enum Entry {
     Open(Arc<HistoryLog>),
@@ -312,6 +321,9 @@ impl WalStore {
         if let Some(entry) = r.histories.get(&id).cloned() {
             drop(r);
             return match entry {
+                Entry::Open(_) if managed => Err(WalError::Conflict {
+                    reason: "managed CREATE requires a fresh history".into(),
+                }),
                 Entry::Open(log) => log.create_history(id, schema),
                 Entry::Retired(_) => Err(WalError::Conflict {
                     reason: "history identity is retired forever".into(),
@@ -413,6 +425,72 @@ impl WalStore {
         schema: SchemaDefinition,
     ) -> Result<(), WalError> {
         self.create(id, schema, true)
+    }
+
+    /// Called after a fresh managed CREATE or a fenced startup orphan check.
+    pub(crate) fn unpublished(
+        &self,
+        identity: TableHistory,
+        initial: SchemaDefinition,
+    ) -> Result<NewHistory, WalError> {
+        let log = Arc::downgrade(&self.log(&identity)?);
+        Ok(NewHistory {
+            identity,
+            initial: Arc::new(initial),
+            log,
+        })
+    }
+
+    pub(super) fn abandon_managed(&self, history: &NewHistory) -> Result<(), WalError> {
+        let _call = self.enter(true, true)?;
+        let id = &history.identity;
+        let log = self.log(id)?;
+        if !Weak::ptr_eq(&history.log, &Arc::downgrade(&log)) {
+            return Err(WalError::Conflict {
+                reason: "stale history owner".into(),
+            });
+        }
+        if let Err(error) = log.close_empty(id, &history.initial) {
+            self.check_log(&log);
+            if matches!(error, WalError::Io { .. } | WalError::Failed) {
+                self.fail_executor();
+            }
+            return Err(error);
+        }
+        // This lane owns the history until the rename and parent sync commit.
+        // After closing the backend any failure requires fenced startup.
+        let result = self.remove_empty(id);
+        if result.is_err() {
+            self.fail_executor();
+        }
+        result
+    }
+
+    fn remove_empty(&self, id: &TableHistory) -> Result<(), WalError> {
+        let parent = Path::new(&self.shared.config.dir).join(HISTORIES);
+        let name = history_name(id);
+        let abandoned = parent.join(format!(".abandoned-{name}-{}", uuid::Uuid::new_v4()));
+        #[cfg(test)]
+        crate::common::test_support::recovery_crashpoint("before_abandon_rename");
+        fs::rename(parent.join(name), &abandoned).map_err(|e| io_error("abandon history", e))?;
+        #[cfg(test)]
+        crate::common::test_support::recovery_crashpoint("after_abandon_rename");
+        sync_directory(&parent)?;
+        #[cfg(test)]
+        crate::common::test_support::recovery_crashpoint("after_abandon_sync");
+        // Reap one directory on the same bounded lane. A crash leaves a
+        // recognizable marker for the startup sweep.
+        fs::remove_dir_all(abandoned).map_err(|e| io_error("remove abandoned history", e))?;
+        sync_directory(&parent)?;
+        let removed = self
+            .shared
+            .registry
+            .lock()
+            .map_err(|_| WalError::Failed)?
+            .histories
+            .remove(id);
+        drop(removed);
+        Ok(())
     }
 
     pub(super) fn reclaim_managed(
@@ -606,6 +684,7 @@ impl WalStore {
                     });
                 }
             }
+            sweep_abandoned(&path.join(HISTORIES))?;
             for entry in
                 fs::read_dir(path.join(HISTORIES)).map_err(|e| io_error("scan histories", e))?
             {
@@ -706,6 +785,35 @@ impl WalStore {
         })
     }
 }
+/// Sweep under the exclusive store lock before opening or counting any log.
+fn sweep_abandoned(parent: &Path) -> Result<(), WalError> {
+    for entry in fs::read_dir(parent).map_err(|e| io_error("scan abandoned histories", e))? {
+        let entry = entry.map_err(|e| io_error("scan abandoned history", e))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(marker) = name.strip_prefix(".abandoned-") else {
+            continue;
+        };
+        let valid = marker.split_once('-').is_some_and(|(hash, token)| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && uuid::Uuid::parse_str(token).is_ok_and(|id| id.to_string() == token)
+        });
+        if !valid
+            || !entry
+                .file_type()
+                .map_err(|e| io_error("inspect abandoned history", e))?
+                .is_dir()
+        {
+            return Err(corrupt("invalid abandoned history directory"));
+        }
+        fs::remove_dir_all(entry.path()).map_err(|e| io_error("sweep abandoned history", e))?;
+    }
+    sync_directory(parent)
+}
+
 fn history_name(id: &TableHistory) -> String {
     let mut digest = Sha256::new();
     for part in [&id.table_id, &id.history_id] {
@@ -883,5 +991,104 @@ mod close_unwind_tests {
                 .create_history(id, crate::wal::tests::definition(1))
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod abandonment_tests {
+    use super::*;
+    use crate::common::config::WriteConfig;
+    use crate::wal::tests::{baseline, config, definition, identity, result_only};
+
+    #[tokio::test]
+    async fn fresh_history_requires_matching_empty_idle_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&dir);
+        cfg.max_buffer_bytes = 512 << 20;
+        let store = Arc::new(WalStore::initialize(cfg.clone(), "db".into()).unwrap());
+        store.create_history(identity(), definition(1)).unwrap();
+        store.close().unwrap();
+        let store = Arc::new(WalStore::open(cfg.clone(), "db".into()).unwrap());
+        let executor = WalExecutor::new(store.clone(), &WriteConfig::default()).unwrap();
+        assert!(matches!(
+            executor.create_history(identity(), definition(1)).await,
+            Err(WalError::Conflict { .. })
+        ));
+        let reader = store.recover(baseline(0)).unwrap();
+        let proof = store.unpublished(identity(), definition(1)).unwrap();
+        assert!(executor.abandon(&proof).await.is_err());
+        let mut reader = reader;
+        assert!(reader.next().unwrap().is_none());
+        store.finish_recovery(reader).unwrap();
+        let wrong = store.unpublished(identity(), definition(2)).unwrap();
+        assert!(executor.abandon(&wrong).await.is_err());
+        executor.abandon(&proof).await.unwrap();
+        assert!(store.histories().unwrap().is_empty());
+        let new = executor
+            .create_history(identity(), definition(1))
+            .await
+            .unwrap();
+        assert!(executor.abandon(&proof).await.is_err(), "stale capability");
+        executor
+            .submit(AppendGroup {
+                identity: identity(),
+                records: vec![result_only(1, 1)],
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(executor.abandon(&new).await.is_err());
+        assert_eq!(store.histories().unwrap()[0].last_csn, 1);
+        executor.retire_and_purge(identity()).await.unwrap();
+        assert!(executor.abandon(&new).await.is_err());
+        assert!(
+            executor
+                .create_history(identity(), definition(1))
+                .await
+                .is_err()
+        );
+        executor.close().await.unwrap();
+        let reopened = WalStore::open(cfg, "db".into()).unwrap();
+        assert!(reopened.histories().unwrap()[0].retired);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn sweep_validates_names_and_directory_type_before_opening_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&dir);
+        cfg.max_open_logs = 1;
+        let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        store.close().unwrap();
+        let parent = Path::new(&cfg.dir).join(HISTORIES);
+        let marker = parent.join(format!(
+            ".abandoned-{}-{}",
+            history_name(&identity()),
+            uuid::Uuid::new_v4()
+        ));
+        let bad = parent.join(format!(
+            ".abandoned-{}-not-a-uuid",
+            history_name(&identity())
+        ));
+        fs::create_dir(&bad).unwrap();
+        assert!(WalStore::open(cfg.clone(), "db".into()).is_err());
+        fs::remove_dir(&bad).unwrap();
+        fs::write(&marker, b"file").unwrap();
+        assert!(WalStore::open(cfg.clone(), "db".into()).is_err());
+        fs::remove_file(&marker).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(parent.join(history_name(&identity())), &marker).unwrap();
+            assert!(WalStore::open(cfg.clone(), "db".into()).is_err());
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("partial"), b"x").unwrap();
+        let reopened = WalStore::open(cfg, "db".into()).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(reopened.histories().unwrap().len(), 1);
+        reopened.close().unwrap();
     }
 }

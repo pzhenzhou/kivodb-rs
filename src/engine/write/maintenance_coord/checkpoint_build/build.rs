@@ -8,7 +8,7 @@ use tokio::task;
 
 use super::{Backend, Builder, Bundle, FreezeState, Ready};
 use crate::checkpoint::analytics::sort;
-use crate::checkpoint::build::{Directory, Failure, Input};
+use crate::checkpoint::build::{BuildExit, Directory, Failure, Input};
 use crate::checkpoint::compaction::{AttemptStage, Readers};
 use crate::checkpoint::{LocalReady, Utilization};
 use crate::common::config::CheckpointConfig;
@@ -242,7 +242,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
         directory: Directory,
         config: CheckpointConfig,
         deadline: tokio::time::Instant,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+    ) -> BoxFuture<'_, Result<Bundle, Failure<BuildExit>>> {
         Box::pin(async move {
             let round = EncodingRound::new(deadline);
             let writer = self.writer.for_round(round.clone());
@@ -261,43 +261,48 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             let encoding = writer.enter_mandatory_encode();
             let result = task::spawn_blocking(move || {
                 let mut directory = directory;
-                let sorted = owner.as_ref().ok_or(EngineError::Closed).and_then(|table| {
-                    let endpoint = {
-                        let _timer = crate::common::metrics::ElapsedMicros::start(
-                            &table.checkpoint_timings.cut_endpoint_us,
-                        );
-                        super::consolidate::endpoint(table, &input, deadline)?
-                    };
-                    let physical = endpoint.as_ref().unwrap_or_else(|| input.capture());
-                    if endpoint.is_some() || matches!(input, Input::HistoricalCut(_)) {
-                        let columns = {
+                let sorted = owner
+                    .as_ref()
+                    .ok_or(BuildExit::Failed(EngineError::Closed))
+                    .and_then(|table| {
+                        let endpoint = {
                             let _timer = crate::common::metrics::ElapsedMicros::start(
-                                &table.checkpoint_timings.prepare_columns_us,
+                                &table.checkpoint_timings.cut_endpoint_us,
                             );
-                            tokio::runtime::Handle::current().block_on(super::columns::prepare(
+                            super::consolidate::endpoint(table, &input, deadline)?
+                        };
+                        let physical = endpoint.as_ref().unwrap_or_else(|| input.capture());
+                        if endpoint.is_some() || matches!(input, Input::HistoricalCut(_)) {
+                            let columns = {
+                                let _timer = crate::common::metrics::ElapsedMicros::start(
+                                    &table.checkpoint_timings.prepare_columns_us,
+                                );
+                                tokio::runtime::Handle::current().block_on(
+                                    super::columns::prepare(
+                                        table,
+                                        physical,
+                                        &encoder,
+                                        &work_config,
+                                        deadline,
+                                    ),
+                                )?
+                            };
+                            super::cut::build(
                                 table,
                                 physical,
-                                &encoder,
+                                &mut directory,
                                 &work_config,
                                 deadline,
-                            ))?
-                        };
-                        super::cut::build(
-                            table,
-                            physical,
-                            &mut directory,
-                            &work_config,
-                            deadline,
-                            columns,
-                        )
-                    } else {
-                        Ok(super::cut::Prepared {
-                            sorted: sort::winners(physical, &mut directory, &work_config)?,
-                            cut: None,
-                            assignments: Default::default(),
-                        })
-                    }
-                });
+                                columns,
+                            )
+                        } else {
+                            Ok(super::cut::Prepared {
+                                sorted: sort::winners(physical, &mut directory, &work_config)?,
+                                cut: None,
+                                assignments: Default::default(),
+                            })
+                        }
+                    });
                 (directory, sorted)
             })
             .await;
@@ -306,7 +311,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                 Ok(value) => value,
                 Err(e) => {
                     return Err(Failure {
-                        error: crate::checkpoint::worker_error(e),
+                        error: crate::checkpoint::worker_error(e).into(),
                         debt: None,
                         cleanup_failure: None,
                         utilization: Utilization::default(),
@@ -332,7 +337,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     )
                     .await;
                     drop(encode_timer);
-                    res
+                    res.map_err(BuildExit::Failed)
                 }
                 Err(error) => Err(error),
             };

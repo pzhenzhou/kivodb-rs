@@ -1,6 +1,6 @@
 //! Round resources, publication capabilities and observers.
 //! Only the checkpoint owner may move a bundle between stages.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -15,7 +15,7 @@ use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::{self, LocalReady, Utilization};
 use crate::common::identity::{CommitPoint, TableHistory};
 use crate::domain::error::EngineError;
-use crate::object_store::{ObjectBytes, ObjectVersion};
+use crate::object_store::ObjectBytes;
 use crate::visibility::ReadView;
 /// Bounded latest completed pre-CAS round; these objects are possible orphans.
 #[derive(Clone, Debug)]
@@ -29,11 +29,9 @@ pub struct OrphanDiagnostic {
     pub outcome_unknown: bool,
 }
 
-#[derive(Clone)]
 pub(in crate::write) struct FenceAttempt {
     pub(in crate::write) current: Current,
     pub(in crate::write) bytes: ObjectBytes,
-    pub(in crate::write) version: ObjectVersion,
 }
 
 #[must_use]
@@ -70,9 +68,9 @@ pub(in crate::write) struct PendingPublication {
     pub(in crate::write) prepared: Arc<ReadView>,
     pub(in crate::write) catalog: Option<Result<Arc<Catalog>, EngineError>>,
     pub(in crate::write) mode: InstallMode,
-    pub(in crate::write) confirmed: std::sync::OnceLock<ConfirmedLocal>,
+    pub(in crate::write) confirmed: OnceLock<ConfirmedLocal>,
     pub(in crate::write) authority: crate::protection::PreparedAuthority,
-    pub(in crate::write) fence: Mutex<Option<FenceAttempt>>,
+    pub(in crate::write) fence: OnceLock<FenceAttempt>,
 }
 
 async fn wait_for_completion<T: Clone>(
@@ -350,6 +348,7 @@ pub(in crate::write) struct RoundSnapshot {
 
 /// One capture of the checkpoint owner for automatic maintenance decisions.
 pub(in crate::write) struct MaintenanceCapture {
+    pub(in crate::write) credit_ready: bool,
     pub(in crate::write) round: RoundSnapshot,
     pub(in crate::write) target: Option<u64>,
     pub(in crate::write) pending: bool,
@@ -406,7 +405,7 @@ pub(in crate::write) enum ResolutionStart {
 }
 
 pub(in crate::write) struct FinishPublication {
-    pub(in crate::write) pending: bool,
+    pub(in crate::write) disposition: Option<super::retry::ResolutionDisposition>,
     pub(in crate::write) attempts: usize,
     pub(in crate::write) failure: Option<EngineError>,
     pub(in crate::write) compaction_failure: Option<EngineError>,

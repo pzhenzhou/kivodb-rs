@@ -46,17 +46,23 @@ const ACTIVE: u8 = 1;
 const ABORTED: u8 = 2;
 const CLOSED: u8 = 3;
 const DROPPED: u8 = 4;
+const ABORTING: u8 = 5;
 #[path = "retirement.rs"]
 mod retirement;
 /// Prepared table ownership is opaque and tied to one lifecycle instance and DDL.
 pub struct PreparedTable {
     runtime: Arc<TableRuntime>,
+    origin: PreparedOrigin,
+}
+enum PreparedOrigin {
+    Create(crate::wal::NewHistory),
+    Restore,
 }
 struct TableRuntime {
     definition: Arc<TableDef>,
     operation: String,
     state: AtomicU8,
-    _history_slot: OwnedSemaphorePermit,
+    history_slot: Mutex<Option<OwnedSemaphorePermit>>,
     writer: WriteTable,
 }
 /// Fenced authority and private base/tail replay. Admission opens only at activation.
@@ -119,6 +125,11 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
     pub(crate) fn with_recovery(mut self, source: Readers<O>) -> Self {
         self.recovery = source;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_history_slots(&self) -> usize {
+        self.slots.available_permits()
     }
 
     pub(crate) fn recovery_complete(&self) {
@@ -210,7 +221,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         &self,
         definition: Arc<TableDef>,
         operation: String,
-    ) -> Result<PreparedTable, CatalogError> {
+    ) -> Result<Arc<TableRuntime>, CatalogError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CatalogError::Closed);
         }
@@ -231,23 +242,82 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             definition,
             operation,
             state: AtomicU8::new(PREPARED),
-            _history_slot: slot,
+            history_slot: Mutex::new(Some(slot)),
             writer,
         });
         tables.insert(runtime.definition.identity().clone(), runtime.clone());
-        Ok(PreparedTable { runtime })
+        Ok(runtime)
     }
 
-    async fn discard(&self, token: &PreparedTable) {
-        token.runtime.state.store(ABORTED, Ordering::Release);
-        token.runtime.writer.seal();
-        let _ = token.runtime.writer.close().await;
-        let removed = self
-            .tables
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(token.runtime.definition.identity());
+    fn bind(
+        &self,
+        writer: &WriteTable,
+        base: crate::authority::Head,
+    ) -> Result<Arc<dyn RecoverySource>, CatalogError> {
+        writer
+            .bind_base(&base)
+            .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
+        writer.bind_remote(
+            self.objects.checkpoint.clone(),
+            remote_bounds(&self.limits),
+            base,
+        );
+        self.recovery.prepare(writer, &self.objects)
+    }
+
+    // PREPARED has one exit owner. A failed drain retains the slot and the
+    // runtime for shutdown. In particular, restore never owns WAL deletion.
+    async fn discard_runtime(&self, runtime: &TableRuntime) -> Result<(), CatalogError> {
+        runtime
+            .state
+            .compare_exchange(PREPARED, ABORTING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| CatalogError::Conflict("table is no longer prepared".into()))?;
+        runtime.writer.seal();
+        let report = runtime
+            .writer
+            .close()
+            .await
+            .map_err(|e| CatalogError::RecoveryRequired(e.to_string()))?;
+        if let Some(error) = report.failures.first() {
+            return Err(CatalogError::RecoveryRequired(error.to_string()));
+        }
+        Ok(())
+    }
+
+    fn release_runtime(&self, runtime: &Arc<TableRuntime>) -> Result<(), CatalogError> {
+        let mut tables = self.tables.lock().map_err(|_| CatalogError::Closed)?;
+        let id = runtime.definition.identity();
+        // The abort owner is exclusive and reserve rejects duplicate identities.
+        let removed = tables.remove(id).ok_or(CatalogError::Closed)?;
+        drop(tables);
         drop(removed);
+        runtime
+            .history_slot
+            .lock()
+            .map_err(|_| CatalogError::Closed)?
+            .take();
+        runtime.state.store(ABORTED, Ordering::Release);
+        Ok(())
+    }
+
+    // Call only before Catalog dispatch or with its definitive rejection proof.
+    async fn abandon_create(&self, token: &PreparedTable) -> Result<(), CatalogError> {
+        let PreparedOrigin::Create(history) = &token.origin else {
+            return Err(CatalogError::Conflict(
+                "cannot abandon a restored history".into(),
+            ));
+        };
+        self.discard_runtime(&token.runtime).await?;
+        self.writers
+            .abandon_wal_history(history)
+            .await
+            .map_err(wal_error)?;
+        token
+            .runtime
+            .writer
+            .withdraw_bootstrap()
+            .map_err(recovery_error)?;
+        self.release_runtime(&token.runtime)
     }
 
     fn owns(&self, token: &PreparedTable) -> bool {
@@ -282,36 +352,33 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             ));
         }
         let initial = schema(&definition)?;
-        let token = self.reserve(definition.clone(), operation)?;
+        let runtime = self.reserve(definition.clone(), operation)?;
         let id = definition.identity().clone();
+        let history = match self.writers.create_wal_history(id, initial).await {
+            Ok(history) => history,
+            Err(error) => {
+                self.discard_runtime(&runtime).await?;
+                self.release_runtime(&runtime)?;
+                return Err(wal_error(error));
+            }
+        };
+        let token = PreparedTable {
+            runtime,
+            origin: PreparedOrigin::Create(history),
+        };
         let result = async {
-            self.writers
-                .create_wal_history(id, initial)
-                .await
-                .map_err(wal_error)?;
             let base = super::authority::initialize(
                 self.objects.write.as_ref(),
                 &definition,
                 &self.limits,
             )
             .await?;
-            token
-                .runtime
-                .writer
-                .bind_base(&base)
-                .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
-            token.runtime.writer.bind_remote(
-                self.objects.checkpoint.clone(),
-                remote_bounds(&self.limits),
-                base,
-            );
-            self.recovery
-                .prepare(&token.runtime.writer, &self.objects)?;
+            self.bind(&token.runtime.writer, base)?;
             Ok::<(), CatalogError>(())
         }
         .await;
         if let Err(error) = result {
-            self.discard(&token).await;
+            self.abandon_create(&token).await?;
             return Err(error);
         }
         Ok(token)
@@ -330,24 +397,15 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 "legacy table in analytics startup".into(),
             ));
         }
-        let token = self.reserve(definition.clone(), operation)?;
+        let token = PreparedTable {
+            runtime: self.reserve(definition.clone(), operation)?,
+            origin: PreparedOrigin::Restore,
+        };
         let result = async {
             let base =
                 super::authority::restore(self.objects.write.as_ref(), &definition, &self.limits)
                     .await?;
-            token
-                .runtime
-                .writer
-                .bind_base(&base)
-                .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
-            token.runtime.writer.bind_remote(
-                self.objects.checkpoint.clone(),
-                remote_bounds(&self.limits),
-                base,
-            );
-            let source = self
-                .recovery
-                .prepare(&token.runtime.writer, &self.objects)?;
+            let source = self.bind(&token.runtime.writer, base)?;
             let recovered_position = token
                 .runtime
                 .writer
@@ -417,7 +475,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         }
         .await;
         if let Err(error) = result {
-            self.discard(&token).await;
+            self.discard_runtime(&token.runtime).await?;
+            self.release_runtime(&token.runtime)?;
             return Err(error);
         }
         Ok(token)
@@ -468,8 +527,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 "cannot abort committed table".into(),
             ));
         }
-        self.discard(token).await;
-        Ok(())
+        self.abandon_create(token).await
     }
 
     async fn begin_drop(
@@ -522,7 +580,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         self.retirement.enqueue(
             def.identity().clone(),
             retired.retire_after_ms,
-            Some(runtime),
+            retirement::RetirementOwner::Runtime(runtime),
         );
         Ok(())
     }
@@ -544,10 +602,20 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 .iter()
                 .find(|h| &h.identity == definition.identity())
                 .ok_or_else(|| CatalogError::Corruption("missing tombstoned WAL history".into()))?;
+            if history.initial_schema != schema(&definition)? {
+                return Err(CatalogError::Corruption(
+                    "tombstoned WAL schema mismatch".into(),
+                ));
+            }
             if history.retired {
                 self.retirement.remember(history.identity.clone());
                 continue;
             }
+            let slot = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CatalogError::ResourceExhausted)?;
             // Fence any old checkpoint writer even though DROP no longer needs its data.
             let head =
                 super::authority::restore(self.objects.write.as_ref(), &definition, &self.limits)
@@ -558,8 +626,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             self.writers
                 .install_retired_authority(definition.identity(), authority)
                 .map_err(recovery_error)?;
-            self.retirement
-                .enqueue(definition.identity().clone(), record.retire_after_ms, None);
+            self.retirement.enqueue(
+                definition.identity().clone(),
+                record.retire_after_ms,
+                retirement::RetirementOwner::Restored(slot),
+            );
         }
         Ok(())
     }
@@ -568,9 +639,15 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         let wal = self.wal.clone();
         let schema_limits = self.limits.schema.clone();
         let self_retired = self.retirement.identities();
-        tokio::task::spawn_blocking(move || {
+        // Catalog fenced its snapshot and registered every tombstone before
+        // this call. Validate the entire inventory before changing any log.
+        let orphans = tokio::task::spawn_blocking(move || {
             let histories = wal.histories().map_err(wal_error)?;
+            let mut orphans = Vec::new();
             for identity in &active {
+                if self_retired.contains(identity) {
+                    return Err(CatalogError::Corruption("active tombstoned history".into()));
+                }
                 if !histories.iter().any(|h| &h.identity == identity) {
                     return Err(wal_error(crate::wal::WalError::HistoryNotFound {
                         identity: identity.clone(),
@@ -578,6 +655,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 }
             }
             for history in histories {
+                if active.contains(&history.identity) && history.retired {
+                    return Err(CatalogError::Corruption(
+                        "retired active WAL history".into(),
+                    ));
+                }
                 if !active.contains(&history.identity) && !self_retired.contains(&history.identity)
                 {
                     if history.retired || history.last_csn != 0 || history.reclaimed_through != 0 {
@@ -589,17 +671,31 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                         .map_err(|e| CatalogError::Corruption(e.to_string()))?;
                     let def = crate::format::HistoryFormat::decode_table(&bytes, &schema_limits)
                         .map_err(|e| CatalogError::Corruption(e.to_string()))?;
-                    if def.identity() != &history.identity {
+                    if def.identity() != &history.identity
+                        || def.history_format_control().is_none()
+                        || schema(&def)? != history.initial_schema
+                    {
                         return Err(CatalogError::Corruption(
                             "orphan WAL schema identity".into(),
                         ));
                     }
+                    orphans.push(
+                        wal.unpublished(history.identity, history.initial_schema)
+                            .map_err(wal_error)?,
+                    );
                 }
             }
-            Ok(())
+            Ok(orphans)
         })
         .await
-        .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
+        .map_err(|e| CatalogError::Lifecycle(e.to_string()))??;
+        for history in orphans {
+            self.writers
+                .abandon_wal_history(&history)
+                .await
+                .map_err(wal_error)?;
+        }
+        Ok(())
     }
 
     async fn close(&self) -> Result<(), CatalogError> {

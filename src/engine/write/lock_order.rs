@@ -24,7 +24,7 @@
 //! Rank 10: TableGarbage       Table::garbage (optional GC turn state)
 //! Rank 11: ExactMaintenance   WriteService::exact_maintenance (exact PK rewrite requests)
 //! Rank 12: TableLeaf          Leaf mutexes that NEVER acquire another write mutex:
-//!                             protection registry state, TableRegistry::tables, Table::{pk_source, operation_source,
+//!                             query registries, protection registry state, TableRegistry::tables, Table::{pk_source, operation_source,
 //!                             file_writers, checkpoint_writers}, Accepted::lease,
 //!                             checkpoint_state::PendingPublication::fence, checkpoint_build::Ready::state,
 //!                             operation_id::State, Lease::claims
@@ -80,6 +80,11 @@ pub(super) enum LockRank {
 /// rank here first.
 #[cfg(test)]
 const DOCUMENTED_NESTINGS: &[(LockRank, LockRank, &str)] = &[
+    (
+        LockRank::TableGate,
+        LockRank::TableLeaf,
+        "WriteTable::begin_drop -> stop_table_queries",
+    ),
     (
         LockRank::TableMaintenance,
         LockRank::TableLeaf,

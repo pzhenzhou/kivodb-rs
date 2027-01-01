@@ -108,7 +108,11 @@ async fn m9_path_compaction_publication() {
             .unwrap()
             .files()
             .unwrap();
-        let bytes = view.roots().physical_bytes(&files, Some(&files));
+        let bytes = view
+            .roots()
+            .physical_plan(&files, &files, 0)
+            .unwrap()
+            .required;
         drop(view);
         assert!(bytes < if n == 1000 { 240 << 20 } else { 1536 << 20 });
         eprintln!(

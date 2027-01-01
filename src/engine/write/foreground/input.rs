@@ -13,6 +13,7 @@ use crate::common::config::DynamicLimits;
 use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
 use crate::domain::error::EngineError;
 use crate::domain::key::{EncodedKey, PreparationError, PreparedKeys};
+use crate::domain::record::RemapDemand;
 use crate::index::KeyCodec;
 use crate::storage::{ColumnCast, ValidatedBatch, relation};
 use crate::wal::{Mutation, MutationKind};
@@ -253,6 +254,35 @@ fn decoded_key_type(
 pub(super) struct Columns(Vec<(usize, usize)>, pub(super) Option<assignment::Paths>);
 
 impl Columns {
+    /// Bound the normalized assignments from the same declarations used
+    /// to bind the request. A full-row fallback needs only a deletion bit.
+    pub(super) fn remap_demand(
+        &self,
+        def: &TableDef,
+        kind: Option<super::input_shape::MutationKind>,
+        shape: &crate::common::config::WriteShape,
+        key_bound: u64,
+        bytes: u64,
+    ) -> Result<RemapDemand, EngineError> {
+        if let Some(paths) = &self.1 {
+            RemapDemand::paths(shape.rows, key_bound as u128, bytes, paths.paths())
+        } else if kind == Some(super::input_shape::MutationKind::Update) {
+            Ok(RemapDemand::update(
+                shape.rows,
+                key_bound,
+                bytes,
+                shape.cells,
+                self.types(def),
+            ))
+        } else {
+            Ok(RemapDemand::replacements(shape.rows))
+        }
+    }
+
+    fn types<'a>(&'a self, def: &'a TableDef) -> impl Iterator<Item = &'a LogicalType> {
+        self.0.iter().map(|&(i, _)| &def.fields()[i].logical_type)
+    }
+
     fn normalize_partial(
         &self,
         batch: RecordBatch,

@@ -273,6 +273,7 @@ fn decide(
         let reservation = {
             let mut lease = p.accepted.lease.lock().unwrap_or_else(|e| e.into_inner());
             super::runs::RevisionReservation {
+                admitted: Some(p.accepted.remap),
                 raw: Some(lease.take("raw retained")),
                 q: Some(Arc::new(lease.take("Q retained"))),
                 workspace: p.accepted.q_workspace.load(Ordering::Acquire),

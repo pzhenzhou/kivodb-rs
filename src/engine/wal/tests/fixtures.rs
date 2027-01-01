@@ -12,6 +12,41 @@ pub(super) fn reopened_fixture() -> (tempfile::TempDir, WalStore) {
     (directory, store)
 }
 
+pub(in crate::wal) fn id(name: &str) -> TableHistory {
+    TableHistory {
+        table_id: name.into(),
+        history_id: "epoch".into(),
+    }
+}
+pub(in crate::wal) fn group(name: &str, csn: CommitSeq) -> AppendGroup {
+    AppendGroup {
+        identity: id(name),
+        records: vec![result_only(csn, 1)],
+    }
+}
+pub(in crate::wal) fn replay(
+    store: &WalStore,
+    name: &str,
+    manifest_generation: ManifestGeneration,
+) -> Vec<CommitRecord> {
+    let mut reader = store
+        .recover(RecoveryBaseline {
+            checkpoint: CommitPoint {
+                history: id(name),
+                csn: 0,
+            },
+            manifest_generation,
+            schemas: vec![],
+        })
+        .unwrap();
+    let mut result = Vec::new();
+    while let Some(record) = reader.next().unwrap() {
+        result.push(record);
+    }
+    store.finish_recovery(reader).unwrap();
+    result
+}
+
 pub(in crate::wal) fn identity() -> TableHistory {
     TableHistory {
         table_id: "table-a".into(),

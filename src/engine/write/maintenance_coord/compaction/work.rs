@@ -23,7 +23,7 @@ pub(in crate::write) fn preempt_compaction(table: &Table) -> Result<bool, Engine
             .maintenance
             .lock()
             .map_err(|_| failed())?
-            .checkpoint_priority(c, pressure, bytes, rows, cfg))
+            .checkpoint_priority(c, pressure.backlog || pressure.credit, bytes, rows, cfg))
 }
 
 pub(super) fn complete_check(table: &Table, result: Result<Outcome, EngineError>) {
