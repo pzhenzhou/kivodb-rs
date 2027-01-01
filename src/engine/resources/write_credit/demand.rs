@@ -73,7 +73,16 @@ impl WriteCreditState {
                 deadline = Some(waiter.deadline.min(deadline.unwrap_or(waiter.deadline)));
             }
             let needed = head.credit_needed.saturating_sub(table.excl_avail());
-            floating_deficit = floating_deficit.max(needed.saturating_sub(self.float_avail()));
+            // Restored floors may still be on loan. A floating request must
+            // retire that debt too. A floor-only request needs total room.
+            let deficit = if needed == 0 {
+                head.credit_needed.saturating_sub(self.headroom())
+            } else {
+                needed
+                    .saturating_sub(self.float_avail())
+                    .saturating_add(self.usage.floating.saturating_sub(self.floating_limit))
+            };
+            floating_deficit = floating_deficit.max(deficit);
             for claim in &head.claims {
                 if claim.key.dimension == Q_RETAINED && claim.key.history.is_none() {
                     let used = charges.get(&claim.key).copied().unwrap_or(0);
@@ -96,7 +105,7 @@ impl WriteCreditState {
             // A history limit, or a spent exclusive floor when no other
             // table borrowed, can only be relieved by this history itself.
             let local_deficit = table.waiters.front().is_some_and(|head| {
-                (self.floating_used == 0
+                (self.usage.floating == 0
                     && head.credit_needed > table.excl_avail().saturating_add(self.float_avail()))
                     || head.claims.iter().any(|claim| {
                         claim.key.history.is_some()

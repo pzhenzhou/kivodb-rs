@@ -209,6 +209,14 @@ impl MetadataObjects for Memory {
     }
 
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        self.read_bounded(target, limit).await?.into_object()
+    }
+
+    async fn read_bounded(
+        &self,
+        target: ReadTarget,
+        limit: usize,
+    ) -> Result<BoundedRead, ObjectError> {
         self.reads.lock().unwrap().push(target.key().clone());
         if !target.key().as_str().ends_with("CURRENT.json")
             && self.upload_failure.lock().unwrap().is_some()
@@ -221,7 +229,11 @@ impl MetadataObjects for Memory {
             }
             match self.current_mode(target.key()) {
                 1 => return Err(ObjectError::Transient("hidden CURRENT".into())),
-                2 | 3 => return Ok(self.previous.lock().unwrap().clone().unwrap()),
+                2 | 3 => {
+                    return Ok(BoundedRead::Object(
+                        self.previous.lock().unwrap().clone().unwrap(),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -238,9 +250,9 @@ impl MetadataObjects for Memory {
             return Err(ObjectError::PreconditionFailed);
         }
         if object.bytes.len() > limit {
-            return Err(ObjectError::ResourceExhausted);
+            return Ok(BoundedRead::ExceedsLimit);
         }
-        Ok(object)
+        Ok(BoundedRead::Object(object))
     }
 
     async fn put(

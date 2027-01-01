@@ -113,6 +113,11 @@ impl<S: DataObjects + 'static> Ready<S> {
             control::decode(bytes.bytes().as_slice(), caps.encoded as usize).map_err(corrupt)?;
         let mut sparse = false;
         let mut blooms = BTreeSet::new();
+        // Original descriptors cover every layout key, including Blooms
+        // invalidated by older writers. Live descriptors cover the shard exactly.
+        let live = metadata
+            .key()
+            .ends_with(&format!("/metadata-live-{}", file.data().file_id()));
         let expected_blooms = previous.format.layout().bloom_keys();
         for (key, reference) in attachments {
             let kind = match (key, reference.kind.as_str()) {
@@ -133,15 +138,25 @@ impl<S: DataObjects + 'static> Ready<S> {
                 kind,
             )
             .map_err(format_error)?;
-            if let Some(id) = key
-                && let Some(bloom) = current.blooms.get(&id)
+            if live
+                && match key {
+                    Some(id) => current.blooms.get(&id).map(AsRef::as_ref) != Some(&reference),
+                    None => current.sparse.as_ref() != &reference,
+                }
             {
-                retired.push(self.writer.as_ref(), bloom)?;
-            } else {
-                retired.push(self.writer.as_ref(), &reference)?;
+                return Err(corrupt("retired file attachment mismatch"));
             }
+            let attachment = key
+                .and_then(|id| current.blooms.get(&id))
+                .map_or(&reference, AsRef::as_ref);
+            retired.push(self.writer.as_ref(), attachment)?;
         }
-        if !sparse || blooms.len() != expected_blooms.len() {
+        let expected = if live {
+            current.blooms.len()
+        } else {
+            expected_blooms.len()
+        };
+        if !sparse || blooms.len() != expected {
             return Err(corrupt("incomplete retired file attachments"));
         }
         self.retire_selection(state, file, None, retired).await

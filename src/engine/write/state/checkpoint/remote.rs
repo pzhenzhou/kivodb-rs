@@ -7,15 +7,15 @@ use std::time::Duration;
 use crate::domain::error::EngineError;
 use crate::object_store::control::{self, ControlBounds, ControlError};
 use crate::object_store::{
-    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
-    WriteCondition,
+    BoundedRead, MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey,
+    ReadTarget, WriteCondition,
 };
 
 type IoFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ObjectError>> + Send + 'a>>;
 
 /// Erased checkpoint consumer boundary. Composition supplies the concrete store.
 pub(in crate::write) trait Objects: Send + Sync {
-    fn read(&self, target: ReadTarget, limit: usize) -> IoFuture<'_, Object>;
+    fn read_bounded(&self, target: ReadTarget, limit: usize) -> IoFuture<'_, BoundedRead>;
     fn put(
         &self,
         key: ObjectKey,
@@ -25,8 +25,8 @@ pub(in crate::write) trait Objects: Send + Sync {
 }
 
 impl<O: MetadataObjects> Objects for O {
-    fn read(&self, target: ReadTarget, limit: usize) -> IoFuture<'_, Object> {
-        Box::pin(MetadataObjects::read(self, target, limit))
+    fn read_bounded(&self, target: ReadTarget, limit: usize) -> IoFuture<'_, BoundedRead> {
+        Box::pin(MetadataObjects::read_bounded(self, target, limit))
     }
 
     fn put(
@@ -107,7 +107,18 @@ impl Remote {
 
 impl MetadataObjects for Remote {
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
-        self.objects.read(target, limit).await
+        self.objects
+            .read_bounded(target, limit)
+            .await?
+            .into_object()
+    }
+
+    async fn read_bounded(
+        &self,
+        target: ReadTarget,
+        limit: usize,
+    ) -> Result<BoundedRead, ObjectError> {
+        self.objects.read_bounded(target, limit).await
     }
 
     async fn put(

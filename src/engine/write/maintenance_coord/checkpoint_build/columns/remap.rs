@@ -36,6 +36,10 @@ impl Patches {
             .map_err(format_error)
     }
 
+    pub(in crate::write::checkpoint_build) fn removed(&self) -> &BTreeSet<u64> {
+        &self.removed
+    }
+
     pub(in crate::write::checkpoint_build) fn apply(&self, entry: &mut zonemap::Entry) {
         entry.statistics = self.statistics.clone();
         entry.blooms.retain(|key, _| !self.removed.contains(key));

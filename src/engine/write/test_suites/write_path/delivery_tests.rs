@@ -494,7 +494,7 @@ async fn definite_drop_rejection_reopens_only_a_live_handle() {
     ));
     t.put(batch(vec![1])).await.unwrap();
     t.close().await.unwrap();
-    t.abort_drop("reject");
+    t.abort_drop("reject").unwrap();
     assert!(matches!(
         t.try_submit_put(batch(vec![1])),
         Err(EngineError::Closed)

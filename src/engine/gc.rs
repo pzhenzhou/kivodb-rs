@@ -37,6 +37,10 @@ pub struct GraphRequest {
     pub lease: Retained,
 }
 pub trait GraphSource: Send + Sync {
+    #[cfg(test)]
+    fn inspect(&self) -> Option<ObjectIdentity> {
+        None
+    }
     fn available(&self) -> bool {
         true
     }
@@ -65,6 +69,8 @@ pub struct GcReport {
     pub candidates: usize,
     pub deleted: usize,
     pub epoch_changed: bool,
+    #[cfg(test)]
+    pub(crate) graph_and_work: Option<(bool, bool)>,
 }
 
 #[derive(Default)]
@@ -99,6 +105,8 @@ impl Client {
             .try_send(owner::Request {
                 objects,
                 completion: send,
+                #[cfg(test)]
+                inspect: graph.inspect(),
             })
             .map_err(|_| EngineError::ResourceExhausted {
                 resource: "GC request queue",

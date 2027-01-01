@@ -108,6 +108,8 @@ struct RecoveredCoverage {
     observed: u64,
 }
 pub(crate) struct Request {
+    #[cfg(test)]
+    pub inspect: Option<ObjectIdentity>,
     pub objects: Arc<dyn MaintenanceObjects>,
     pub completion: oneshot::Sender<Result<GcReport, EngineError>>,
 }
@@ -637,6 +639,23 @@ pub(crate) async fn start<S: DataObjects>(
             }
             let result = driver.turn().await;
             if let Some(request) = request {
+                #[cfg(test)]
+                let result = async {
+                    let mut report = result?;
+                    if let Some(id) = request.inspect {
+                        let txn = &driver.transaction;
+                        report.graph_and_work = Some((
+                            txn.lookup(txn.current.graph(), graph::node_key(&id)?)
+                                .await?
+                                .is_some(),
+                            txn.lookup(txn.current.work(), id.key.as_str().as_bytes().to_vec())
+                                .await?
+                                .is_some(),
+                        ));
+                    }
+                    Ok(report)
+                }
+                .await;
                 let _ = request.completion.send(result);
             } else if let Err(error) = result {
                 log::warn!(target: "kivodb::gc", error:display = error; "GC turn failed");

@@ -32,6 +32,8 @@ pub(super) struct Owner {
     tables: Arc<Mutex<HashMap<TableHistory, Arc<TableRuntime>>>>,
     wal: Arc<WalStore>,
     writers: Arc<WriteService>,
+    #[cfg(test)]
+    before_turn: crate::runtime::probe::Pause,
     stopped: AtomicBool,
     wake: Notify,
     done: watch::Sender<Option<Vec<String>>>,
@@ -48,6 +50,8 @@ impl Owner {
             tables,
             wal,
             writers,
+            #[cfg(test)]
+            before_turn: Default::default(),
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
             done: watch::channel(None).0,
@@ -100,6 +104,13 @@ impl Owner {
         self.known.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn pause_turn(&self) -> &crate::runtime::probe::Pause {
+        self.before_turn.armed.store(true, Ordering::Relaxed);
+        self.wake.notify_one();
+        &self.before_turn
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.wake.notify_one();
@@ -121,6 +132,8 @@ impl Owner {
         let mut failures = Vec::new();
         let mut capacity = self.writers.wal_maintenance_changes();
         loop {
+            #[cfg(test)]
+            self.before_turn.wait().await;
             if self.stopped.load(Ordering::Acquire) {
                 return failures;
             }

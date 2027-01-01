@@ -70,6 +70,10 @@ impl WriteService {
         self.core.queries.cancel(id)
     }
 
+    pub(crate) async fn close_cache(&self) {
+        self.core.queries.close_cache().await;
+    }
+
     pub(crate) fn seal_queries(&self) {
         self.core.queries.seal();
     }

@@ -12,6 +12,7 @@ use crate::visibility::ReadView;
 pub(crate) struct Directory {
     pub path: PathBuf,
     pub bytes: u64,
+    pub(super) owned: bool,
     job: Option<Arc<crate::resources::pressure::Job>>,
     permit: Option<OwnedSemaphorePermit>,
 }
@@ -20,6 +21,7 @@ impl Directory {
         Self {
             path,
             bytes: 0,
+            owned: false,
             job: None,
             permit: Some(permit),
         }
@@ -62,6 +64,7 @@ impl Directory {
         let placeholder = Self {
             path: self.path.clone(),
             bytes: self.bytes,
+            owned: false,
             job: None,
             permit: None,
         };
@@ -81,10 +84,13 @@ impl Directory {
     }
 
     pub fn cleanup(&mut self) -> Result<(), EngineError> {
-        match std::fs::remove_dir_all(&self.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io(e)),
+        if self.owned {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(e)),
+            }
+            self.owned = false;
         }
         self.bytes = 0;
         self.permit.take();

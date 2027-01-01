@@ -203,6 +203,19 @@ impl WriteTable {
         Ok(())
     }
 
+    pub(crate) fn registered(service: &WriteService) -> Vec<Self> {
+        let tables = service.tables();
+        tables
+            .snapshot()
+            .into_iter()
+            .map(|inner| Self {
+                inner,
+                tables: tables.clone(),
+            })
+            .collect()
+    }
+
+    /// Keep sealed writers discoverable until the close owner drains them.
     pub(crate) fn seal(&self) {
         self.inner.gc_owner.seal();
         self.inner.index_stopped.store(true, Ordering::Release);
@@ -218,7 +231,6 @@ impl WriteTable {
             Ok(mut gate) => gate.closed = true,
             Err(_) => mark_service_failed(&self.inner.service),
         }
-        self.tables.unregister(self.identity());
         self.inner
             .service
             .resources
@@ -390,13 +402,15 @@ impl WriteTable {
     }
 
     fn replay_pending(&self) -> Result<u64, EngineError> {
-        let state = self
+        let mut state = self
             .inner
             .publication
             .lock()
             .map_err(|_| crate::write::failed())?;
-        if let Some(error) = &state.index.failure {
-            return Err(error.clone());
+        // Restore owns this inactive table. Consume the terminal error so
+        // discard does not report the same failure as a cleanup error.
+        if let Some(error) = state.index.failure.take() {
+            return Err(error);
         }
         Ok(state.runs.committed_csn() - state.index.view.indexed_csn())
     }

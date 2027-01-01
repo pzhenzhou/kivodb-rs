@@ -770,3 +770,28 @@ async fn database_create_table_sql_round_trips_writes_queries_checkpoint_and_reo
 
     reopened.close().await.expect("close reopened database");
 }
+
+#[test]
+fn unsupported_create_table_modifiers_never_disappear() {
+    let clauses = [
+        ("UNLOGGED", ""),
+        ("", "SORTKEY (tag)"),
+        ("", "CLUSTERED BY (id) INTO 8 BUCKETS"),
+        ("", "PARTITIONED BY (day INT)"),
+        ("", "STORED AS PARQUET"),
+        ("", "DISTSTYLE EVEN"),
+        ("", "DISTKEY (id)"),
+        ("UNLOGGED", "CLUSTERED BY (id) INTO 8 BUCKETS SORTKEY (tag)"),
+    ];
+    let mut unexpected = Vec::new();
+    for (modifier, clause) in clauses {
+        let sql = format!(
+            "CREATE {modifier} TABLE logs (id BIGINT PRIMARY KEY, tag TEXT NOT NULL, value DYNAMIC) {clause}"
+        );
+        match parse_create_table(&sql) {
+            Err(CatalogError::Unsupported(_)) => {}
+            result => unexpected.push((modifier, clause, result.err())),
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:?}");
+}

@@ -449,9 +449,19 @@ impl QueryService {
     pub(crate) async fn drained(&self) {
         self.registry.drained().await;
         self.consolidations.drained().await;
+        #[cfg(test)]
+        {
+            self.probe.record("query drained");
+            self.probe.shutdown.lock().unwrap().push("queries");
+            self.probe.drained.notify_one();
+        }
+    }
+
+    /// The last cache users are accepted mutations and checkpoint uploads.
+    pub(crate) async fn close_cache(&self) {
         self.cache.close().await;
         #[cfg(test)]
-        self.probe.record("query drained");
+        self.probe.shutdown.lock().unwrap().push("cache");
     }
 
     /// The query task. It owns the snapshot and the grant until it ends.

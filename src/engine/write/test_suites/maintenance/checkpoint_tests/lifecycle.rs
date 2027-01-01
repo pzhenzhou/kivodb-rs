@@ -133,7 +133,7 @@ async fn consolidation_lifecycle_barrier_drains_or_resumes() {
             until(|| db.test_history_slots() == 1).await;
             create(&db, "replacement").await;
         } else {
-            table.abort_drop("drop");
+            table.abort_drop("drop").unwrap();
             checkpoint(&table).await;
             assert_eq!(table.watermarks().unwrap().checkpointed().csn, 17);
         }

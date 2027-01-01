@@ -735,6 +735,94 @@ fn visible(mask: &crate::index::snapshot::FileOverlay, n: u64) -> bool {
 }
 
 impl<S: DataObjects> Ready<S> {
+    fn patch_reader(
+        &self,
+        table: &Arc<Table>,
+        format: &Arc<crate::format::HistoryFormat>,
+    ) -> Arc<ObjectReader<S>> {
+        Reader {
+            objects: self.writer.objects(),
+            schema: self.view.schema().clone(),
+            format: format.clone(),
+            selection_cache: Some(table.service.queries.read_cache()),
+        }
+        .object_reader()
+    }
+
+    async fn live_packs<'a>(
+        &self,
+        reader: &Arc<ObjectReader<S>>,
+        deadline: Instant,
+        file: &crate::format::FileState,
+        groups: impl Iterator<Item = &'a [PatchPack]> + Send,
+        deletions: &SelectionPages,
+    ) -> Result<Vec<PatchPack>, EngineError> {
+        let limit = self.config.analytics_materialize_bytes() / 2;
+        // A shared object can outlive some of its rows across multiple cuts.
+        // Each block fits within one page of the merged selection.
+        const { assert!((crate::format::SELECTION_PAGE_ROWS as u64).is_multiple_of(PATCH_ROWS)) };
+
+        let mut kept = Vec::new();
+
+        for group in groups {
+            let mut live = false;
+            // Dense spans cover their full window. For sparse spans the
+            // position column alone determines whether a live row remains.
+            for pack in group {
+                for (block, start, len) in pack.spans() {
+                    let origin = u64::from(block) * PATCH_ROWS;
+                    let saved;
+                    let positions = if pack.dense() {
+                        None
+                    } else {
+                        let schema = if pack.stream().selector == crate::format::Selector::Fixed {
+                            columns::block_schema(self.view.schema(), pack.field(), false)?
+                        } else {
+                            pack.member_schema()
+                        };
+                        let (source, rows) = pack.source();
+                        let start = u64::from(start);
+                        saved = readers::project_columns(
+                            reader,
+                            source,
+                            schema.project(&[0]).map_err(corrupt)?,
+                            Some(rows),
+                            Some(start..start + u64::from(len)),
+                            limit,
+                            deadline,
+                        )
+                        .await?;
+                        Some(columns::sparse_positions(
+                            &saved,
+                            (file.data().row_count() - origin).min(PATCH_ROWS),
+                        )?)
+                    };
+                    let rows = crate::format::SELECTION_PAGE_ROWS as u64;
+                    let deleted = deletions.page_mask(origin / rows);
+                    for i in 0..usize::from(len) {
+                        let n =
+                            origin + positions.map_or(i as u64, |offsets| u64::from(offsets[i]));
+                        if !deleted(n % rows) {
+                            live = true;
+                            break;
+                        }
+                    }
+                    if live {
+                        break;
+                    }
+                }
+                if live {
+                    break;
+                }
+            }
+            if live {
+                kept.extend_from_slice(group);
+            }
+        }
+
+        Ok(kept)
+    }
+
     /// Remove sparse values for the positions hidden by this cut, including
     /// rows relocated by the bounded full-row path.
     #[allow(clippy::too_many_arguments)]
@@ -757,10 +845,8 @@ impl<S: DataObjects> Ready<S> {
             return Ok(None);
         }
         let key = FileKey::from_file(file.data());
-        if staged
-            .and_then(|changes| changes.get(&key))
-            .is_some_and(|change| change.migrated)
-        {
+        let staged = staged.and_then(|changes| changes.get(&key));
+        if staged.is_some_and(|change| change.migrated) {
             return Ok(None);
         }
         let dirs = self
@@ -776,81 +862,34 @@ impl<S: DataObjects> Ready<S> {
             .shard
             .entry(&dirs.layout, pos.row, usize::MAX)
             .map_err(format_error)?;
-        let reader = Reader {
-            objects: self.writer.objects(),
-            schema: self.view.schema().clone(),
-            format: self.view.history_format().unwrap().clone(),
-            selection_cache: Some(self.table()?.service.queries.read_cache()),
-        }
-        .object_reader();
+        let reader = self.patch_reader(
+            &self.table()?,
+            self.view.history_format().expect("patch history"),
+        );
         let limit = self.config.analytics_materialize_bytes() / 2;
         let Some(object) = patches.legacy(crate::format::LegacyPatch::Dynamic) else {
-            // A shared object can outlive some of its rows across multiple cuts.
-            // Each block fits within one page of the merged selection.
-            const { assert!((crate::format::SELECTION_PAGE_ROWS as u64).is_multiple_of(PATCH_ROWS)) };
-
-            let mut kept = Vec::new();
-            let mut removed = false;
+            // Evaluate the remaining spans of each shared object. Superseded
+            // spans must not keep an otherwise deleted object alive.
+            let kept = if let Some(change) = staged {
+                self.live_packs(
+                    &reader,
+                    deadline,
+                    file,
+                    PatchPack::groups(&change.kept),
+                    deletions,
+                )
+                .await?
+            } else {
+                self.live_packs(&reader, deadline, file, patches.groups(), deletions)
+                    .await?
+            };
             for group in patches.groups() {
-                let mut live = false;
-                // Dense spans cover their full window. For sparse spans the
-                // position column alone determines whether a live row remains.
-                for pack in group {
-                    for (block, start, len) in pack.spans() {
-                        let origin = u64::from(block) * PATCH_ROWS;
-                        let saved;
-                        let positions = if pack.dense() {
-                            None
-                        } else {
-                            let schema = if pack.stream().selector == crate::format::Selector::Fixed
-                            {
-                                columns::block_schema(self.view.schema(), pack.field(), false)?
-                            } else {
-                                pack.member_schema()
-                            };
-                            let (source, rows) = pack.source();
-                            let start = u64::from(start);
-                            saved = readers::project_columns(
-                                &reader,
-                                source,
-                                schema.project(&[0]).map_err(corrupt)?,
-                                Some(rows),
-                                Some(start..start + u64::from(len)),
-                                limit,
-                                deadline,
-                            )
-                            .await?;
-                            Some(columns::sparse_positions(
-                                &saved,
-                                (file.data().row_count() - origin).min(PATCH_ROWS),
-                            )?)
-                        };
-                        let rows = crate::format::SELECTION_PAGE_ROWS as u64;
-                        let deleted = deletions.page_mask(origin / rows);
-                        for i in 0..usize::from(len) {
-                            let n = origin
-                                + positions.map_or(i as u64, |offsets| u64::from(offsets[i]));
-                            if !deleted(n % rows) {
-                                live = true;
-                                break;
-                            }
-                        }
-                        if live {
-                            break;
-                        }
-                    }
-                    if live {
-                        break;
-                    }
-                }
-                if live {
-                    kept.extend_from_slice(group);
-                } else {
-                    retired.push(group[0].source().0.clone());
-                    removed = true;
+                let object = group[0].source().0;
+                if !kept.iter().any(|pack| pack.source().0 == object) {
+                    retired.push(object.clone());
                 }
             }
-            if !removed {
+            if retired.is_empty() {
                 return Ok(None);
             }
             entry.patches = patches
@@ -1000,12 +1039,49 @@ impl<S: DataObjects> Ready<S> {
             }
             let trim = trimmed.get(id).copied();
             let old = trim.map_or(&change.prior, |i| &entries[i].patches);
-            let mut packs = change
-                .kept
-                .iter()
-                .filter(|p| old.objects().any(|o| o == p.source().0))
-                .cloned()
-                .collect::<Vec<_>>();
+            let position = changed.get(key).copied();
+            let mut file = if let Some(i) = position {
+                changes[i]
+                    .value
+                    .take()
+                    .ok_or_else(|| corrupt("override file removed"))?
+            } else {
+                files
+                    .file(key)
+                    .map_err(format_error)?
+                    .ok_or_else(|| corrupt("override file domain"))?
+            };
+            let mut packs = if position.is_none()
+                && file.deleted().cardinality() > 0
+                && !change.kept.is_empty()
+            {
+                // A previous cut may have deleted the last surviving span.
+                let pages = self
+                    .selection_pages(
+                        state.deadline,
+                        &file,
+                        self.decode_lease(previous.format.limits().zonemap.decoded)?,
+                    )
+                    .await?;
+                let reader = self.patch_reader(&table, &previous.format);
+                self.live_packs(
+                    &reader,
+                    state.deadline.ok_or_else(|| corrupt("patch deadline"))?,
+                    &file,
+                    PatchPack::groups(&change.kept),
+                    &pages,
+                )
+                .await?
+            } else if trim.is_some() {
+                change
+                    .kept
+                    .iter()
+                    .filter(|pack| old.objects().any(|o| o == pack.source().0))
+                    .cloned()
+                    .collect()
+            } else {
+                change.kept.clone()
+            };
             for (slot, p) in change.pending.iter().enumerate() {
                 let object = state
                     .objects
@@ -1013,10 +1089,33 @@ impl<S: DataObjects> Ready<S> {
                     .ok_or_else(|| corrupt("missing patch upload"))?;
                 packs.extend(p.bind(object));
             }
+            let before = entry.blooms.len();
             for key in &change.removed {
                 if let Some(object) = entry.blooms.remove(key) {
                     retired.push(&self.writer, &object)?;
                 }
+            }
+            if before != entry.blooms.len() {
+                let refs = std::iter::once((None, &entry.sparse))
+                    .chain(
+                        entry
+                            .blooms
+                            .iter()
+                            .map(|(&key, object)| (Some(key), object)),
+                    )
+                    .collect::<Vec<_>>();
+                let metadata = self
+                    .object(
+                        state,
+                        &format!("metadata-live-{id}"),
+                        crate::format::ObjectKind::FileMetadata,
+                        serde_json::to_vec(&refs).map_err(corrupt)?,
+                        previous.format.limits().file_descriptor,
+                    )
+                    .await?;
+                retired.push(&self.writer, entry.file.metadata())?;
+                file.replace_metadata(metadata);
+                entry.file = file.data().clone();
             }
             entry.patches = old
                 .clone()
@@ -1029,21 +1128,14 @@ impl<S: DataObjects> Ready<S> {
                 }
             }
             entry.statistics = change.statistics.clone();
-            if let Some(&i) = changed.get(key) {
-                let update = &mut changes[i];
-                update.value = update
-                    .value
-                    .take()
-                    .map(|f| f.with_patches(entry.patches.clone()));
+            let value = Some(file.with_patches(entry.patches.clone()));
+            if let Some(i) = position {
+                changes[i].value = value;
             } else {
-                let file = files
-                    .file(key)
-                    .map_err(format_error)?
-                    .ok_or_else(|| corrupt("override file domain"))?;
                 changes.push(FileChange {
                     closing: None,
                     key: key.clone(),
-                    value: Some(file.with_patches(entry.patches.clone())),
+                    value,
                     floor: None,
                 });
             }

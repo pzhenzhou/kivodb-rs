@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use datafusion::sql::parser::{DFParser, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::{
-    ColumnDef, ColumnOption, CreateTable, CreateTableOptions, Expr, Ident, IndexColumn,
-    ObjectNamePart, OrderBySort, SqlOption, Statement as SqlStatement, TableConstraint, Value,
-    WrappedCollection,
+    ColumnDef, ColumnOption, CreateTable, CreateTableOptions, Expr, HiveDistributionStyle, Ident,
+    IndexColumn, ObjectNamePart, OrderBySort, SqlOption, Statement as SqlStatement,
+    TableConstraint, Value, WrappedCollection,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 
@@ -257,72 +257,81 @@ fn lower_create_table(
 }
 
 fn reject_unsupported_modifiers(create_table: &CreateTable) -> Result<(), CatalogError> {
-    if create_table.or_replace {
-        return Err(CatalogError::Unsupported(
-            "CREATE OR REPLACE TABLE is not supported".into(),
-        ));
-    }
-    if create_table.temporary
-        || create_table.transient
-        || create_table.volatile
-        || create_table.dynamic
-    {
-        return Err(CatalogError::Unsupported(
-            "TEMPORARY/TRANSIENT/VOLATILE/DYNAMIC table modifiers are not supported".into(),
-        ));
-    }
-    if create_table.external {
-        return Err(CatalogError::Unsupported(
-            "CREATE EXTERNAL TABLE is not supported; use CREATE TABLE".into(),
-        ));
-    }
-    if create_table.global.is_some() {
-        return Err(CatalogError::Unsupported(
-            "GLOBAL/LOCAL table modifiers are not supported".into(),
-        ));
-    }
-    if create_table.query.is_some() {
-        return Err(CatalogError::Unsupported(
-            "CREATE TABLE AS SELECT is not supported".into(),
-        ));
-    }
-    if create_table.like.is_some() || create_table.clone.is_some() {
-        return Err(CatalogError::Unsupported(
-            "CREATE TABLE LIKE/CLONE is not supported".into(),
-        ));
-    }
-    if create_table.order_by.is_some() {
-        return Err(CatalogError::Unsupported(
+    // Classify every parser field here. New clauses must opt into lowering.
+    let CreateTable {
+        name: _,
+        if_not_exists: _,
+        columns: _,
+        constraints: _,
+        table_options: _,
+        partition_by: _,
+        cluster_by: _,
+        or_replace: false,
+        temporary: false,
+        unlogged: false,
+        external: false,
+        dynamic: false,
+        global: None,
+        transient: false,
+        volatile: false,
+        iceberg: false,
+        snapshot: false,
+        hive_distribution: HiveDistributionStyle::NONE,
+        hive_formats: None,
+        file_format: None,
+        location: None,
+        query: None,
+        without_rowid: false,
+        like: None,
+        clone: None,
+        version: None,
+        comment: None,
+        on_commit: None,
+        on_cluster: None,
+        primary_key: None,
+        order_by: None,
+        clustered_by: None,
+        inherits: None,
+        partition_of: None,
+        for_values: None,
+        strict: false,
+        copy_grants: false,
+        enable_schema_evolution: None,
+        change_tracking: None,
+        data_retention_time_in_days: None,
+        max_data_extension_time_in_days: None,
+        default_ddl_collation: None,
+        with_aggregation_policy: None,
+        with_row_access_policy: None,
+        with_storage_lifecycle_policy: None,
+        with_tags: None,
+        external_volume: None,
+        with_connection: None,
+        base_location: None,
+        catalog: None,
+        catalog_sync: None,
+        storage_serialization_policy: None,
+        target_lag: None,
+        warehouse: None,
+        refresh_mode: None,
+        initialize: None,
+        require_user: false,
+        diststyle: None,
+        distkey: None,
+        sortkey: None,
+        backup: None,
+        multiset: None,
+        fallback: None,
+        with_data: None,
+    } = create_table
+    else {
+        let reason = if create_table.order_by.is_some() {
             "ORDER BY clause on CREATE TABLE is not supported; use WITH (sort_key = '...') or WITH (sort_by = '...')"
-                .into(),
-        ));
-    }
-    if create_table.location.is_some()
-        || create_table.file_format.is_some()
-        || create_table.comment.is_some()
-        || create_table.on_commit.is_some()
-        || create_table.on_cluster.is_some()
-        || create_table.primary_key.is_some()
-        || create_table.strict
-        || create_table.without_rowid
-        || create_table.iceberg
-        || create_table.copy_grants
-        || create_table.enable_schema_evolution.is_some()
-        || create_table.change_tracking.is_some()
-        || create_table.data_retention_time_in_days.is_some()
-        || create_table.max_data_extension_time_in_days.is_some()
-        || create_table.default_ddl_collation.is_some()
-        || create_table.with_aggregation_policy.is_some()
-        || create_table.with_row_access_policy.is_some()
-        || create_table.with_tags.is_some()
-        || create_table.inherits.is_some()
-        || create_table.partition_of.is_some()
-        || create_table.for_values.is_some()
-    {
-        return Err(CatalogError::Unsupported(
-            "unsupported CREATE TABLE clause or modifier".into(),
-        ));
-    }
+        } else {
+            "unsupported CREATE TABLE clause or modifier"
+        };
+        return Err(CatalogError::Unsupported(reason.into()));
+    };
     Ok(())
 }
 

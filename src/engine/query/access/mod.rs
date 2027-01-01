@@ -277,19 +277,20 @@ impl Candidates {
             .iter()
             .find(|f| f.logical_type == crate::common::schema::LogicalType::Dynamic)
             .map(|f| f.id);
+        let stats = ZonemapStatistics {
+            updates: &updates,
+            containers: &containers,
+            dynamic,
+            snapshot: zonemap,
+            files: &files,
+            columns: &columns,
+            selection: None,
+            blooms: None,
+        };
         let mut keep = pruning
-            .prune(&ZonemapStatistics {
-                updates: &updates,
-                containers: &containers,
-                dynamic,
-                snapshot: zonemap,
-                files: &files,
-                columns: &columns,
-                selection: None,
-                blooms: None,
-            })
+            .prune(&stats)
             .map_err(super::error::from_datafusion)?;
-        columns.preserve_errors(&mut keep, zonemap, &files);
+        stats.preserve_errors(&mut keep);
         let mut pruned = keep.iter().filter(|keep| !**keep).count() as u64;
         let files: Vec<_> = files
             .into_iter()
@@ -304,19 +305,20 @@ impl Candidates {
                 .enumerate()
                 .filter_map(|(index, keep)| keep.then_some(index as u64)),
         );
+        let stats = ZonemapStatistics {
+            updates: &updates,
+            containers: &containers,
+            dynamic,
+            snapshot: zonemap,
+            files: &files,
+            columns: &columns,
+            selection: (pruned != 0).then_some(&selection),
+            blooms: Some(&loaded),
+        };
         let mut keep = pruning
-            .prune(&ZonemapStatistics {
-                updates: &updates,
-                containers: &containers,
-                dynamic,
-                snapshot: zonemap,
-                files: &files,
-                columns: &columns,
-                selection: (pruned != 0).then_some(&selection),
-                blooms: Some(&loaded),
-            })
+            .prune(&stats)
             .map_err(super::error::from_datafusion)?;
-        columns.preserve_errors(&mut keep, zonemap, &files);
+        stats.preserve_errors(&mut keep);
         pruned += keep.iter().filter(|keep| !**keep).count() as u64;
         let files = files
             .into_iter()

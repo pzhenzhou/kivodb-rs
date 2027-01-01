@@ -9,6 +9,13 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 pub(crate) struct Probe {
     pub read_threads: AtomicUsize,
+    pub shutdown: Mutex<Vec<&'static str>>,
+    pub fail_writer: std::sync::atomic::AtomicBool,
+    pub writers_sealed: tokio::sync::Notify,
+    pub drained: tokio::sync::Notify,
+    pub mutation: Pause,
+
+    pub physical: Pause,
     pub names: Mutex<BTreeMap<&'static str, String>>,
     pub threads: Mutex<BTreeMap<&'static str, ThreadId>>,
     pub compaction: Mutex<Option<Hold>>,
@@ -36,6 +43,21 @@ impl Probe {
                 // Sender drop also releases the worker when a test panics.
                 let _ = hold.release.recv();
             }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Pause {
+    pub armed: std::sync::atomic::AtomicBool,
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+impl Pause {
+    pub async fn wait(&self) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.entered.notify_one();
+            self.release.notified().await;
         }
     }
 }

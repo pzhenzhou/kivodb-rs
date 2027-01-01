@@ -135,6 +135,10 @@ pub(super) struct EnteredAppend {
     entered: super::history::EnteredAppend,
 }
 impl WalStore {
+    pub(crate) fn database_id(&self) -> &str {
+        &self.shared.database_id
+    }
+
     fn enter(&self, mutation: bool, managed: bool) -> Result<Call, WalError> {
         let mut r = self
             .shared

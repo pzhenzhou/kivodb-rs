@@ -66,6 +66,14 @@ impl MetadataObjects for Disk {
     }
 
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        self.read_bounded(target, limit).await?.into_object()
+    }
+
+    async fn read_bounded(
+        &self,
+        target: ReadTarget,
+        limit: usize,
+    ) -> Result<BoundedRead, ObjectError> {
         let _gate = self.gate.lock().unwrap();
         let s = self.load(target.key())?;
         if let ReadTarget::Pinned(expected) = &target
@@ -76,10 +84,13 @@ impl MetadataObjects for Disk {
         if s.identity.length != s.bytes.len() as u64 || s.identity.sha256 != digest(&s.bytes) {
             return Err(ObjectError::Corruption("test object digest".into()));
         }
-        Ok(Object {
+        if s.bytes.len() > limit {
+            return Ok(BoundedRead::ExceedsLimit);
+        }
+        Ok(BoundedRead::Object(Object {
             identity: s.identity,
             bytes: ObjectBytes::new(s.bytes, limit)?,
-        })
+        }))
     }
 
     async fn put(
@@ -293,3 +304,5 @@ impl crate::storage::analytics::file_write::DataObjects for Disk {
 }
 
 mod revision_limit;
+
+pub(crate) mod classification;

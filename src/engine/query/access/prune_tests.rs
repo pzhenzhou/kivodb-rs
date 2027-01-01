@@ -483,3 +483,248 @@ async fn bloom_reader_charges_live_buffers_and_releases_on_failure() {
     assert_eq!(pool.reserved(), 0);
     cache.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_dynamic_mask_tracks_visible_patches() {
+    use arrow_array::{Int64Array, StringArray};
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+
+    use crate::api::{
+        IndexTracker, PathEdit, Put, QueryRequest, Reader, RecordCursor, UpdatePaths, Visibility,
+        Writer,
+    };
+    use crate::catalog::{CreateOptions, TableSpec};
+    use crate::write::publication_tests::{Memory, configured};
+    fn variant_batch(ids: &[i64], ranks: &[i64], docs: &[&str]) -> RecordBatch {
+        use arrow_array::{Array, BinaryArray, StructArray};
+        use arrow_schema::{DataType, Field, Schema};
+        let input: ArrayRef = Arc::new(StringArray::from(docs.to_vec()));
+        let encoded = parquet_variant_compute::json_to_variant(&input).unwrap();
+        let columns: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
+            .into_iter()
+            .map(|column| {
+                let binary = arrow_cast::cast(column, &DataType::Binary).unwrap();
+                let binary = binary.as_any().downcast_ref::<BinaryArray>().unwrap();
+                Arc::new(BinaryArray::new(
+                    binary.offsets().clone(),
+                    binary.values().clone(),
+                    None,
+                )) as ArrayRef
+            })
+            .collect();
+        let vfield = crate::storage::variant_field("value", true);
+        let DataType::Struct(vfields) = vfield.data_type() else {
+            unreachable!()
+        };
+        let val: ArrayRef = Arc::new(StructArray::new(
+            vfields.clone(),
+            columns,
+            encoded.nulls().cloned(),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("rank", DataType::Int64, false),
+            vfield,
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(ranks.to_vec())),
+                val,
+            ],
+        )
+        .unwrap()
+    }
+    fn masks(snapshot: &crate::query::QuerySnapshot, zero_file: &str) -> [usize; 4] {
+        let view = snapshot.view();
+        let schema = crate::storage::relation::table_schema(view.schema());
+        let zonemap = view.directories().unwrap().files.as_ref().unwrap();
+        let files = zonemap.rows().unwrap();
+        assert_eq!(files.len(), 2);
+        let [strict, tolerant, _] = crate::query::dynamic::functions();
+        let mut counts = [0; 4];
+        for (i, udf) in [strict, tolerant].into_iter().enumerate() {
+            let lit = |s: &str| Arc::new(Literal::new(ScalarValue::Utf8(Some(s.into()))));
+            let expr = ScalarFunctionExpr::try_new(
+                Arc::new(udf),
+                vec![
+                    Arc::new(Column::new("value", schema.index_of("value").unwrap())),
+                    lit("$.rank"),
+                    lit("BIGINT"),
+                ],
+                &schema,
+                Default::default(),
+            )
+            .unwrap();
+            let (_, columns) =
+                super::rewrite(Arc::new(expr), view.schema(), &schema, None).unwrap();
+            let path = columns.dynamic.values().next().unwrap();
+            assert!(files.iter().all(|file| path.complete(zonemap, file.id)));
+            let mut keep = [false; 2];
+            let updates = view.roots().updates();
+            let containers = updates.base_files().collect();
+            let dynamic = view
+                .schema()
+                .fields()
+                .iter()
+                .find(|f| f.name == "value")
+                .map(|f| f.id);
+            let stats = ZonemapStatistics {
+                updates: &updates,
+                containers: &containers,
+                dynamic,
+                snapshot: zonemap,
+                files: &files,
+                columns: &columns,
+                selection: None,
+                blooms: None,
+            };
+            stats.preserve_errors(&mut keep);
+            counts[i * 2] = keep.iter().filter(|&&b| b).count();
+            for (index, file) in files.iter().enumerate() {
+                let mut one = [false];
+                let selected = UInt64Array::from(vec![index as u64]);
+                ZonemapStatistics {
+                    files: std::slice::from_ref(file),
+                    selection: Some(&selected),
+                    ..stats
+                }
+                .preserve_errors(&mut one);
+                assert_eq!(keep[index], one[0]);
+                if one[0] {
+                    assert_eq!(file.id, zero_file);
+                }
+                counts[i * 2 + 1] += usize::from(one[0]);
+            }
+        }
+        counts
+    }
+    async fn sql(w: &crate::write::WriteTable) -> Result<usize, crate::domain::error::EngineError> {
+        let mut cursor = w
+            .query(QueryRequest::new(
+                "SELECT id FROM docs WHERE rank=999 AND variant_get(value,'$.rank','BIGINT')>0",
+            ))
+            .await?;
+        let mut rows = 0;
+        while let Some(b) = cursor.next().await? {
+            rows += b.num_rows();
+        }
+        Ok(rows)
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    cfg.compaction.enabled = false;
+    cfg.analytics_write.shred_max_fields = 4;
+    cfg.analytics_write.shred_min_percent = 1;
+    let db = crate::database::Database::initialize(
+        Arc::new(Memory::default()),
+        cfg.clone(),
+        "db".into(),
+    )
+    .await
+    .unwrap();
+    let spec:TableSpec=serde_json::from_value(serde_json::json!({"name":"docs","columns":{"id":{"type":"int64"},"rank":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk"})).unwrap();
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "docs".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
+    let w = db.writer(&id).unwrap();
+    let publish = async || {
+        w.await_indexed(w.watermarks().unwrap().committed())
+            .await
+            .unwrap();
+        w.request_checkpoint().unwrap().wait().await.unwrap();
+        w.publish_checkpoint().unwrap().wait().await.unwrap();
+        w.discard_local_checkpoint().await.unwrap();
+    };
+    let capture = async |visibility| {
+        w.capture(visibility)
+            .unwrap()
+            .resolve(&tokio::runtime::Handle::current(), &cfg.write, || false)
+            .await
+            .unwrap()
+    };
+    let mut zero_file = String::new();
+    for start in [0, 64] {
+        w.put(Put::new(variant_batch(
+            &(start..start + 64).collect::<Vec<_>>(),
+            &[1; 64],
+            &[r#"{"rank":123456789012,"other":"ok"}"#; 64],
+        )))
+        .await
+        .unwrap();
+        publish().await;
+        if start == 0 {
+            let seed = capture(Visibility::Indexed).await;
+            zero_file = seed
+                .view()
+                .directories()
+                .unwrap()
+                .files
+                .as_ref()
+                .unwrap()
+                .rows()
+                .unwrap()[0]
+                .id
+                .to_owned();
+        }
+    }
+    let masks = |snapshot: &crate::query::QuerySnapshot| masks(snapshot, &zero_file);
+    assert_eq!(masks(&capture(Visibility::Indexed).await), [0; 4]);
+    let change = async |id: i64, name: &str| {
+        w.update_paths(UpdatePaths {
+            keys: RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int64Array::from(vec![id])) as ArrayRef,
+            )])
+            .unwrap(),
+            field: "value".into(),
+            edits: vec![PathEdit::SetPath {
+                path: vec![name.into()],
+                values: Arc::new(StringArray::from(vec!["bad"])),
+            }],
+            timeout: None,
+        })
+        .await
+        .unwrap()
+    };
+    change(64, "other").await;
+    publish().await;
+    assert_eq!(masks(&capture(Visibility::Indexed).await), [0; 4]);
+    w.hold_index_builds();
+    let point = change(0, "rank").await.commit_point();
+    assert!(
+        w.capture(Visibility::RealTime)
+            .unwrap()
+            .increment()
+            .is_some()
+    );
+    let pending = capture(Visibility::RealTime).await;
+    assert!(pending.view().indexed_csn() > pending.view().checkpoint_csn());
+    let a = masks(&pending);
+    let x = sql(&w).await;
+    w.release_index_builds();
+    w.await_indexed(point).await.unwrap();
+    let b = masks(&capture(Visibility::Indexed).await);
+    let y = sql(&w).await;
+    publish().await;
+    let c = masks(&capture(Visibility::Indexed).await);
+    let z = sql(&w).await;
+    drop(pending);
+    db.close().await.unwrap();
+    assert_eq!([a, b, c], [[1, 1, 0, 0]; 3], "SQL {x:?} {y:?} {z:?}");
+    assert_eq!([x.unwrap(), y.unwrap(), z.unwrap()], [0; 3]);
+}

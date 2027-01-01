@@ -403,7 +403,9 @@ impl WriteTable {
                     .lock()
                     .map_err(|_| super::table_core::poisoned(&self.inner))?;
                 check_available(&self.inner, &gate)?;
-                self.inner.service.admission.check()?;
+                if !suffix_waited {
+                    self.inner.service.admission.check()?;
+                }
                 self.admit_backlog(&gate, prepared.bytes)?;
                 if let Some(retired) = reserve_suffix(&mut gate, prepared.remap)? {
                     retired

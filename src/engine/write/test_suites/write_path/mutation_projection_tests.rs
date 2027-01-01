@@ -761,6 +761,11 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
         w.await_indexed(result.commit_point()).await.unwrap();
     }
     assert!(w.read_view().unwrap().roots().has_no_winners());
+    let updated = {
+        let view = w.read_view().unwrap();
+        let updates = view.roots().updates();
+        updates.base_files().next().unwrap().0.to_owned()
+    };
     let base = || {
         let v = w.read_view().unwrap();
         v.directories()
@@ -770,9 +775,6 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
             .unwrap()
             .files()
             .unwrap()
-            .iter()
-            .map(|f| (f.data().clone(), f.deleted().clone()))
-            .collect::<Vec<_>>()
     };
     let directory = || {
         let view = w.read_view().unwrap();
@@ -790,7 +792,11 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
     };
     let locations = directory();
     assert_eq!(locations.len(), count as usize);
-    let before = base();
+    let mut before = base();
+    let index = before
+        .iter()
+        .position(|file| file.data().file_id() == updated)
+        .unwrap();
     let shredded = w.checkpoint_sample().shredded_data_files;
     for persisted in [false, true] {
         if persisted {
@@ -800,7 +806,27 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
             w.publish_checkpoint().unwrap().wait().await.unwrap();
             w.discard_local_checkpoint().await.unwrap();
             assert_eq!(locations, directory());
-            assert_eq!(before, base(), "Fixed update wrote a Base file");
+            let after = base();
+            assert_eq!(before.len(), after.len());
+            // Only the file losing its Bloom gets a new metadata descriptor.
+            let old = &mut before[index];
+            let live = after[index].data().metadata();
+            assert!(
+                old.data()
+                    .metadata()
+                    .key()
+                    .ends_with(&format!("/metadata-{updated}"))
+            );
+            assert!(live.key().ends_with(&format!("/metadata-live-{updated}")));
+            old.replace_metadata(live.clone());
+            for (expected, actual) in before.iter().zip(&after) {
+                assert_eq!(
+                    expected.data(),
+                    actual.data(),
+                    "Fixed update wrote a Base file"
+                );
+                assert_eq!(expected.deleted(), actual.deleted());
+            }
             assert_eq!(shredded, w.checkpoint_sample().shredded_data_files);
             assert!(
                 w.read_view()

@@ -58,13 +58,38 @@ struct Pending<P> {
     drop_receipt: Option<DropReceipt>,
     retired: Option<RetiredHistory>,
 }
+impl<P> Pending<P> {
+    fn unknown(&self) -> CatalogError {
+        CatalogError::OutcomeUnknown {
+            operation: self.receipt.operation_id.clone(),
+        }
+    }
+
+    fn changes_name(&self, name: &str) -> bool {
+        self.retired
+            .as_ref()
+            .is_some_and(|r| r.definition.name == name)
+            || self.receipt.created
+                && self
+                    .next
+                    .definitions
+                    .iter()
+                    .any(|d| d.identity() == &self.receipt.identity && d.name() == name)
+    }
+}
+
+enum Stop {
+    Fenced,
+    Installation(String),
+}
+
 struct Owner<O: MetadataObjects, L: TableLifecycle> {
     objects: Arc<O>,
     lifecycle: Arc<L>,
     limits: Limits,
     view: View,
     pending: Option<Pending<L::Prepared>>,
-    stopped: bool,
+    stopped: Option<Stop>,
 }
 impl Catalog {
     pub(crate) async fn start<O: MetadataObjects, L: TableLifecycle>(
@@ -115,7 +140,7 @@ impl Catalog {
             limits,
             view,
             pending: None,
-            stopped: false,
+            stopped: None,
         };
         tokio::spawn(async move {
             owner.run(receiver, done).await;
@@ -285,16 +310,12 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
                     let _ = reply.send(self.create(*spec, options).await);
                 }
                 Command::Open { name, reply } => {
-                    let _ = reply.send(if self.stopped {
+                    let _ = reply.send(if self.stopped.is_some() {
                         Err(CatalogError::Fenced)
-                    } else if self.pending.as_ref().is_some_and(|p| {
-                        p.retired
-                            .as_ref()
-                            .is_some_and(|r| r.definition.name == name)
-                    }) {
-                        Err(CatalogError::OutcomeUnknown {
-                            operation: self.pending.as_ref().unwrap().receipt.operation_id.clone(),
-                        })
+                    } else if let Some(pending) =
+                        self.pending.as_ref().filter(|p| p.changes_name(&name))
+                    {
+                        Err(pending.unknown())
                     } else {
                         self.view
                             .definitions
@@ -320,24 +341,40 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         done.send_replace(Some(report));
     }
 
+    fn create_receipt(&self, operation: &str, now: u64) -> Option<&DdlReceipt> {
+        self.view
+            .snapshot
+            .receipts
+            .iter()
+            .find(|r| r.operation_id == operation && r.expires_at_ms > now)
+    }
+
+    fn drop_receipt(&self, operation: &str, now: u64) -> Option<&DropReceipt> {
+        self.view
+            .snapshot
+            .drops
+            .iter()
+            .find(|r| r.operation_id == operation && r.expires_at_ms > now)
+    }
+
+    fn proposal(&self, generation: u64, now: u64) -> disk::Snapshot {
+        let mut snapshot = self.view.snapshot.clone();
+        snapshot.generation = generation;
+        snapshot.receipts.retain(|r| r.expires_at_ms > now);
+        snapshot.drops.retain(|r| r.expires_at_ms > now);
+        snapshot
+    }
+
     async fn create(
         &mut self,
         spec: TableSpec,
         options: CreateOptions,
     ) -> Result<DdlReceipt, CatalogError> {
-        if self.stopped {
+        if self.stopped.is_some() {
             return Err(CatalogError::Fenced);
         }
-        if self
-            .view
-            .snapshot
-            .drops
-            .iter()
-            .any(|r| r.operation_id == options.operation_id && r.expires_at_ms > now_ms())
-            || self.pending.as_ref().is_some_and(|p| {
-                p.drop_receipt.is_some() && p.receipt.operation_id == options.operation_id
-            })
-        {
+        let now = now_ms();
+        if self.drop_receipt(&options.operation_id, now).is_some() {
             return Err(CatalogError::Conflict("DDL ID belongs to DROP".into()));
         }
         let definition = Arc::new(
@@ -353,13 +390,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         let mut request = definition.fingerprint().to_vec();
         request.push(u8::from(options.if_not_exists));
         let hash = digest(&request);
-        if let Some(receipt) = self
-            .view
-            .snapshot
-            .receipts
-            .iter()
-            .find(|r| r.operation_id == options.operation_id && r.expires_at_ms > now_ms())
-        {
+        if let Some(receipt) = self.create_receipt(&options.operation_id, now) {
             return if receipt.request_digest == hash {
                 Ok(receipt.clone())
             } else {
@@ -370,14 +401,14 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         }
         if let Some(p) = &self.pending {
             if p.receipt.operation_id != options.operation_id {
-                return Err(CatalogError::OutcomeUnknown {
-                    operation: p.receipt.operation_id.clone(),
-                });
+                return Err(p.unknown());
             }
-            if p.receipt.request_digest != hash {
+            if p.drop_receipt.is_some() || p.receipt.request_digest != hash {
                 return Err(CatalogError::Conflict("pending DDL ID reused".into()));
             }
-            return self.resolve(options.operation_id).await;
+            let receipt = p.receipt.clone();
+            self.attempt(self.limits.deadline()).await?;
+            return Ok(receipt);
         }
         let existing = self
             .view
@@ -403,16 +434,14 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
             publication_id: publication.clone(),
             created: existing.is_none(),
             request_digest: hash,
-            expires_at_ms: now_ms()
+            expires_at_ms: now
                 .checked_add(
                     u64::try_from(self.limits.catalog.receipt_ttl.as_millis())
                         .map_err(|_| CatalogError::ResourceExhausted)?,
                 )
                 .ok_or(CatalogError::ResourceExhausted)?,
         };
-        let mut snapshot = self.view.snapshot.clone();
-        snapshot.generation = generation;
-        snapshot.receipts.retain(|r| r.expires_at_ms > now_ms());
+        let mut snapshot = self.proposal(generation, now);
         snapshot.receipts.push(receipt.clone());
         if existing.is_none() {
             snapshot.tables.push(definition.definition());
@@ -489,27 +518,16 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         name: String,
         options: DropOptions,
     ) -> Result<DropReceipt, CatalogError> {
-        if self.stopped {
+        if self.stopped.is_some() {
             return Err(CatalogError::Fenced);
         }
         let request = disk::encode(&("drop", &name, options.if_exists), 4096)?;
         let hash = digest(request.as_slice());
-        if self
-            .view
-            .snapshot
-            .receipts
-            .iter()
-            .any(|r| r.operation_id == options.operation_id && r.expires_at_ms > now_ms())
-        {
+        let now = now_ms();
+        if self.create_receipt(&options.operation_id, now).is_some() {
             return Err(CatalogError::Conflict("DDL ID belongs to CREATE".into()));
         }
-        if let Some(r) = self
-            .view
-            .snapshot
-            .drops
-            .iter()
-            .find(|r| r.operation_id == options.operation_id && r.expires_at_ms > now_ms())
-        {
+        if let Some(r) = self.drop_receipt(&options.operation_id, now) {
             return if r.request_digest == hash {
                 Ok(r.clone())
             } else {
@@ -518,14 +536,16 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         }
         if let Some(p) = &self.pending {
             if p.receipt.operation_id != options.operation_id {
-                return Err(CatalogError::OutcomeUnknown {
-                    operation: p.receipt.operation_id.clone(),
-                });
+                return Err(p.unknown());
             }
-            if p.drop_receipt.is_none() || p.receipt.request_digest != hash {
-                return Err(CatalogError::Conflict("DDL ID reused".into()));
-            }
-            return self.resolve_drop(options.operation_id).await;
+            let receipt = p
+                .drop_receipt
+                .as_ref()
+                .filter(|r| r.request_digest == hash)
+                .ok_or_else(|| CatalogError::Conflict("DDL ID reused".into()))?
+                .clone();
+            self.attempt(self.limits.deadline()).await?;
+            return Ok(receipt);
         }
         let definition = self
             .view
@@ -549,21 +569,17 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
             generation,
             publication_id: publication.clone(),
             request_digest: hash,
-            expires_at_ms: now_ms()
-                .saturating_add(self.limits.catalog.receipt_ttl.as_millis() as u64),
+            expires_at_ms: now.saturating_add(self.limits.catalog.receipt_ttl.as_millis() as u64),
         };
         let retired = definition.as_ref().map(|d| RetiredHistory {
             definition: d.definition(),
-            retire_after_ms: now_ms()
+            retire_after_ms: now
                 .saturating_add(self.limits.catalog.drop_retention.as_millis() as u64),
             operation: options.operation_id.clone(),
             publication: publication.clone(),
         });
-        let mut snapshot = self.view.snapshot.clone();
-        snapshot.generation = generation;
+        let mut snapshot = self.proposal(generation, now);
         snapshot.tables.retain(|d| d.name != name);
-        snapshot.drops.retain(|r| r.expires_at_ms > now_ms());
-        snapshot.receipts.retain(|r| r.expires_at_ms > now_ms());
         snapshot.drops.push(receipt.clone());
         if let Some(retired) = &retired {
             snapshot.retired.push(retired.clone());
@@ -641,28 +657,52 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         Ok(receipt)
     }
 
+    fn unresolved(&self, operation: &str) -> Result<&Pending<L::Prepared>, CatalogError> {
+        match &self.stopped {
+            Some(Stop::Fenced) => return Err(CatalogError::Fenced),
+            Some(Stop::Installation(reason)) => {
+                return Err(CatalogError::RecoveryRequired(reason.clone()));
+            }
+            None => {}
+        }
+        let pending = self.pending.as_ref().ok_or(CatalogError::NotFound)?;
+        if pending.receipt.operation_id != operation {
+            return Err(pending.unknown());
+        }
+        Ok(pending)
+    }
+
     async fn resolve_drop(&mut self, operation: String) -> Result<DropReceipt, CatalogError> {
-        if let Some(r) = self
-            .view
-            .snapshot
-            .drops
-            .iter()
-            .find(|r| r.operation_id == operation && r.expires_at_ms > now_ms())
-        {
-            return Ok(r.clone());
+        let now = now_ms();
+        if let Some(receipt) = self.drop_receipt(&operation, now) {
+            return Ok(receipt.clone());
+        }
+        if self.create_receipt(&operation, now).is_some() {
+            return Err(CatalogError::Conflict("use resolve_ddl for CREATE".into()));
         }
         let receipt = self
-            .pending
-            .as_ref()
-            .and_then(|p| p.drop_receipt.as_ref())
-            .filter(|r| r.operation_id == operation)
-            .cloned()
-            .ok_or(CatalogError::NotFound)?;
-        if self.stopped {
-            return Err(CatalogError::Fenced);
+            .unresolved(&operation)?
+            .drop_receipt
+            .clone()
+            .ok_or_else(|| CatalogError::Conflict("use resolve_ddl for CREATE".into()))?;
+        self.attempt(self.limits.deadline()).await?;
+        Ok(receipt)
+    }
+
+    async fn resolve(&mut self, operation: String) -> Result<DdlReceipt, CatalogError> {
+        let now = now_ms();
+        if let Some(receipt) = self.create_receipt(&operation, now) {
+            return Ok(receipt.clone());
         }
-        let deadline = self.limits.deadline();
-        self.attempt(deadline).await?;
+        if self.drop_receipt(&operation, now).is_some() {
+            return Err(CatalogError::Conflict("use resolve_drop for DROP".into()));
+        }
+        let pending = self.unresolved(&operation)?;
+        if pending.drop_receipt.is_some() {
+            return Err(CatalogError::Conflict("use resolve_drop for DROP".into()));
+        }
+        let receipt = pending.receipt.clone();
+        self.attempt(self.limits.deadline()).await?;
         Ok(receipt)
     }
 
@@ -685,14 +725,16 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
                 )
                 .await
         {
-            self.stopped = true;
-            return Err(CatalogError::RecoveryRequired(error.to_string()));
+            let reason = error.to_string();
+            self.stopped = Some(Stop::Installation(reason.clone()));
+            return Err(CatalogError::RecoveryRequired(reason));
         }
         if let Some(retired) = pending.retired.clone()
             && let Err(error) = self.lifecycle.commit_drop(retired).await
         {
-            self.stopped = true;
-            return Err(CatalogError::RecoveryRequired(error.to_string()));
+            let reason = error.to_string();
+            self.stopped = Some(Stop::Installation(reason.clone()));
+            return Err(CatalogError::RecoveryRequired(reason));
         }
         if let Some(mut pending) = self.pending.take() {
             pending.next.version = version;
@@ -701,7 +743,38 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
         Ok(())
     }
 
+    // Only the original authority permits another conditional PUT. A foreign
+    // version fences this owner without establishing the original outcome.
+    async fn confirm(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<ObjectVersion>, CatalogError> {
+        let pending = self.pending.as_ref().expect("pending publication");
+        let object = disk::read(
+            self.objects.as_ref(),
+            ReadTarget::Latest(disk::key(CURRENT)?),
+            CURRENT_POINTER_BYTES,
+            &self.limits,
+            deadline,
+        )
+        .await
+        .map_err(|_| pending.unknown())?;
+        if object.bytes.as_slice() == pending.bytes.as_slice() {
+            return Ok(Some(object.identity.version));
+        }
+        if object.identity.version != pending.condition {
+            self.stopped = Some(Stop::Fenced);
+            return Err(pending.unknown());
+        }
+        Ok(None)
+    }
+
     async fn attempt(&mut self, deadline: tokio::time::Instant) -> Result<(), CatalogError> {
+        if self.pending.as_ref().is_some_and(|p| p.uncertain)
+            && let Some(version) = self.confirm(deadline).await?
+        {
+            return self.install(version).await;
+        }
         for _ in 0..self.limits.objects.resolution_attempts {
             let pending = self
                 .pending
@@ -729,7 +802,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
                 }
                 Err(error) if !uncertain => {
                     if matches!(error, ObjectError::PreconditionFailed) {
-                        self.stopped = true;
+                        self.stopped = Some(Stop::Fenced);
                     }
                     if let Some(pending) = self.pending.take() {
                         if let Some(token) = &pending.prepared {
@@ -739,7 +812,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
                         }
                         if let Some(drop) = &pending.drop_receipt
                             && let Some(identity) = &drop.identity
-                            && !self.stopped
+                            && self.stopped.is_none()
                         {
                             self.lifecycle
                                 .abort_drop(identity.clone(), drop.operation_id.clone())
@@ -750,92 +823,15 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
                 }
                 Err(_) => {} // A retry rejection never rejects the original uncertain write.
             }
-            let pending = self
-                .pending
-                .as_ref()
-                .ok_or_else(|| CatalogError::Corruption("lost proposal".into()))?;
-            if let Ok(object) = disk::read(
-                self.objects.as_ref(),
-                ReadTarget::Latest(disk::key(CURRENT)?),
-                CURRENT_POINTER_BYTES,
-                &self.limits,
-                deadline,
-            )
-            .await
-            {
-                if object.bytes.as_slice() == pending.bytes.as_slice() {
-                    return self.install(object.identity.version).await;
-                }
-                // Old authority is not proof of failure. Any other authority
-                // requires fenced startup; retain the original proposal.
-                if object.identity.version != pending.condition {
-                    break;
-                }
+            if let Some(version) = self.confirm(deadline).await? {
+                return self.install(version).await;
             }
         }
-        Err(CatalogError::OutcomeUnknown {
-            operation: self
-                .pending
-                .as_ref()
-                .map(|p| p.receipt.operation_id.clone())
-                .unwrap_or_default(),
-        })
-    }
-
-    async fn resolve(&mut self, operation: String) -> Result<DdlReceipt, CatalogError> {
-        if self
+        Err(self
             .pending
             .as_ref()
-            .is_some_and(|p| p.drop_receipt.is_some() && p.receipt.operation_id == operation)
-            || self
-                .view
-                .snapshot
-                .drops
-                .iter()
-                .any(|r| r.operation_id == operation)
-        {
-            return Err(CatalogError::Conflict("use resolve_drop for DROP".into()));
-        }
-        if let Some(receipt) = self
-            .view
-            .snapshot
-            .receipts
-            .iter()
-            .find(|r| r.operation_id == operation && r.expires_at_ms > now_ms())
-        {
-            return Ok(receipt.clone());
-        }
-        if self.stopped {
-            return Err(CatalogError::RecoveryRequired(
-                "catalog owner stopped".into(),
-            ));
-        }
-        if let Some(pending) = &self.pending {
-            if pending.receipt.operation_id != operation {
-                return Err(CatalogError::OutcomeUnknown {
-                    operation: pending.receipt.operation_id.clone(),
-                });
-            }
-            let receipt = pending.receipt.clone();
-            let deadline = self.limits.deadline();
-            // Re-read before retrying, keeping the original identity and condition.
-            if let Ok(object) = disk::read(
-                self.objects.as_ref(),
-                ReadTarget::Latest(disk::key(CURRENT)?),
-                CURRENT_POINTER_BYTES,
-                &self.limits,
-                deadline,
-            )
-            .await
-                && object.bytes.as_slice() == pending.bytes.as_slice()
-            {
-                self.install(object.identity.version).await?;
-                return Ok(receipt);
-            }
-            self.attempt(deadline).await?;
-            return Ok(receipt);
-        }
-        Err(CatalogError::NotFound)
+            .expect("pending publication")
+            .unknown())
     }
 }
 fn rejected(receipt: &DdlReceipt) -> RejectedDdl {

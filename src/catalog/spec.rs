@@ -156,11 +156,15 @@ impl TableSpec {
         identity: TableHistory,
         limits: &SchemaLimits,
     ) -> Result<TableDef, SchemaError> {
-        let analytics = self.analytics.clone().unwrap_or(AnalyticsSpec {
+        let analytics = self.analytics.get_or_insert_with(|| AnalyticsSpec {
             layout: super::PhysicalLayoutSpec::default(),
             limits: crate::common::config::AnalyticsFormatLimits::correctness_profile(),
         });
-        self.analytics = Some(analytics.clone());
+        if let Some(paths) = &mut analytics.layout.cluster_by {
+            for path in paths {
+                path.make_ascii_lowercase();
+            }
+        }
         let mut effective = limits.clone();
         {
             effective.max_key_bytes = effective
@@ -293,6 +297,9 @@ impl TableSpec {
             },
             limits,
         )?;
+        let analytics = self
+            .analytics
+            .expect("effective analytics set before fingerprint");
         let layout = analytics.layout.compile(&table)?;
         crate::format::HistoryFormat::bind_table(table, layout, analytics.limits)
     }

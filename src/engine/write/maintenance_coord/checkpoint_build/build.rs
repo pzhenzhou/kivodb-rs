@@ -46,6 +46,12 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     operation: "analytics compaction readers",
                 })?;
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+                #[cfg(test)]
+                table.service.executors.probe.physical.wait().await;
+                let store = table.service.store.clone();
+                directory
+                    .blocking(move |d| d.create(store.database_id()).map_err(crate::checkpoint::io))
+                    .await?;
                 let settings = table.service.config.compaction.clone();
                 let snapshot = view
                     .directories()
@@ -265,6 +271,9 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     .as_ref()
                     .ok_or(BuildExit::Failed(EngineError::Closed))
                     .and_then(|table| {
+                        directory
+                            .create(table.service.store.database_id())
+                            .map_err(crate::checkpoint::io)?;
                         let endpoint = {
                             let _timer = crate::common::metrics::ElapsedMicros::start(
                                 &table.checkpoint_timings.cut_endpoint_us,

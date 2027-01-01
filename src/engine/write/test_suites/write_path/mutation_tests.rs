@@ -12,7 +12,11 @@ use crate::api::{
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::database::Database;
 
-fn cols(ids: &[i64], rank: Option<&[i64]>, values: Option<&[Option<&str>]>) -> RecordBatch {
+pub(super) fn cols(
+    ids: &[i64],
+    rank: Option<&[i64]>,
+    values: Option<&[Option<&str>]>,
+) -> RecordBatch {
     let mut columns: Vec<(&str, ArrayRef)> = vec![
         ("tenant", Arc::new(Int64Array::from(vec![1; ids.len()]))),
         ("id", Arc::new(Int64Array::from(ids.to_vec()))),
@@ -25,7 +29,7 @@ fn cols(ids: &[i64], rank: Option<&[i64]>, values: Option<&[Option<&str>]>) -> R
     }
     RecordBatch::try_from_iter(columns).unwrap()
 }
-async fn checkpoint(w: &WriteTable) {
+pub(super) async fn checkpoint(w: &WriteTable) {
     w.await_indexed(w.watermarks().unwrap().committed())
         .await
         .unwrap();
@@ -56,7 +60,7 @@ async fn rows(w: &WriteTable, predicate: &str) -> Vec<(i64, i64, Option<String>)
     }
     rows
 }
-async fn events<O: crate::object_store::MetadataObjects>(
+pub(super) async fn events<O: crate::object_store::MetadataObjects>(
     db: &Database<O>,
 ) -> crate::common::identity::TableHistory {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({
@@ -577,6 +581,105 @@ async fn independent_assignment_repairs_membership_and_recaptures_trimmed_interv
 
 #[path = "mutation_projection_tests.rs"]
 mod projection;
+
+#[tokio::test]
+async fn absent_assignments_check_every_key_contribution() {
+    use crate::api::EngineError;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::initialize(Arc::new(Memory::default()), configured(&dir), "db".into())
+        .await
+        .unwrap();
+    let mut failures = Vec::new();
+    for (name, fields, sort, overhead) in [
+        ("secondary", vec!["tag"], "pk", 4),
+        ("clustered", vec!["tag"], "by_tag", 4),
+        ("composite", vec!["tag", "rank", "sibling"], "pk", 16),
+    ] {
+        let spec = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "columns": {
+                "id": {"type": "int64"}, "tag": {"type": "utf8"},
+                "rank": {"type": "int64"}, "sibling": {"type": "utf8"}
+            },
+            "keys": {"pk": ["id"], "by_tag": fields},
+            "primary_key": "pk", "sort_key": sort, "value": {"nullable": true}
+        }))
+        .unwrap();
+        let receipt = db
+            .catalog()
+            .create_table(
+                spec,
+                CreateOptions {
+                    operation_id: name.into(),
+                    if_not_exists: false,
+                },
+            )
+            .await
+            .unwrap();
+        let w = db.writer(&receipt.identity).unwrap();
+        let put = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("tag", Arc::new(StringArray::from(vec!["old"]))),
+            ("rank", Arc::new(Int64Array::from(vec![9]))),
+            ("sibling", Arc::new(StringArray::from(vec!["s"]))),
+            ("value", Arc::new(arrow_array::NullArray::new(1))),
+        ])
+        .unwrap();
+        w.put(Put::new(put)).await.unwrap();
+        let max = w.inner.definition.limits().max_key_bytes;
+        let oversized = "x".repeat(max + 128);
+        let boundary = "x".repeat(max - overhead);
+        let escaped = format!("{}\0", &boundary[1..]);
+        let patch = |ids: Vec<i64>, tags: Vec<&str>| {
+            Update::new(
+                RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+                    ("tag", Arc::new(StringArray::from(tags))),
+                ])
+                .unwrap(),
+            )
+        };
+        for (case, request) in [
+            ("absent", patch(vec![2], vec![&oversized])),
+            ("mixed", patch(vec![1, 2], vec!["new", &oversized])),
+            ("duplicate", patch(vec![2, 2], vec![&oversized, "ok"])),
+            ("escaped", patch(vec![2], vec![&escaped])),
+        ] {
+            let before = w.watermarks().unwrap().committed();
+            let syncs = w.write_totals().wal_sync_calls;
+            let result = w.update(request).await;
+            if !matches!(
+                result,
+                Err(EngineError::ResourceExhausted {
+                    resource: "encoded key bytes"
+                })
+            ) {
+                failures.push((name, case, result.map(|r| r.original.affected_rows)));
+            } else {
+                assert_eq!(w.watermarks().unwrap().committed(), before);
+                assert_eq!(w.write_totals().wal_sync_calls, syncs);
+            }
+        }
+        assert_eq!(
+            w.update(patch(vec![2], vec![&boundary]))
+                .await
+                .unwrap()
+                .original
+                .affected_rows,
+            0
+        );
+        if name == "composite" {
+            assert!(matches!(
+                w.update(patch(vec![1], vec![&boundary])).await,
+                Err(EngineError::ResourceExhausted {
+                    resource: "encoded key bytes"
+                })
+            ));
+        }
+    }
+    db.close().await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+}
 
 #[path = "group_commit/tests.rs"]
 mod group_commit_tests;

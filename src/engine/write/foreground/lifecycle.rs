@@ -51,6 +51,7 @@ impl ServiceLifecycle for WriteTable {
         self.inner.service.checkpoint_lane.stop(&self.inner);
         if !self.inner.closing.swap(true, Ordering::AcqRel) {
             let table = self.inner.clone();
+            let registry = self.tables.clone();
             table.service.executors.write.clone().spawn(async move {
                 loop {
                     let wait = table.drained.notified();
@@ -171,6 +172,7 @@ impl ServiceLifecycle for WriteTable {
                     },
                     ..CloseReport::default()
                 };
+                registry.unregister(&table);
                 table.close_done.send_replace(Some(report));
             });
         }
@@ -216,23 +218,30 @@ impl WriteTable {
         Ok(())
     }
 
-    pub(crate) fn abort_drop(&self, operation: &str) {
-        let mut g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn abort_drop(&self, operation: &str) -> Result<(), EngineError> {
+        let mut resources = self.inner.service.resources.lock();
+        let mut g = match self.inner.gate.lock() {
+            Ok(gate) => gate,
+            Err(error) => {
+                drop(error);
+                drop(resources);
+                return Err(super::table_core::poisoned(&self.inner));
+            }
+        };
         let restored = !g.closed && !g.dropped && g.drop_pending.as_deref() == Some(operation);
         if restored {
+            resources.register_write_table(self.identity().clone());
             g.drop_pending = None;
         }
         drop(g);
+        drop(resources);
         if restored {
-            self.inner
-                .service
-                .resources
-                .register_write_table(self.identity().clone());
             if let Ok(mut m) = self.inner.maintenance.lock() {
                 m.resume_interrupted();
             }
             self.inner.service.maintenance_lane.request(&self.inner);
         }
+        Ok(())
     }
 
     pub(crate) fn commit_drop(&self) {

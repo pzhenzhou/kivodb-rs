@@ -1,5 +1,4 @@
-//! Active table registry owned by `WriteService` for cross-table urgent checkpoint
-//! requests outside ledger and table locks.
+//! Discover writers for shutdown and urgent checkpoints outside ledger and table locks.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -7,7 +6,7 @@ use super::table_core::{ServiceCore, Table};
 use crate::common::identity::TableHistory;
 use crate::resources::write_credit::Borrower;
 
-/// Weak registry of active tables owned by `WriteService` (`LockRank::TableLeaf`).
+/// Weak registry of writers awaiting drain, owned by `WriteService` (`LockRank::TableLeaf`).
 #[derive(Default)]
 pub(in crate::write) struct TableRegistry {
     #[cfg(test)]
@@ -37,6 +36,13 @@ impl TableRegistry {
         }
     }
 
+    pub(super) fn snapshot(&self) -> Vec<Arc<Table>> {
+        let Some(tables) = self.lock() else {
+            return Vec::new();
+        };
+        tables.values().filter_map(Weak::upgrade).collect()
+    }
+
     pub(in crate::write) fn register(&self, identity: TableHistory, table: &Arc<Table>) {
         let Some(mut tables) = self.lock() else {
             return;
@@ -45,9 +51,15 @@ impl TableRegistry {
         tables.insert(identity, Arc::downgrade(table));
     }
 
-    pub(in crate::write) fn unregister(&self, identity: &TableHistory) {
+    pub(super) fn unregister(&self, table: &Arc<Table>) {
         if let Some(mut tables) = self.lock() {
-            tables.remove(identity);
+            let id = table.definition.identity();
+            if tables
+                .get(id)
+                .is_some_and(|current| current.as_ptr() == Arc::as_ptr(table))
+            {
+                tables.remove(id);
+            }
         }
     }
 

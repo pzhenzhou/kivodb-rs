@@ -115,6 +115,10 @@ pub(crate) struct Transaction<'a> {
     state: MutexGuard<'a, State>,
 }
 impl Transaction<'_> {
+    pub(crate) fn register_write_table(&mut self, identity: TableHistory) {
+        self.state.write_credit.register_table(identity);
+    }
+
     pub fn available(&self, claim: &Claim) -> u64 {
         claim
             .limit
@@ -282,7 +286,7 @@ impl Ledger {
     }
 
     pub(crate) fn register_write_table(&self, identity: TableHistory) {
-        self.lock().state.write_credit.register_table(identity);
+        self.lock().register_write_table(identity);
     }
 
     pub(crate) fn unregister_write_table(&self, identity: &TableHistory, reason: EngineError) {
@@ -341,24 +345,30 @@ impl Ledger {
                 )));
             }
         }
-        if let Some((history, credit_bytes)) = write_credit::credit_bytes_for_claims(&claims)
-            && credit_bytes > 0
-            && let Err((available, limit)) =
-                transaction
-                    .state
-                    .write_credit
-                    .try_charge(&history, credit_bytes, true)
-        {
-            return Err(EngineError::ReservationRejected(Arc::new(
-                ResourceRejection {
-                    dimension: "write credit",
-                    history: Some(history),
-                    required: credit_bytes,
-                    available,
-                    limit,
-                    phase,
-                },
-            )));
+        if let Some((history, required)) = write_credit::credit_bytes_for_claims(&claims) {
+            match transaction.try_admission(
+                &history,
+                &claims,
+                required,
+                phase,
+                tokio::time::Instant::now(),
+            )? {
+                write_credit::Immediate::Granted => {
+                    return Ok(Lease::from_reserved(self.clone(), claims));
+                }
+                write_credit::Immediate::Blocked { table_limit } => {
+                    return Err(EngineError::ReservationRejected(Arc::new(
+                        ResourceRejection {
+                            dimension: "write credit",
+                            available: transaction.available_write_credit(&history),
+                            history: Some(history),
+                            required,
+                            limit: table_limit,
+                            phase,
+                        },
+                    )));
+                }
+            }
         }
         for claim in &claims {
             *transaction
@@ -526,79 +536,109 @@ impl Lease {
         }
     }
 
+    fn poisoned_claims() -> EngineError {
+        EngineError::ComponentFailed {
+            component: "reservation ledger",
+            reason: "lease claims poisoned".into(),
+        }
+    }
+
     pub fn resize(
         &mut self,
         dimension: &'static str,
         amount: u64,
         phase: &'static str,
     ) -> Result<(), EngineError> {
-        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
-        let mut transaction = self.ledger.lock();
-        let state = &mut *transaction.state;
-        let mut credit_growth: Option<(TableHistory, u64)> = None;
-        for claim in mine.iter().filter(|c| c.key.dimension == dimension) {
-            let used = state.charges.get(&claim.key).copied().unwrap_or(0);
-            let available = claim.limit.saturating_sub(used - claim.amount);
-            if amount > available {
-                return Err(EngineError::ReservationRejected(Arc::new(
-                    ResourceRejection {
-                        dimension,
-                        history: claim.key.history.clone(),
-                        required: amount,
-                        available,
-                        limit: claim.limit,
-                        phase,
-                    },
-                )));
-            }
-            if amount > claim.amount
-                && write_credit::is_write_credit_key(&claim.key)
-                && let Some(history) = &claim.key.history
-            {
-                let delta = amount - claim.amount;
-                credit_growth = Some((
-                    history.clone(),
-                    credit_growth.map_or(delta, |(_, prev)| prev.saturating_add(delta)),
-                ));
+        let mine = self
+            .claims
+            .get_mut()
+            .map_err(|_| Lease::poisoned_claims())?;
+        let mut tx = self.ledger.lock();
+        let targets = [(dimension, amount)];
+        if let Some(short) = tx.reserve_resize(mine, &targets, phase)? {
+            return Err(EngineError::ReservationRejected(Arc::new(short)));
+        }
+        tx.apply_resize(mine, &targets);
+        Ok(())
+    }
+}
+
+impl Transaction<'_> {
+    /// Validate all dimensions before charging the net retained change.
+    /// Only a credit shortfall can be deferred by the write owner.
+    fn reserve_resize(
+        &mut self,
+        mine: &[Claim],
+        targets: &[(&'static str, u64)],
+        phase: &'static str,
+    ) -> Result<Option<ResourceRejection>, EngineError> {
+        let mut history = None;
+        let mut before = 0;
+        let mut after = 0;
+        for &(dimension, amount) in targets {
+            for claim in mine.iter().filter(|c| c.key.dimension == dimension) {
+                let used = self.get(&claim.key).copied().unwrap_or(0);
+                let available = claim.limit.saturating_sub(used - claim.amount);
+                if amount > available {
+                    return Err(EngineError::ReservationRejected(Arc::new(
+                        ResourceRejection {
+                            dimension,
+                            history: claim.key.history.clone(),
+                            required: amount,
+                            available,
+                            limit: claim.limit,
+                            phase,
+                        },
+                    )));
+                }
+                if write_credit::is_write_credit_key(&claim.key) {
+                    history = claim.key.history.as_ref();
+                    before += claim.amount;
+                    after += amount;
+                }
             }
         }
-        if let Some((history, delta)) = credit_growth
-            && let Err((available, limit)) = state.write_credit.try_charge(&history, delta, true)
-        {
-            return Err(EngineError::ReservationRejected(Arc::new(
-                ResourceRejection {
+        if let Some(id) = history {
+            if after < before {
+                self.state.write_credit.release_bytes(id, before - after);
+            } else if after > before
+                && let Err((available, limit)) =
+                    self.state.write_credit.try_charge(id, after - before)
+            {
+                return Ok(Some(ResourceRejection {
                     dimension: "write credit",
-                    history: Some(history),
-                    required: delta,
+                    history: Some(id.clone()),
+                    required: after - before,
                     available,
                     limit,
                     phase,
-                },
-            )));
+                }));
+            }
         }
-        let mut released_table: Option<TableHistory> = None;
+        Ok(None)
+    }
+
+    fn apply_resize(&mut self, mine: &mut [Claim], targets: &[(&'static str, u64)]) {
+        let state = &mut *self.state;
+        let mut released_table = None;
         let mut any_write_released = false;
         let mut any_upload_released = false;
-        for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
-            let old = claim.amount;
+        for claim in mine {
+            let dimension = claim.key.dimension;
+            let Some(&(_, amount)) = targets.iter().find(|(d, _)| *d == dimension) else {
+                continue;
+            };
             let used = state.charges.entry(claim.key.clone()).or_default();
-            *used = *used - old + amount;
+            *used = *used - claim.amount + amount;
             if *used == 0 {
                 state.charges.remove(&claim.key);
             }
-            if amount < old {
-                let delta = old - amount;
-                if write_credit::is_write_credit_key(&claim.key)
-                    && let Some(history) = &claim.key.history
-                {
-                    state.write_credit.release_bytes(history, delta);
-                    released_table = Some(history.clone());
-                    any_write_released = true;
-                } else if is_write_dimension(claim.key.dimension) {
-                    any_write_released = true;
-                } else if matches!(claim.key.dimension, upload::BYTES | upload::METADATA) {
-                    any_upload_released = true;
+            if amount < claim.amount {
+                if write_credit::is_write_credit_key(&claim.key) {
+                    released_table = claim.key.history.as_ref();
                 }
+                any_write_released |= is_write_dimension(dimension);
+                any_upload_released |= matches!(dimension, upload::BYTES | upload::METADATA);
             }
             claim.amount = amount;
         }
@@ -608,11 +648,10 @@ impl Lease {
         if any_write_released {
             state.write_credit.wake_waiters(
                 &mut state.charges,
-                released_table.as_ref(),
+                released_table,
                 tokio::time::Instant::now(),
             );
         }
-        Ok(())
     }
 }
 impl Drop for Lease {

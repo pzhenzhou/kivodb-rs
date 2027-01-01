@@ -680,6 +680,13 @@ impl Physical {
         Ok(file)
     }
 
+    pub(super) fn removed_blooms(&self, index: usize) -> Option<&std::collections::BTreeSet<u64>> {
+        self.patches
+            .get(&index)
+            .map(remap::Patches::removed)
+            .filter(|keys| !keys.is_empty())
+    }
+
     pub(super) fn apply(&self, index: usize, entry: &mut crate::format::zonemap::Entry) {
         if let Some(p) = self.patches.get(&index) {
             p.apply(entry)

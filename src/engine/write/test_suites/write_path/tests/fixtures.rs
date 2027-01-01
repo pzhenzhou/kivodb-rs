@@ -37,6 +37,7 @@ pub(in crate::write) struct Hooks {
     pub(in crate::write) pause_ingest: AtomicBool,
     pub(in crate::write) ingest_entered: AtomicBool,
     pub(super) resume: Notify,
+    pub(in crate::write) mutation_credit: Mutex<Option<[u64; 4]>>,
     /// Counts for the most recent synchronous head materialization.
     pub(in crate::write) mutation_work: Mutex<Option<MutationWork>>,
     pub(in crate::write) pause_mutation_lookup: AtomicBool,

@@ -14,7 +14,7 @@ use crate::object_store::ObjectIdentity;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
-fn node_key(object: &ObjectIdentity) -> Result<Vec<u8>, EngineError> {
+pub(super) fn node_key(object: &ObjectIdentity) -> Result<Vec<u8>, EngineError> {
     GraphRecord {
         object: object.clone(),
         value: GraphValue::Node(Node {

@@ -176,6 +176,8 @@ impl QueryService {
                         charge.try_grow(retained).map_err(from_datafusion)?;
                         let mut positions = vec![None; count];
                         let mut batches = Vec::new();
+                        #[cfg(test)]
+                        service.probe.mutation.wait().await;
                         let context = service.context(
                             &registration,
                             &snapshot,

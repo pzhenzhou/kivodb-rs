@@ -1027,3 +1027,66 @@ pub(crate) async fn clear_verified(service: &QueryService) {
 mod lease_tests;
 
 pub(crate) use lease_tests::{occupy_verified, reload_displaced};
+
+#[tokio::test]
+async fn flight_re_elects_after_query_local_failure() {
+    let object = object(&[1]);
+    let mut broken = Vec::new();
+    for key in [
+        CacheKey::Footer { object: &object },
+        CacheKey::Bloom { object: &object },
+        CacheKey::Segment {
+            object: &object,
+            segment: SegmentId::from(0_u32),
+        },
+    ] {
+        let key = key.stored();
+        for cancel in [false, true] {
+            let flights = super::flight::Flights::default();
+            let owner = tests::registration();
+            let follower = tests::registration();
+            let hold = Semaphore::new(0);
+            let calls = AtomicUsize::new(0);
+            let mut first = Box::pin(flights.read(key, &owner, || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                hold.acquire().await.unwrap().forget();
+                if cancel {
+                    return Err(EngineError::Cancelled);
+                }
+                MemoryConsumer::new("owner")
+                    .register(owner.memory())
+                    .try_grow(2 << 20)
+                    .map_err(error::from_datafusion)?;
+                Ok(0)
+            }));
+            assert!(poll!(&mut first).is_pending());
+            let mut next = Box::pin(flights.read(key, &follower, || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                MemoryConsumer::new("follower")
+                    .register(follower.memory())
+                    .try_grow(64)
+                    .map_err(error::from_datafusion)?;
+                Ok(1)
+            }));
+            assert!(poll!(&mut next).is_pending());
+            flights.waiter_entered.notified().await;
+            hold.add_permits(1);
+            assert!(matches!(
+                (cancel, first.await),
+                (true, Err(EngineError::Cancelled))
+                    | (
+                        false,
+                        Err(EngineError::ResourceExhausted {
+                            resource: "query memory"
+                        })
+                    )
+            ));
+            let result = next.await;
+            let count = calls.load(Ordering::Relaxed);
+            if !matches!(result, Ok(1)) || count != 2 {
+                broken.push((cancel, result, count));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{broken:?}");
+}

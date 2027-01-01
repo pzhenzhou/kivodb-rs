@@ -8,6 +8,7 @@ use arrow_array::RecordBatch;
 use tokio::sync::mpsc;
 
 use super::input;
+use super::mutation::Deferred;
 use super::runs::RunStore;
 use super::table_core::{
     Accepted, Prepared, PutCommitSample, Table, Work, WriteSample, mark_service_failed,
@@ -349,31 +350,34 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
     let mut deferred = None;
     loop {
         if pending.is_empty() {
-            let work = match deferred.take() {
-                Some(work) => work,
-                None => match receiver.recv().await {
-                    Some(work) => work,
-                    None => break,
-                },
-            };
-            #[cfg(test)]
-            table.hooks.group.before_head().await;
-            match work {
-                Work::Put(p) => pending.push_back(*p),
-                Work::Mutation(prefetched) => {
-                    let accepted = prefetched.accepted.clone();
-                    if table.service.health.is_failed() {
-                        accepted.fail("worker::run", failed());
-                        continue;
+            let head = match deferred.take() {
+                Some(head) => Some(head),
+                None => {
+                    let Some(work) = receiver.recv().await else {
+                        break;
+                    };
+                    #[cfg(test)]
+                    table.hooks.group.before_head().await;
+                    match work {
+                        Work::Put(p) => {
+                            pending.push_back(*p);
+                            None
+                        }
+                        Work::Mutation(p) => Some(Deferred::Lookup(p)),
                     }
-                    match super::mutation::finish(*prefetched).await {
-                        Ok(p) => {
-                            pending.push_back(p);
-                        }
-                        Err(e) => {
-                            accepted.fail("worker::run -> mutation::finish", e);
-                            continue;
-                        }
+                }
+            };
+            if let Some(head) = head {
+                let accepted = head.accepted().clone();
+                if table.service.health.is_failed() {
+                    accepted.fail("worker::run", failed());
+                    continue;
+                }
+                match super::mutation::finish(head).await {
+                    Ok(p) => pending.push_back(p),
+                    Err(e) => {
+                        accepted.fail("worker::run -> mutation::finish", e);
+                        continue;
                     }
                 }
             }
@@ -422,7 +426,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                     });
                     if conflict {
                         prefetched.timing.record_checks(started.elapsed());
-                        deferred = Some(Work::Mutation(prefetched));
+                        deferred = Some(Deferred::Lookup(prefetched));
                         break;
                     }
                     let accepted = prefetched.accepted.clone();
@@ -431,8 +435,8 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         .fold(0usize, |n, p| n.saturating_add(p.member_cells));
                     match super::mutation::try_finish(prefetched, started, earlier) {
                         Ok(ControlFlow::Continue(prepared)) => pending.push_back(prepared),
-                        Ok(ControlFlow::Break(prefetched)) => {
-                            deferred = Some(Work::Mutation(prefetched));
+                        Ok(ControlFlow::Break(head)) => {
+                            deferred = Some(head);
                             break;
                         }
                         Err(error) => accepted.fail("worker::run -> mutation::try_finish", error),

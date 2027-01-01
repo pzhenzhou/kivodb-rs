@@ -70,6 +70,8 @@ pub struct EngineLifecycle<O: MetadataObjects> {
     objects: RuntimeObjects<O>,
     wal: Arc<WalStore>,
     limits: Limits,
+    #[cfg(test)]
+    probe: Arc<crate::runtime::probe::Probe>,
     writers: Arc<WriteService>,
     slots: Arc<Semaphore>,
     tables: Arc<Mutex<HashMap<TableHistory, Arc<TableRuntime>>>>,
@@ -102,12 +104,16 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             source: Arc::new(ObjectRangeSource::new(objects.read.clone())),
             retry_quota: objects.retry_quota.clone(),
         };
+        #[cfg(test)]
+        let probe = executors.probe.clone();
         let writers =
             WriteService::with_executors(wal.clone(), config, operation_ids, executors, queries)
                 .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
         let tables = Arc::new(Mutex::new(HashMap::new()));
         let retirement = retirement::Owner::start(wal.clone(), tables.clone(), writers.clone());
         Ok(Self {
+            #[cfg(test)]
+            probe,
             retirement,
             objects,
             wal,
@@ -180,12 +186,32 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         self.writers.queries_drained().await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn retirement_turn(&self) -> &crate::runtime::probe::Pause {
+        self.retirement.pause_turn()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_tables(&self) {
+        std::thread::scope(|scope| {
+            let failure = scope.spawn(|| {
+                let _guard = self.tables.lock().unwrap();
+                panic!("poison lifecycle tables");
+            });
+            assert!(failure.join().is_err());
+        });
+    }
+
     pub(crate) fn seal_writes(&self) {
-        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        for runtime in tables.values() {
-            if runtime.state.load(Ordering::Acquire) == ACTIVE {
-                runtime.writer.seal();
-            }
+        let active = self.tables.lock().ok().map(|tables| {
+            tables
+                .values()
+                .filter(|runtime| runtime.state.load(Ordering::Acquire) == ACTIVE)
+                .map(|runtime| runtime.writer.clone())
+                .collect::<Vec<_>>()
+        });
+        for writer in active.unwrap_or_else(|| WriteTable::registered(&self.writers)) {
+            writer.seal();
         }
     }
 
@@ -416,6 +442,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             let id = definition.identity().clone();
             let initial = schema(&definition)?;
             let writer = token.runtime.writer.clone();
+            #[cfg(test)]
+            crate::write::recovery_tests::classification::inject(&writer);
             tokio::task::spawn_blocking(move || {
                 // Recover existing history only. Never call create_history here.
                 let known = wal
@@ -448,15 +476,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     })
                     .map_err(wal_error)?;
                 while let Some(record) = reader.next().map_err(wal_error)? {
-                    writer.replay_private(record).map_err(|e| match e {
-                        crate::domain::error::EngineError::Unsupported { operation } => {
-                            CatalogError::Unsupported(operation.into())
+                    writer.replay_private(record).map_err(|error| match error {
+                        crate::domain::error::EngineError::InvalidInput { reason } => {
+                            CatalogError::Corruption(reason)
                         }
-                        crate::domain::error::EngineError::ResourceExhausted { .. }
-                        | crate::domain::error::EngineError::ReservationRejected(_) => {
-                            CatalogError::ResourceExhausted
-                        }
-                        e => CatalogError::Corruption(e.to_string()),
+                        error => recovery_error(error),
                     })?;
                     #[cfg(test)]
                     crate::write::recovery_crashpoint("during_replay");
@@ -475,6 +499,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         }
         .await;
         if let Err(error) = result {
+            #[cfg(test)]
+            crate::write::recovery_tests::classification::observe(
+                token.runtime.writer.identity(),
+                &error,
+            );
             self.discard_runtime(&token.runtime).await?;
             self.release_runtime(&token.runtime)?;
             return Err(error);
@@ -554,7 +583,10 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             .map_err(|_| CatalogError::Closed)?
             .get(&identity)
         {
-            runtime.writer.abort_drop(&operation);
+            runtime
+                .writer
+                .abort_drop(&operation)
+                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
         }
         Ok(())
     }
@@ -701,26 +733,55 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
     async fn close(&self) -> Result<(), CatalogError> {
         self.closed.store(true, Ordering::Release);
         self.retirement.stop();
-        let tables = std::mem::take(&mut *self.tables.lock().map_err(|_| CatalogError::Closed)?);
-        for runtime in tables.values() {
-            runtime.state.store(CLOSED, Ordering::Release);
-            runtime.writer.seal();
-        }
         let mut failures = Vec::new();
-        for runtime in tables.values() {
-            let report = runtime
-                .writer
-                .close()
-                .await
-                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
-            failures.extend(report.failures.into_iter().map(|e| e.to_string()));
+        let tables = self
+            .tables
+            .lock()
+            .ok()
+            .map(|mut tables| std::mem::take(&mut *tables));
+        let writers = if let Some(tables) = &tables {
+            tables
+                .values()
+                .map(|runtime| {
+                    runtime.state.store(CLOSED, Ordering::Release);
+                    runtime.writer.clone()
+                })
+                .collect()
+        } else {
+            failures.push("lifecycle tables poisoned".into());
+            WriteTable::registered(&self.writers)
+        };
+        for writer in &writers {
+            writer.seal();
+        }
+        #[cfg(test)]
+        self.probe.writers_sealed.notify_one();
+        for writer in writers {
+            let report = writer.close().await;
+            #[cfg(test)]
+            let report = {
+                self.probe.shutdown.lock().unwrap().push("writer");
+                if self.probe.fail_writer.swap(false, Ordering::Relaxed) {
+                    Err(crate::domain::error::EngineError::Closed)
+                } else {
+                    report
+                }
+            };
+            match report {
+                Ok(report) => failures.extend(report.failures.into_iter().map(|e| e.to_string())),
+                Err(error) => failures.push(error.to_string()),
+            }
         }
         drop(tables);
         failures.extend(self.retirement.join().await);
-        self.writers
-            .close_wal()
-            .await
-            .map_err(|e| CatalogError::LocalStorage(e))?;
+        #[cfg(test)]
+        self.probe.shutdown.lock().unwrap().push("retirement");
+        let wal = self.writers.close_wal().await;
+
+        #[cfg(test)]
+        self.probe.shutdown.lock().unwrap().push("wal");
+        self.writers.close_cache().await;
+        wal.map_err(|e| CatalogError::LocalStorage(e))?;
         if !failures.is_empty() {
             return Err(CatalogError::RecoveryRequired(failures.join("; ")));
         }

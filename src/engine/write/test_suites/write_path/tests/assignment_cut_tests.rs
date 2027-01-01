@@ -1955,3 +1955,6 @@ async fn m9_dirty_member_read_isolation() {
 
 #[path = "path_budget_tests.rs"]
 mod path_budget;
+
+#[path = "attachment_tests.rs"]
+mod attachments;

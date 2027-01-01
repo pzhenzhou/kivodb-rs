@@ -430,3 +430,52 @@ async fn put_backpressure_waits_for_release_and_times_out_with_zero_side_effects
     assert_eq!(rows, 3);
     close(&service, &tables).await;
 }
+
+#[tokio::test]
+async fn one_rate_token_across_physical_suffix_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    c.write.max_rps = 1;
+    let (_, service, tables) = fixture(&c, &["rate"]).await;
+    let w = &tables[0];
+    let pricing = w
+        .read_view()
+        .unwrap()
+        .roots()
+        .physical_plan(&[], &[], c.write.accepted_bytes)
+        .unwrap()
+        .pricing;
+    let suffix = Arc::new(super::lanes::PhysicalSuffix {
+        pricing,
+        remaining: Default::default(),
+        retired: Default::default(),
+    });
+    w.inner.gate.lock().unwrap().suffix = Arc::downgrade(&suffix);
+    let mut request = Box::pin(w.submit_put(batch(vec![1])));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    assert_eq!(suffix.retired.receiver_count(), 1);
+    assert_eq!(
+        w.inner.gate.lock().unwrap().pending_remap,
+        Default::default()
+    );
+    w.hold_write_ingest();
+    drop(suffix);
+    let pending = request.await.unwrap();
+    let demand = w.inner.gate.lock().unwrap().pending_remap;
+    assert_eq!(
+        (demand.fixed, demand.member_cells, demand.member_path_bytes),
+        (256, 0, 0)
+    );
+    assert!(matches!(
+        w.submit_put(batch(vec![2])).await,
+        Err(EngineError::RateLimited)
+    ));
+    assert_eq!(w.inner.gate.lock().unwrap().pending_remap, demand);
+    w.release_write_ingest();
+    assert_eq!(pending.wait().await.unwrap().original.csn, 1);
+    close(&service, &tables).await;
+    assert_eq!(
+        w.inner.gate.lock().unwrap().pending_remap,
+        Default::default()
+    );
+}

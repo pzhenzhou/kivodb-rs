@@ -239,4 +239,4 @@ pub trait MaintenanceObjects: Send + Sync + 'static {
 }
 
 mod metadata;
-pub use metadata::MetadataObjects;
+pub use metadata::{BoundedRead, MetadataObjects};

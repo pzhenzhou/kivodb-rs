@@ -7,7 +7,7 @@ impl KeyCodec {
         def: &TableDef,
         patch: &RecordBatch,
         slots: &[usize],
-        present: &[Option<EncodedKey>],
+        check: impl Fn(usize) -> bool,
         positions: &[Option<(usize, usize)>],
         stored: &[RecordBatch],
     ) -> Result<(), KeyError> {
@@ -26,7 +26,7 @@ impl KeyCodec {
             .filter(|k| k.fields.iter().any(|p| assigned(p.0[0])))
         {
             for (row, &slot) in slots.iter().enumerate() {
-                if present[slot].is_none() {
+                if !check(slot) {
                     continue;
                 }
                 bytes.clear();
@@ -45,7 +45,13 @@ impl KeyCodec {
                             Scalar::SizeOnly(1 + width).encode(0, &mut out)?;
                             continue;
                         }
-                        let (batch, offset) = positions[slot].expect("matched dependency");
+                        let Some((batch, offset)) = positions[slot] else {
+                            // An absent row has no stored sibling. Count the minimum
+                            // variable encoding (tag and two-byte terminator).
+                            out.write(&[0])?;
+                            out.variable(&[])?;
+                            continue;
+                        };
                         (&stored[batch], offset)
                     };
                     let mut fields = def.fields();

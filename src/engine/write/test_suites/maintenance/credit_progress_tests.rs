@@ -336,7 +336,7 @@ async fn heavy_ineligible_borrower_never_hides_healthy_alternative() {
             "{case}"
         );
         if case == "drop" {
-            heavy.abort_drop("drop");
+            heavy.abort_drop("drop").unwrap();
         }
         drop(pin);
         let closed = db.close().await;
@@ -455,4 +455,96 @@ async fn history_limit_without_shared_deficit_preserves_local_progress() {
     drop(waiter.acquire().await.unwrap());
     assert_eq!((checkpoint(local), checkpoint(other)), (1, 0));
     db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn try_submit_and_zero_timeout_respect_waiters() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, tables) = standard(&dir, &["a", "b"]).await;
+    let (a, b) = (&tables[0], &tables[1]);
+    let ledger = &a.inner.service.resources;
+    let hold = ledger
+        .reserve(
+            &mut ledger.lock(),
+            vec![Claim::history(RAW_RETAINED, a.identity(), 8 << 20, 8 << 20)],
+            "held",
+        )
+        .unwrap();
+    let head = short_by(b, 100);
+    let fast = b.try_submit_put(batch(1, 1));
+    let zero = b
+        .submit_put(Put::with_timeout(batch(2, 1).records, Duration::ZERO))
+        .await;
+    let blocked = |r: &Result<crate::api::PendingWrite, EngineError>| matches!(r, Err(EngineError::ReservationRejected(e)) if e.dimension=="write credit");
+    let results = (blocked(&fast), blocked(&zero));
+    drop(hold);
+    drop(head.acquire().await.unwrap());
+    db.close().await.unwrap();
+    assert_eq!(results, (true, true));
+}
+
+#[path = "credit_progress_tests/growth.rs"]
+mod growth;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poisoned_abort_cannot_restore_the_floor() {
+    use crate::catalog::TableLifecycle;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, tables) = standard(&dir, &["abort", "sealed"]).await;
+    let w = &tables[0];
+    let ledger = &w.inner.service.resources;
+    let sealed = &tables[1];
+    sealed.begin_drop("seal".into()).unwrap();
+    sealed.seal();
+    sealed.abort_drop("seal").unwrap();
+    assert_eq!(
+        ledger
+            .write_credit_snapshot(sealed.identity())
+            .exclusive_limit,
+        0
+    );
+    let id = w.identity().clone();
+    let floor = || ledger.write_credit_snapshot(&id).exclusive_limit;
+    let full = floor();
+    let pin = ledger
+        .reserve(
+            &mut ledger.lock(),
+            vec![Claim::history(RAW_RETAINED, &id, 60, 8 << 20)],
+            "pin",
+        )
+        .unwrap();
+    let lifecycle = db.test_lifecycle();
+    lifecycle
+        .begin_drop(id.clone(), "drop".into())
+        .await
+        .unwrap();
+    lifecycle
+        .abort_drop(id.clone(), "other".into())
+        .await
+        .unwrap();
+    assert_eq!(floor(), 60);
+    lifecycle
+        .abort_drop(id.clone(), "drop".into())
+        .await
+        .unwrap();
+    assert_eq!(floor(), full);
+    lifecycle
+        .begin_drop(id.clone(), "drop".into())
+        .await
+        .unwrap();
+    std::thread::scope(|s| {
+        assert!(
+            s.spawn(|| {
+                let _guard = w.inner.gate.lock().unwrap();
+                panic!("poison pending DROP gate");
+            })
+            .join()
+            .is_err()
+        );
+    });
+    let result = lifecycle.abort_drop(id.clone(), "drop".into()).await;
+    let observed = (result.is_err(), w.inner.service.health.is_failed(), floor());
+    drop(pin);
+    let _ = db.close().await;
+    assert_eq!(observed, (true, true, 60));
 }

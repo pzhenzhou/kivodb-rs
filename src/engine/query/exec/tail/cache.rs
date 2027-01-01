@@ -339,6 +339,8 @@ type TailFlight = Arc<OnceLock<Result<Option<BorrowedColumn>, EngineError>>>;
 pub(in crate::query) struct TailCache {
     store: Arc<Store>,
     flights: Mutex<HashMap<Key, TailFlight>>,
+    #[cfg(test)]
+    joined: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl TailCache {
@@ -351,6 +353,8 @@ impl TailCache {
         Self {
             store,
             flights: Mutex::default(),
+            #[cfg(test)]
+            joined: Mutex::default(),
         }
     }
 
@@ -455,13 +459,10 @@ impl TailCache {
     }
 
     #[cfg(test)]
-    fn has_field_waiter(&self, key: &Key) -> bool {
-        // The map and the producer each hold one reference.
-        self.flights
-            .lock()
-            .unwrap()
-            .get(key)
-            .is_some_and(|flight| Arc::strong_count(flight) > 2)
+    fn next_waiter(&self) -> Arc<std::sync::Barrier> {
+        let joined = Arc::new(std::sync::Barrier::new(2));
+        *self.joined.lock().unwrap() = Some(joined.clone());
+        joined
     }
 
     fn field(
@@ -475,11 +476,6 @@ impl TailCache {
         }
         // Fills run synchronously without waiting for I/O or quotas.
         // Virtual fills depend only on declared columns.
-        let flight = {
-            let mut pending = self.flights.lock().map_err(|_| poisoned())?;
-            pending.entry(key.clone()).or_default().clone()
-        };
-
         let mut compact = || -> Result<ArrayRef, EngineError> {
             let array = build()?;
             if !matches!(
@@ -512,41 +508,67 @@ impl TailCache {
                 .map(arrow_array::make_array)
                 .map_err(failure::corrupt)
         };
-        let mut direct = None;
-        let result = flight
-            .get_or_init(|| {
-                if let Some(block) = self.store.borrow_column(&key, pool)? {
-                    return Ok(Some(block));
+        loop {
+            #[cfg(test)]
+            let occupied;
+            let flight = {
+                let mut pending = self.flights.lock().map_err(|_| poisoned())?;
+                let entry = pending.entry(key.clone());
+                #[cfg(test)]
+                {
+                    occupied = matches!(entry, std::collections::hash_map::Entry::Occupied(_));
                 }
-                let input = compact()?;
-                let staging = MemoryConsumer::new("sealed Tail field").register(pool);
-                let mut column = PhysicalColumn::new(pool, &staging);
-                match column.append(&input, self.store.entry_limit()) {
-                    Ok(true) => {}
-                    Ok(false) | Err(EngineError::ResourceExhausted { .. }) => {
-                        direct = Some(input);
-                        return Ok(None);
+                entry.or_default().clone()
+            };
+            #[cfg(test)]
+            if occupied {
+                let joined = self.joined.lock().unwrap().take();
+                if let Some(joined) = joined {
+                    joined.wait();
+                }
+            }
+
+            let mut elected = false;
+            let mut direct = None;
+            let result = flight
+                .get_or_init(|| {
+                    elected = true;
+                    if let Some(block) = self.store.borrow_column(&key, pool)? {
+                        return Ok(Some(block));
                     }
-                    Err(error) => return Err(error),
-                }
-                let column = self.store.publish_column(key.clone(), column)?;
-                Ok(Some(column))
-            })
-            .clone();
-        let mut pending = self.flights.lock().map_err(|_| poisoned())?;
-        if pending
-            .get(&key)
-            .is_some_and(|current| Arc::ptr_eq(current, &flight))
-        {
-            pending.remove(&key);
-        }
-        drop(pending);
-        match result? {
-            Some(col) => col.reborrow(pool).map(SealedColumn::Cached),
-            None => match direct {
-                Some(owned) => Ok(SealedColumn::Owned(owned)),
-                None => compact().map(SealedColumn::Owned),
-            },
+                    let input = compact()?;
+                    let staging = MemoryConsumer::new("sealed Tail field").register(pool);
+                    let mut column = PhysicalColumn::new(pool, &staging);
+                    match column.append(&input, self.store.entry_limit()) {
+                        Ok(true) => {}
+                        Ok(false) | Err(EngineError::ResourceExhausted { .. }) => {
+                            direct = Some(input);
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    let column = self.store.publish_column(key.clone(), column)?;
+                    Ok(Some(column))
+                })
+                .clone();
+            let mut pending = self.flights.lock().map_err(|_| poisoned())?;
+            if pending
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                pending.remove(&key);
+            }
+            drop(pending);
+            if !elected && result.as_ref().is_err_and(crate::query::cache::query_local) {
+                continue;
+            }
+            return match result? {
+                Some(col) => col.reborrow(pool).map(SealedColumn::Cached),
+                None => match direct {
+                    Some(owned) => Ok(SealedColumn::Owned(owned)),
+                    None => compact().map(SealedColumn::Owned),
+                },
+            };
         }
     }
 }
@@ -648,6 +670,26 @@ fn poisoned() -> EngineError {
 }
 
 #[cfg(test)]
+fn test_path() -> Key {
+    Key::TailPath(
+        TailBlockKey {
+            identity: TableHistory {
+                table_id: "t".into(),
+                history_id: "h".into(),
+            },
+            anchor_run: crate::common::identity::RunId::fresh(),
+            block_index: 0,
+            row_block: 0,
+        },
+        TailField {
+            source: 1,
+            path: vec!["x".into()],
+            target: arrow_schema::DataType::Int32,
+        },
+    )
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn oversized_virtual_result_stays_outside_resident_tail_budget() {
     use arrow_array::Int32Array;
@@ -658,24 +700,8 @@ async fn oversized_virtual_result_stays_outside_resident_tail_budget() {
     let pool = QueryMemory::new(&Default::default())
         .unwrap()
         .view("small".into(), 4096);
-    let key = TailBlockKey {
-        identity: TableHistory {
-            table_id: "t".into(),
-            history_id: "h".into(),
-        },
-        anchor_run: crate::common::identity::RunId::fresh(),
-        block_index: 0,
-        row_block: 0,
-    };
     let column: ArrayRef = Arc::new(Int32Array::from_iter_values(0..128));
-    let key = Key::TailPath(
-        key,
-        TailField {
-            source: 1,
-            path: vec!["x".into()],
-            target: arrow_schema::DataType::Int32,
-        },
-    );
+    let key = test_path();
     let result = cache
         .field(key.clone(), &pool, || Ok(column.clone()))
         .unwrap();
@@ -685,17 +711,14 @@ async fn oversized_virtual_result_stays_outside_resident_tail_budget() {
         .unwrap()
         .view("other".into(), 4096);
     let second: ArrayRef = Arc::new(Int32Array::from_iter_values(0..128));
+    let joined = cache.next_waiter();
     let (started, wait) = std::sync::mpsc::sync_channel(0);
     std::thread::scope(|threads| {
         let leader = threads.spawn(|| {
             cache
                 .field(key.clone(), &pool, || {
                     started.send(()).unwrap();
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    while !cache.has_field_waiter(&key) {
-                        assert!(std::time::Instant::now() < deadline);
-                        std::thread::yield_now();
-                    }
+                    joined.wait();
                     Ok(column.clone())
                 })
                 .unwrap()
@@ -899,4 +922,58 @@ async fn sparse_nested_fields_release_dictionary_and_list_storage() {
         drop(result);
         assert_eq!(pool.reserved(), initial);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tail_field_re_elects_only_for_local_errors() {
+    use crate::query::memory::QueryMemory;
+    let cache = TailCache::new(8 << 20).await;
+    let memory = QueryMemory::new(&Default::default()).unwrap();
+    let small = memory.view("small".into(), 32);
+    let large = memory.view("large".into(), 1 << 20);
+    let mut failures = Vec::new();
+    for error in [
+        EngineError::Cancelled,
+        EngineError::ResourceExhausted {
+            resource: "query memory",
+        },
+        failure::corrupt("bad field"),
+    ] {
+        let key = test_path();
+        let joined = cache.next_waiter();
+        let (started, wait) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|threads| {
+            let owner = threads.spawn(|| {
+                cache.field(key.clone(), &small, || {
+                    started.send(()).unwrap();
+                    joined.wait();
+                    if matches!(error, EngineError::ResourceExhausted { .. }) {
+                        MemoryConsumer::new("small")
+                            .register(&small)
+                            .try_grow(128)
+                            .map_err(error::from_datafusion)?;
+                    }
+                    Err(error.clone())
+                })
+            });
+            wait.recv().unwrap();
+            let mut loads = 0;
+            let result = cache.field(key.clone(), &large, || {
+                loads += 1;
+                Ok(Arc::new(arrow_array::Int32Array::from(vec![42])))
+            });
+            assert_eq!(
+                owner.join().unwrap().err().unwrap().to_string(),
+                error.to_string()
+            );
+            if matches!(error, EngineError::Corruption { .. }) {
+                assert!(matches!(result, Err(EngineError::Corruption { .. })));
+                assert_eq!(loads, 0);
+            } else if loads != 1 || result.is_err() {
+                failures.push((error.clone(), loads, result.err()));
+            }
+        });
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }

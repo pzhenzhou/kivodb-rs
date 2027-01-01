@@ -827,3 +827,150 @@ async fn m9_stage2_window_allows_smaller_overlap_and_complete_empty_scan() {
     }
     panic!("empty scan did not complete");
 }
+
+#[tokio::test(start_paused = true)]
+async fn ordinal_retries_belong_to_the_installed_generation() {
+    let config = CompactionConfig {
+        max_attempts: 2,
+        ..Default::default()
+    };
+    let first = candidate(&config);
+    let install = |s: &mut State, g| s.install_catalog(Arc::new(catalog(&first, g))).unwrap();
+    let finish = |s: &mut State| {
+        s.finish_ordinal(
+            Err(&EngineError::MaintenanceDeadline { phase: "ordinal" }),
+            &config,
+        )
+        .unwrap()
+    };
+    let mut state = State::default();
+    install(&mut state, 1);
+    state.reserve_ordinal_fixture(&config, 1);
+    finish(&mut state);
+    assert_eq!(state.ordinal_retry, Some((Generation(1), 1)));
+    install(&mut state, 2);
+    let reset = state.ordinal_retry;
+    state.reserve_ordinal_fixture(&config, 2);
+    finish(&mut state);
+    assert_eq!(state.ordinal_retry, Some((Generation(2), 1)));
+    assert_eq!(reset, None);
+    install(&mut state, 2);
+    assert_eq!(state.ordinal_retry, Some((Generation(2), 1)));
+    assert!(state.periodic_due(&config));
+    state.reserve_ordinal_fixture(&config, 1);
+    finish(&mut state);
+    assert_eq!(state.ordinal_retry, Some((Generation(2), 1)));
+    assert_eq!(state.in_flight_io, 0);
+    state.reserve_ordinal_fixture(&config, 2);
+    finish(&mut state);
+    assert_eq!(
+        state.ordinal_retry,
+        Some((Generation(2), config.max_attempts))
+    );
+}
+
+fn ordinal_catalog(deleted: u64) -> Arc<Catalog> {
+    use crate::format::{FilePatches, PatchPack};
+    let mut file = entry("base", 1, 10, 10, deleted, 200);
+    let object = entry("patch", 1, 10, 10, 0, 50).state.data().data().clone();
+    let pack = |field, n| {
+        PatchPack::new(
+            object.clone(),
+            field,
+            field == 2,
+            n,
+            1,
+            (10, 2),
+            vec![(0, 0, n as u16)],
+        )
+    };
+    let patches = FilePatches::default()
+        .bind(vec![pack(1, 9), pack(2, 10)], 10)
+        .unwrap();
+    Arc::get_mut(&mut file).unwrap().state = file.state.clone().with_patches(patches);
+    let mut catalog = crate::checkpoint::compaction::tests::catalog(&[file]);
+    catalog.recover_ordinals(&crate::write::tests::definition("events"));
+    assert!(catalog.ordinal_due);
+    Arc::new(catalog)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinal_window_does_not_reset_attempts() {
+    let cfg = CompactionConfig {
+        enabled: true,
+        max_attempts: 2,
+        target_bytes: 1000,
+        io_budget_bytes_per_window: 1250,
+        ..Default::default()
+    };
+    let catalog = ordinal_catalog(0);
+    let mut state = State::default();
+    state.install_catalog(catalog.clone()).unwrap();
+    let admit = |state: &mut State| {
+        state.admit_ordinal(
+            super::Batch::select(&catalog, &cfg),
+            catalog.generation,
+            &cfg,
+            0,
+        )
+    };
+    for attempt in 1..=2 {
+        assert!(admit(&mut state).unwrap().is_some());
+        assert_eq!(state.in_flight_io, 1250);
+        state
+            .finish_ordinal(
+                Err(&EngineError::MaintenanceDeadline { phase: "ordinal" }),
+                &cfg,
+            )
+            .unwrap();
+        if attempt == 1 {
+            assert!(matches!(
+                admit(&mut state),
+                Err(EngineError::ResourceExhausted {
+                    resource: "compaction rolling IO budget"
+                })
+            ));
+        }
+        assert_eq!(state.in_flight_io, 0);
+        assert_eq!(state.ordinal_retry, Some((catalog.generation, attempt)));
+        tokio::time::advance(cfg.io_budget_window).await;
+    }
+    assert!(admit(&mut state).unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinal_input_charges_flat_selection() {
+    let catalog = ordinal_catalog(1);
+    // 200 Base + 50 shared patch + 200 flat selection.
+    let mut cfg = CompactionConfig {
+        enabled: true,
+        input_bytes: 449,
+        target_bytes: 1000,
+        io_budget_bytes_per_window: 1449,
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state.install_catalog(catalog.clone()).unwrap();
+    let select = |cfg: &CompactionConfig| super::Batch::select(&catalog, cfg);
+    assert_eq!(select(&cfg).map(|b| b.input_bytes), None);
+    cfg.input_bytes += 1;
+    assert_eq!(select(&cfg).unwrap().input_bytes, 450);
+    assert!(matches!(
+        state.admit_ordinal(select(&cfg), catalog.generation, &cfg, 0),
+        Err(EngineError::ResourceExhausted {
+            resource: "compaction rolling IO budget"
+        })
+    ));
+    assert_eq!(state.ordinal_retry, Some((catalog.generation, 0)));
+    assert_eq!(state.in_flight_io, 0);
+    cfg.io_budget_bytes_per_window += 1;
+    assert!(
+        state
+            .admit_ordinal(select(&cfg), catalog.generation, &cfg, 0)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(state.in_flight_io, 1450);
+    state.installed_ordinal(&cfg, Some(50)).unwrap();
+    assert_eq!((state.io_bytes, state.in_flight_io), (500, 0));
+}
