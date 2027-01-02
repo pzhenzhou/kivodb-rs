@@ -118,86 +118,91 @@ fn integers(array: Option<ArrayRef>) -> Vec<u64> {
 fn statistics_follow_files_across_shards_and_validate_types() {
     let snapshot = snapshot();
     let files = snapshot.rows().unwrap();
-    let mut columns = PruningColumns {
-        dynamic: HashMap::new(),
-        strict: Vec::new(),
-        schema: Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)])),
-        paths: HashMap::from([("id".into(), (FieldPath(vec![1]), DataType::UInt64))]),
-    };
-    let column = LogicalColumn::from_name("id");
-    let stats = ZonemapStatistics {
-        updates: &Default::default(),
-        containers: &Default::default(),
-        dynamic: None,
-        snapshot: &snapshot,
-        files: &files,
-        columns: &columns,
-        selection: None,
-        blooms: None,
-    };
-    let indices: Vec<u64> = files
-        .iter()
-        .map(|file| file.id.strip_prefix("file-").unwrap().parse().unwrap())
-        .collect();
-    assert_eq!(stats.num_containers(), indices.len());
-    assert_eq!(
-        integers(stats.min_values(&column)),
-        indices.iter().map(|i| i * 10).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        integers(stats.max_values(&column)),
-        indices
+    for (index, files) in files.chunks(2).enumerate() {
+        let mut columns = PruningColumns {
+            dynamic: HashMap::new(),
+            strict: Vec::new(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)])),
+            paths: HashMap::from([("id".into(), (FieldPath(vec![1]), DataType::UInt64))]),
+        };
+        let column = LogicalColumn::from_name("id");
+        let stats = ZonemapStatistics {
+            updates: &Default::default(),
+            containers: &Default::default(),
+            dynamic: None,
+            snapshot: &snapshot,
+            shard: &snapshot.directory.shards[index].shard,
+            files,
+            columns: &columns,
+            selection: None,
+            blooms: None,
+        };
+        let indices: Vec<u64> = files
             .iter()
-            .map(|i| i * 10 + (i + 4) - 1)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(integers(stats.null_counts(&column)), indices);
-    assert_eq!(
-        integers(stats.row_counts()),
-        files.iter().map(|file| file.rows).collect::<Vec<_>>()
-    );
-    assert!(
-        stats
-            .min_values(&LogicalColumn::from_name("missing"))
-            .is_none()
-    );
-    assert!(stats.contained(&column, &HashSet::new()).is_none());
-    columns
-        .paths
-        .insert("id".into(), (FieldPath(vec![1]), DataType::Int64));
-    let stats = ZonemapStatistics {
-        updates: &Default::default(),
-        containers: &Default::default(),
-        dynamic: None,
-        snapshot: &snapshot,
-        files: &files,
-        columns: &columns,
-        selection: None,
-        blooms: None,
-    };
-    assert!(stats.min_values(&column).is_none());
-    assert!(stats.max_values(&column).is_none());
-    assert_eq!(
-        integers(stats.null_counts(&column)),
-        indices,
-        "null counts stay UInt64 for a different business type"
-    );
-    columns
-        .paths
-        .insert("id".into(), (FieldPath(vec![99]), DataType::UInt64));
-    let stats = ZonemapStatistics {
-        updates: &Default::default(),
-        containers: &Default::default(),
-        dynamic: None,
-        snapshot: &snapshot,
-        files: &files,
-        columns: &columns,
-        selection: None,
-        blooms: None,
-    };
-    assert!(stats.min_values(&column).is_none());
-    assert!(stats.max_values(&column).is_none());
-    assert!(stats.null_counts(&column).is_none());
+            .map(|file| file.id.strip_prefix("file-").unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(stats.num_containers(), indices.len());
+        assert_eq!(
+            integers(stats.min_values(&column)),
+            indices.iter().map(|i| i * 10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            integers(stats.max_values(&column)),
+            indices
+                .iter()
+                .map(|i| i * 10 + (i + 4) - 1)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(integers(stats.null_counts(&column)), indices);
+        assert_eq!(
+            integers(stats.row_counts()),
+            files.iter().map(|file| file.rows).collect::<Vec<_>>()
+        );
+        assert!(
+            stats
+                .min_values(&LogicalColumn::from_name("missing"))
+                .is_none()
+        );
+        assert!(stats.contained(&column, &HashSet::new()).is_none());
+        columns
+            .paths
+            .insert("id".into(), (FieldPath(vec![1]), DataType::Int64));
+        let stats = ZonemapStatistics {
+            updates: &Default::default(),
+            containers: &Default::default(),
+            dynamic: None,
+            snapshot: &snapshot,
+            shard: &snapshot.directory.shards[index].shard,
+            files,
+            columns: &columns,
+            selection: None,
+            blooms: None,
+        };
+        assert!(stats.min_values(&column).is_none());
+        assert!(stats.max_values(&column).is_none());
+        assert_eq!(
+            integers(stats.null_counts(&column)),
+            indices,
+            "null counts stay UInt64 for a different business type"
+        );
+        columns
+            .paths
+            .insert("id".into(), (FieldPath(vec![99]), DataType::UInt64));
+        let stats = ZonemapStatistics {
+            updates: &Default::default(),
+            containers: &Default::default(),
+            dynamic: None,
+            snapshot: &snapshot,
+            shard: &snapshot.directory.shards[index].shard,
+            files,
+            columns: &columns,
+            selection: None,
+            blooms: None,
+        };
+        assert!(stats.min_values(&column).is_none());
+        assert!(stats.max_values(&column).is_none());
+        assert!(stats.null_counts(&column).is_none());
+    }
 }
 
 #[test]
@@ -332,6 +337,7 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
         containers: &Default::default(),
         dynamic: None,
         snapshot: &snapshot,
+        shard: &snapshot.directory.shards[0].shard,
         files: &files,
         columns: &columns,
         selection: None,
@@ -581,6 +587,11 @@ async fn strict_dynamic_mask_tracks_visible_patches() {
                 containers: &containers,
                 dynamic,
                 snapshot: zonemap,
+                shard: &zonemap
+                    .directory
+                    .stored(files[0].position.shard)
+                    .unwrap()
+                    .shard,
                 files: &files,
                 columns: &columns,
                 selection: None,

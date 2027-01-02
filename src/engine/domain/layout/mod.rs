@@ -48,6 +48,16 @@ struct FileIdentity {
     file_id: String,
 }
 impl FileKey {
+    /// The first unescaped pair of zeroes terminates the cluster key.
+    pub(crate) fn directory_id(key: &[u8]) -> Result<&str, FormatError> {
+        let offset = key
+            .windows(2)
+            .position(|b| b == [0, 0])
+            .ok_or(FormatError::Corruption("directory file key"))?;
+        std::str::from_utf8(&key[offset + 2..])
+            .map_err(|_| FormatError::Corruption("directory file id"))
+    }
+
     /// Escape zero in the first component. A double zero sorts before every
     /// continuation, including an escaped zero, for prefix-related keys.
     pub fn directory_key(&self) -> Vec<u8> {

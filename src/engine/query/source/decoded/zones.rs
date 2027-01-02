@@ -1,5 +1,6 @@
 //! Optional rejection proofs over the original file ordinals.
 //! A missing segment, unsupported layout or failed proof never excludes rows.
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -17,13 +18,14 @@ impl BaseScan {
         filter: &ScanFilter,
         options: &ScanOptions<'_>,
         plan: &MemoryReservation,
+        range: &Range<u64>,
     ) -> Vec<bool> {
         let Some(cached) = file.footers.base.cached.get() else {
             return Vec::new();
         };
         let footer = &cached.footer;
         let n = file.visibility.file().data().row_count();
-        let Ok(rows) = usize::try_from(n) else {
+        let Ok(rows) = usize::try_from(range.end - range.start) else {
             return Vec::new();
         };
         let root = footer.layout();
@@ -92,13 +94,13 @@ impl BaseScan {
             {
                 continue;
             }
-            self.exclude(&column, expr, rows, &source, &mut excluded)
+            self.exclude(&column, expr, range, &source, &mut excluded)
                 .await;
         }
         if let Some(expr) = path {
             // StructReader only delegates single-field expressions.
             for part in vortex::expr::forms::conjuncts(&expr) {
-                self.exclude(&table, &part, rows, &source, &mut excluded)
+                self.exclude(&table, &part, range, &source, &mut excluded)
                     .await;
             }
         }
@@ -109,11 +111,12 @@ impl BaseScan {
         &self,
         layout: &LayoutRef,
         expr: &Expression,
-        rows: usize,
+        range: &Range<u64>,
         source: &Arc<ResidentSegments>,
         excluded: &mut [bool],
     ) {
-        if layout.row_count() != rows as u64 {
+        let rows = (range.end - range.start) as usize;
+        if layout.row_count() < range.end || !range.start.is_multiple_of(WINDOW as u64) {
             return;
         }
         let Ok(bound) = expr.clone().bind(layout.dtype()) else {
@@ -127,8 +130,7 @@ impl BaseScan {
         ) else {
             return;
         };
-        let Ok(proof) = reader.pruning_evaluation(&(0..rows as u64), &bound, Mask::new_true(rows))
-        else {
+        let Ok(proof) = reader.pruning_evaluation(range, &bound, Mask::new_true(rows)) else {
             return;
         };
         let Ok(mask) = proof.await else { return };

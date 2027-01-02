@@ -1,9 +1,7 @@
-//! Scan partitions share one task queue. A partition takes its next range
-//! as soon as it finishes. This keeps concurrency bounded by the query
-//! worker limit even when the snapshot contains many files.
+//! Each physical leaf owns a lazy scan shared by its sibling partitions.
+mod ranges;
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
@@ -27,6 +25,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::description::ScanDescription;
+use self::ranges::ScanState;
 use super::tail;
 use super::tail_cache::TailCache;
 use crate::domain::error::EngineError;
@@ -63,7 +62,7 @@ impl fmt::Debug for ScanContext {
 /// One unit of scan work. Resolved increment rows use ordinary Tail tasks.
 #[derive(Clone)]
 pub(in crate::query) enum ScanTask {
-    /// The visible rows of one base file.
+    /// A physical row range of one Base file.
     Base {
         file: Arc<FileScan>,
         rows: Range<u64>,
@@ -72,57 +71,10 @@ pub(in crate::query) enum ScanTask {
     Tail(Arc<[TailPage]>),
 }
 
-/// Tasks in planning order. A partition takes the next index without a lock.
-/// One queue serves one execution of the plan.
-struct TaskQueue {
-    tasks: Arc<[ScanTask]>,
-    next: AtomicUsize,
-    emitted: AtomicU64,
-}
-
-impl TaskQueue {
-    fn new(tasks: Arc<[ScanTask]>) -> Self {
-        Self {
-            tasks,
-            next: AtomicUsize::new(0),
-            emitted: AtomicU64::new(0),
-        }
-    }
-
-    fn remaining(&self, limit: Option<usize>) -> Option<usize> {
-        limit.map(|limit| {
-            limit.saturating_sub(
-                usize::try_from(self.emitted.load(Ordering::Acquire)).unwrap_or(usize::MAX),
-            )
-        })
-    }
-
-    fn next(&self, limit: Option<usize>) -> Option<ScanTask> {
-        if self.remaining(limit) == Some(0) {
-            return None;
-        }
-        self.tasks
-            .get(self.next.fetch_add(1, Ordering::Relaxed))
-            .cloned()
-    }
-
-    fn len(&self) -> usize {
-        self.tasks.len()
-    }
-
-    fn reset(&self) -> Self {
-        Self::new(self.tasks.clone())
-    }
-
-    fn record_emitted(&self, rows: u64) {
-        self.emitted.fetch_add(rows, Ordering::AcqRel);
-    }
-}
-
 pub(in crate::query) struct ScanExec {
     context: Arc<ScanContext>,
     description: ScanDescription,
-    queue: Arc<TaskQueue>,
+    state: Arc<ScanState>,
     projection: FileProjection,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -135,7 +87,6 @@ pub(in crate::query) struct ScanExec {
 impl ScanExec {
     pub(in crate::query) fn new(
         context: Arc<ScanContext>,
-        tasks: Vec<ScanTask>,
         description: ScanDescription,
         rows: Option<VisibleCount>,
     ) -> DataFusionResult<Self> {
@@ -145,10 +96,11 @@ impl ScanExec {
         let pushdown = Arc::new(description.pushdown(context.snapshot.view().schema()));
         let tail_filter = description.filter();
         let limit = description.limit;
+        let state = ScanState::new(context.clone(), &description, limit).map_err(to_datafusion)?;
         Ok(Self {
             context,
             description,
-            queue: Arc::new(TaskQueue::new(tasks.into())),
+            state,
             projection,
             schema,
             properties,
@@ -160,24 +112,7 @@ impl ScanExec {
     }
 
     fn with_description(&self, description: ScanDescription) -> DataFusionResult<Self> {
-        let properties = Arc::new(description.properties(self.context.partitions)?);
-        let schema = description.output()?;
-        let projection = description.projection();
-        let pushdown = Arc::new(description.pushdown(self.context.snapshot.view().schema()));
-        let tail_filter = description.filter();
-        let limit = description.limit;
-        Ok(Self {
-            context: self.context.clone(),
-            description,
-            queue: self.queue.clone(),
-            projection,
-            schema,
-            properties,
-            pushdown,
-            tail_filter,
-            limit,
-            rows: None,
-        })
+        Self::new(self.context.clone(), description, None)
     }
 }
 
@@ -196,6 +131,9 @@ async fn run(
     context.probe.record("scan");
     match task {
         ScanTask::Base { file, rows } => {
+            if context.base.reads.registration.is_cancelled() {
+                return Err(context.base.reads.registration.stop_reason());
+            }
             file.start(&context.base.reads);
             let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
             context
@@ -235,7 +173,7 @@ impl fmt::Debug for ScanExec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ScanExec")
-            .field("tasks", &self.queue.len())
+            .field("partitions", &self.context.partitions)
             .finish_non_exhaustive()
     }
 }
@@ -244,8 +182,7 @@ impl DisplayAs for ScanExec {
     fn fmt_as(&self, _format: DisplayFormatType, formatter: &mut fmt::Formatter) -> fmt::Result {
         write!(
             formatter,
-            "ScanExec: tasks={}, partitions={}",
-            self.queue.len(),
+            "ScanExec: lazy ranges, partitions={}",
             self.context.partitions
         )
     }
@@ -319,22 +256,12 @@ impl ExecutionPlan for ScanExec {
             .transpose()
     }
 
-    /// A recursive query executes its recursive term again after this reset.
-    /// The new execution needs a new queue: the consumed queue would end the
-    /// scan at once and return an empty relation instead of the rows.
     fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self {
-            context: self.context.clone(),
-            description: self.description.clone(),
-            queue: Arc::new(self.queue.reset()),
-            projection: self.projection.clone(),
-            schema: self.schema.clone(),
-            properties: self.properties.clone(),
-            pushdown: self.pushdown.clone(),
-            tail_filter: self.tail_filter.clone(),
-            limit: self.limit,
-            rows: self.rows,
-        }))
+        Ok(Arc::new(Self::new(
+            self.context.clone(),
+            self.description.clone(),
+            self.rows,
+        )?))
     }
 
     fn statistics_from_inputs(
@@ -361,15 +288,15 @@ impl ExecutionPlan for ScanExec {
         _partition: usize,
         task_context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let queue = self.queue.clone();
+        let partition = self.state.attach();
         let context = self.context.clone();
         let projection = self.projection.clone();
         let output = self.schema.clone();
         let pushdown = self.pushdown.clone();
         let tail_filter = self.tail_filter.clone();
         let limit = self.limit;
-        let fetch_queue = queue.clone();
-        let completed = queue.clone();
+        let fetch_state = self.state.clone();
+        let completed = self.state.clone();
         let reads = context.base.reads.registration.clone();
         let registration = reads.clone();
         let mut service = PartitionService {
@@ -378,33 +305,16 @@ impl ExecutionPlan for ScanExec {
             active: 0,
             longest: 0,
         };
-        // Keep one pending range per partition. Each block still observes
-        // cancellation and the remaining fetch before it opens any input.
-        let mut pending: Option<ScanTask> = None;
         let fields = self.projection.clone();
         let filter = self.tail_filter.clone();
-        let batches = stream::iter(std::iter::from_fn(move || {
-            if reads.is_cancelled() || queue.remaining(limit) == Some(0) {
-                return None;
-            }
-            let continuing = pending.is_some();
-            let mut task = pending.take().or_else(|| queue.next(limit))?;
-            if let ScanTask::Base { file, rows } = &mut task
-                && (continuing || file.mixed_windows(&fields, Some(&filter), rows))
-            {
-                let width = crate::format::PATCH_ROWS;
-                let end = rows.start.saturating_add(width - rows.start % width);
-                if end < rows.end {
-                    pending = Some(ScanTask::Base {
-                        file: file.clone(),
-                        rows: end..rows.end,
-                    });
-                    rows.end = end;
-                }
-            }
-            Some(task)
-        }))
-        .then(move |task| {
+        let batches = stream::try_unfold(
+            (partition, fields, filter),
+            |(mut partition, fields, filter)| async move {
+                let task = partition.next(&fields, &filter).await?;
+                Ok::<_, EngineError>(task.map(|task| (task, (partition, fields, filter))))
+            },
+        )
+        .and_then(move |task| {
             run(
                 context.clone(),
                 projection.clone(),
@@ -413,7 +323,7 @@ impl ExecutionPlan for ScanExec {
                 task_context.clone(),
                 pushdown.clone(),
                 tail_filter.clone(),
-                fetch_queue.remaining(limit),
+                fetch_state.remaining(),
             )
         })
         .map_err(to_datafusion)
@@ -553,6 +463,11 @@ impl PendingScan {
     }
 
     pub(super) fn bind(&self, scan: Arc<dyn ExecutionPlan>) -> DataFusionResult<()> {
+        if scan.properties().partitioning.partition_count() != self.partitions {
+            return Err(DataFusionError::Internal(
+                "bound scan partition mismatch".into(),
+            ));
+        }
         self.ready
             .set(scan)
             .map_err(|_| DataFusionError::Internal("query scan bound twice".into()))
@@ -641,6 +556,14 @@ impl ExecutionPlan for PendingScan {
         Ok(Arc::new(Statistics::new_unknown(&self.schema())))
     }
 
+    fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let fresh = Self::new(self.description.clone(), self.partitions)?;
+        if let Some(ready) = self.ready.get() {
+            fresh.bind(ready.clone().reset_state()?)?;
+        }
+        Ok(Arc::new(fresh))
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -664,7 +587,9 @@ fn m9_unbound_scan_refuses_execution() {
         None,
         None,
     );
-    let leaf = PendingScan::new(description, 2).unwrap();
+    let leaf = Arc::new(PendingScan::new(description, 2).unwrap())
+        .reset_state()
+        .unwrap();
     assert!(matches!(
         leaf.execute(0, Arc::new(TaskContext::default())),
         Err(DataFusionError::Internal(_))
@@ -674,3 +599,6 @@ fn m9_unbound_scan_refuses_execution() {
 pub(in crate::query) mod description;
 #[cfg(test)]
 mod pushdown_tests;
+
+#[cfg(test)]
+pub(in crate::query) use ranges::{check_split_claims, scan_window};

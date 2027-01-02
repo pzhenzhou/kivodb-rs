@@ -80,7 +80,18 @@ async fn m9_zoned_scalar_matrix() {
                     .await
                     .unwrap();
                 for i in (0..n).step_by(8192) {
-                    if mask.slice(i..i + 8192).all_false() {
+                    let range = i as u64..(i + 8192) as u64;
+                    let local = reader
+                        .pruning_evaluation(&range, &bound, Mask::new_true(8192))
+                        .unwrap()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        mask.slice(i..i + 8192).all_false(),
+                        local.all_false(),
+                        "{name} {label} at {i}"
+                    );
+                    if local.all_false() {
                         skipped += 1;
                         assert!(
                             expected.is_null(i) || !expected.value(i),

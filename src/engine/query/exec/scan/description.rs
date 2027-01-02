@@ -14,7 +14,7 @@ use datafusion::physical_plan::{Partitioning, PlanProperties, filter};
 
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
-use crate::query::access::{BloomReader, Candidates, FileProjection, Selected};
+use crate::query::access::{Candidates, FileProjection};
 use crate::query::dynamic::extract::DynamicPlan;
 use crate::query::dynamic::projection::Paths;
 use crate::query::snapshot::QuerySnapshot;
@@ -65,20 +65,25 @@ impl ScanDescription {
         }
     }
 
-    /// Select candidates in the same full-relation coordinates as this plan.
-    pub(in crate::query::exec) async fn select(
+    pub(in crate::query::exec) fn filtered(&self) -> bool {
+        self.predicate.is_some() || !self.exact.is_empty()
+    }
+
+    pub(super) fn candidates(
         &self,
         snapshot: &QuerySnapshot,
-        blooms: &BloomReader,
-    ) -> std::result::Result<Selected, EngineError> {
-        Candidates::select(
-            snapshot,
-            self.predicate.clone(),
-            &self.relation,
-            blooms,
-            self.dynamic.as_deref(),
-        )
-        .await
+    ) -> std::result::Result<Candidates, EngineError> {
+        let predicate = match (&self.predicate, self.exact.is_empty()) {
+            (predicate, true) => predicate.clone(),
+            (predicate, false) => Some(utils::conjunction(
+                predicate
+                    .iter()
+                    .chain(&self.exact)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )),
+        };
+        Candidates::new(snapshot, predicate, &self.relation, self.dynamic.as_deref())
     }
 
     pub(super) fn output(&self) -> Result<SchemaRef> {

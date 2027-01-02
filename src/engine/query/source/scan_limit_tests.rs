@@ -13,8 +13,7 @@ use futures_util::TryStreamExt;
 
 use super::Fixture;
 use crate::query::exec::scan::description::ScanDescription;
-use crate::query::exec::{KivoTable, ScanContext, ScanExec, ScanTask, session};
-use crate::query::source::FileScan;
+use crate::query::exec::{KivoTable, ScanContext, ScanExec, session};
 
 async fn sql(context: Arc<ScanContext>, text: &str) -> Vec<RecordBatch> {
     session::plan(context, text)
@@ -83,6 +82,10 @@ async fn scan_state_is_isolated_between_references_in_one_sql() {
             actual, expected,
             "independent scan results, filtered={filtered}"
         );
+        let registration = &context.base.reads.registration;
+        assert_eq!(registration.opened_count(), 1);
+        assert_eq!(registration.metrics_sample().scan_files, 1);
+        assert!(registration.memory().reserved() > 0);
         context.base.cache.close().await;
     }
     fixture.db.close().await.unwrap();
@@ -140,16 +143,6 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
             .files()
             .unwrap();
         assert_eq!(files.len(), 1, "one file spans more than one row block");
-        let tasks = files
-            .into_iter()
-            .map(|file| {
-                let count = file.data().row_count();
-                ScanTask::Base {
-                    file: Arc::new(FileScan::new(context.snapshot.visible_rows().file(file))),
-                    rows: 0..count,
-                }
-            })
-            .collect();
         let description = ScanDescription::new(
             context.schema.clone(),
             (0..context.schema.fields().len()).collect(),
@@ -159,7 +152,7 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
             None,
             None,
         );
-        let plan = Arc::new(ScanExec::new(context.clone(), tasks, description, None).unwrap());
+        let plan = Arc::new(ScanExec::new(context.clone(), description, None).unwrap());
         let batches = collect(plan, SessionContext::new().task_ctx())
             .await
             .unwrap();
@@ -536,4 +529,259 @@ async fn m9_fetch_across_files_stops_at_last_required_block() {
     assert_eq!(work.packed_scans, 0);
     assert_eq!(work.fill_rows[2], 16384);
     fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_plan_and_unpolled_stream_do_not_visit_base() {
+    let mut fixture = Fixture::new(8).await;
+    fixture.append(64, true).await;
+    let context = fixture.context(4).await;
+    let directory = &context
+        .snapshot
+        .view()
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .directory;
+    let before = directory.materialized_count();
+    let session = SessionContext::new();
+    let plan = KivoTable::new(context.clone())
+        .scan(&session.state(), None, &[], None)
+        .await
+        .unwrap();
+    let _display = format!("{plan:?}");
+    let stream = plan.execute(0, session.task_ctx()).unwrap();
+    assert_eq!(
+        directory.materialized_count() - before,
+        0,
+        "planning and execute before poll"
+    );
+    assert_eq!(fixture.reads(&context), (0, 0, 0, 0));
+    drop(stream);
+    drop(plan);
+    context.base.cache.close().await;
+    drop(context);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_filtered_limit_reports_partial_selection_and_unique_scan() {
+    let mut fixture = Fixture::new(8).await;
+    fixture.append(64, true).await;
+    let context = fixture.context(1).await;
+    let reg = &context.base.reads.registration;
+    let selected = sql(
+        context.clone(),
+        "SELECT id FROM scan_model WHERE v = 1 LIMIT 1",
+    )
+    .await;
+    assert_eq!(ids(&selected).len(), 1);
+    let sample = reg.metrics_sample();
+    assert_eq!(sample.scan_selection_incomplete, 1);
+    assert_eq!(sample.scan_files, 1);
+    assert_eq!(reg.opened_count(), 0);
+    assert!(sample.scan_selected_files > 0);
+    let all = sql(context.clone(), "SELECT id FROM scan_model WHERE v = 1").await;
+    assert_eq!(ids(&all), (1..64).step_by(2).collect::<Vec<_>>());
+    assert_eq!(reg.metrics_sample().scan_selection_incomplete, 1);
+    assert_eq!(
+        reg.metrics_sample().scan_selected_files - sample.scan_selected_files,
+        8
+    );
+    context.base.cache.close().await;
+    drop(context);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_one_owner_aligned_ranges_and_resume() {
+    let mut fixture = Fixture::new(65537).await;
+    fixture.append(65537, true).await;
+    let context = fixture.context(2).await;
+    crate::query::exec::scan::check_split_claims(context.clone()).await;
+    context.base.cache.close().await;
+    drop(context);
+    for p in [1, 2, 4] {
+        let context = fixture.context(p).await;
+        let expected = (0..65537).collect::<Vec<_>>();
+        let rows = sql(context.clone(), "SELECT id FROM scan_model").await;
+        assert_eq!(ids(&rows), expected);
+        let sample = context.base.reads.registration.metrics_sample();
+        assert_eq!(sample.scan_executed_files, 1);
+        assert!(sample.scan_tasks >= 2);
+        assert_eq!(sample.scan_base_opens, 1);
+        assert_eq!(sample.scan_footer_inits, 1);
+        assert_eq!(context.base.reads.registration.opened_count(), 0);
+        context.base.cache.close().await;
+    }
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_detached_refill_resumes_at_committed_position() {
+    use futures_util::future::BoxFuture;
+    use tokio::sync::Semaphore;
+
+    use crate::storage::analytics::read::{RangeSource, ReadBytes, ReadError, ReadRequest};
+    struct Paused {
+        source: Arc<dyn RangeSource>,
+        gate: Semaphore,
+    }
+    impl RangeSource for Paused {
+        fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>> {
+            Box::pin(async move {
+                let _permit = self.gate.acquire().await.unwrap();
+                self.source.read(request).await
+            })
+        }
+    }
+    let mut fixture = Fixture::with_shards(8, 2).await;
+    fixture.append(64, true).await;
+    for (sibling, cancel) in [(false, false), (true, false), (true, true)] {
+        let mut context = fixture.context(2).await;
+        let pause = Arc::new(Paused {
+            source: context.base.reads.source.clone(),
+            gate: Semaphore::new(0),
+        });
+        Arc::get_mut(&mut context).unwrap().base.reads.source = pause.clone();
+        let session = SessionContext::new();
+        let plan = KivoTable::new(context.clone())
+            .scan(&session.state(), None, &[], None)
+            .await
+            .unwrap();
+        let pool = context.base.reads.registration.memory();
+        let initial = pool.reserved();
+        let mut first = plan.execute(0, session.task_ctx()).unwrap();
+        let mut second = sibling.then(|| plan.execute(1, session.task_ctx()).unwrap());
+        assert!(futures_util::poll!(first.try_next()).is_pending());
+        if let Some(other) = &mut second {
+            assert!(futures_util::poll!(other.try_next()).is_pending());
+        }
+        drop(first);
+        if !sibling {
+            assert_eq!(pool.reserved(), initial, "abandoned page reservation")
+        }
+        let second = second.unwrap_or_else(|| plan.execute(1, session.task_ctx()).unwrap());
+        if cancel {
+            context.base.reads.registration.cancel();
+            assert!(second.try_collect::<Vec<_>>().await.is_err());
+            assert!(matches!(
+                context.base.reads.registration.stop_reason(),
+                crate::domain::error::EngineError::Cancelled
+            ));
+            drop(plan);
+            assert_eq!(pool.reserved(), 0);
+            context.base.cache.close().await;
+            continue;
+        }
+        pause.gate.add_permits(1);
+        let batches = second.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(ids(&batches), (0..64).collect::<Vec<_>>());
+        assert_eq!(
+            context
+                .base
+                .reads
+                .registration
+                .metrics_sample()
+                .scan_executed_files,
+            8
+        );
+        drop((batches, plan));
+        context.base.cache.close().await;
+    }
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_scan_window_is_independent_of_file_count() {
+    use crate::query::snapshot::QuerySnapshot;
+    let mut fixture = Fixture::new(8).await;
+    fixture.append(8, true).await;
+    let mut prior = None;
+    for (count, shard_rows) in [(16384, 1024), (32768, 1024), (16384, 16)] {
+        let mut objects = Default::default();
+        let (files, level) =
+            crate::format::zonemap::scan_fixture(count, shard_rows, &mut objects).await;
+        fixture.objects.objects.lock().unwrap().extend(objects);
+        let mut context = fixture.context(4).await;
+        let mut view = context.snapshot.view().as_ref().clone();
+        let mut dirs = view.directories().unwrap().as_ref().clone();
+        dirs.files = Some(files.clone());
+        view.directories = Some(Arc::new(dirs));
+        Arc::get_mut(&mut context).unwrap().snapshot =
+            Arc::new(QuerySnapshot::new(Arc::new(view), None));
+        let summary = crate::query::exec::scan::scan_window(context.clone(), count).await;
+        let reads = {
+            let calls = fixture.objects.ranges.lock().unwrap();
+            let mut last = None;
+            let mut runs = 0;
+            let mut footers = 0;
+            for call in &calls.requests {
+                if last != Some(&call.key) {
+                    runs += 1;
+                    last = Some(&call.key);
+                }
+                let objects = fixture.objects.objects.lock().unwrap();
+                if call.range.end + 10 == objects[&call.key].identity.length {
+                    footers += 1;
+                }
+            }
+            assert_eq!(footers, runs);
+            if level > 0 {
+                assert!(calls.requests.len() > 2 * runs);
+            }
+            calls.requests.len()
+        };
+        eprintln!("WINDOW files={count} depth={level} slots={summary:?} directory_gets={reads}");
+        assert!(reads >= 2);
+        assert_eq!(files.directory.materialized_count(), count as usize);
+        if shard_rows == 1024 {
+            assert_eq!(*prior.get_or_insert((level, summary)), (level, summary));
+        } else {
+            assert!(level > prior.unwrap().0);
+        }
+        context.base.cache.close().await;
+    }
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_small_file_uses_one_range_and_no_warm_opens() {
+    for size in [8192, 16384] {
+        let mut fixture = Fixture::new(size).await;
+        fixture.append(size as u64, true).await;
+        let context = fixture.context(4).await;
+        let reg = &context.base.reads.registration;
+        let query = "SELECT id FROM scan_model";
+        let expected = ids(&sql(context.clone(), query).await);
+        assert_eq!(expected, (0..size as u64).collect::<Vec<_>>());
+        let cold = reg.metrics_sample();
+        assert_eq!(
+            (
+                cold.scan_tasks,
+                cold.scan_base_opens,
+                cold.scan_footer_inits
+            ),
+            (1, 1, 1)
+        );
+        let origin = fixture.reads(&context);
+        let fills = context.base.cache.sample().work.fill_rows;
+        assert_eq!(ids(&sql(context.clone(), query).await), expected);
+        let warm = reg.metrics_sample();
+        assert_eq!(
+            (
+                warm.scan_tasks,
+                warm.scan_base_opens,
+                warm.scan_footer_inits
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(context.base.cache.sample().work.fill_rows, fills);
+        assert_eq!(fixture.reads(&context), origin);
+        context.base.cache.close().await;
+        drop(context);
+        fixture.db.close().await.unwrap();
+    }
 }

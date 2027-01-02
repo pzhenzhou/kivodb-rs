@@ -97,7 +97,7 @@ fn t7_covered_deletion_and_overlay_union_matches_model() {
     };
 
     let definition = increment_tests::definition();
-    for rows in [67, 131_079] {
+    for rows in [67, 8191, 8192, 8193, 65535, 65536, 65537, 131_079] {
         for seed in 0..4 {
             let object = |name: &str, kind| {
                 Arc::new(

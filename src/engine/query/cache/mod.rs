@@ -247,6 +247,37 @@ impl ReadCache {
         sample
     }
 
+    // The caller has reserved the encoded and decoded page through the
+    // last retained cursor frame. A cache hit still requires exact binding.
+    pub(super) fn directory_page(
+        &self,
+        reference: &crate::format::PageRef,
+    ) -> Option<crate::format::page::VerifiedPage> {
+        let offset = u32::try_from(reference.range().offset()).ok()?;
+        let key = StoreKey::new(reference.pack().object(), 7, offset);
+        let CacheValue::Directory(cached) = self.store.memory(&key)? else {
+            return None;
+        };
+        if cached.reference().as_ref() != reference {
+            return None;
+        }
+
+        Some((**cached).clone())
+    }
+
+    pub(super) fn admit_directory_page(&self, page: &crate::format::page::VerifiedPage) {
+        let reference = page.reference();
+        let Ok(offset) = u32::try_from(reference.range().offset()) else {
+            return;
+        };
+        let key = StoreKey::new(reference.pack().object(), 7, offset);
+        let bytes = reference
+            .decoded_bytes()
+            .saturating_add(reference.range().length());
+        let cached = Metadata::new(page.clone(), bytes as usize, self.store.backing.clone());
+        self.store.admit(key, CacheValue::Directory(cached));
+    }
+
     /// Footers are Rust values and never enter the disk tier.
     pub(super) fn footer(
         &self,

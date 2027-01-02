@@ -403,6 +403,24 @@ pub(in crate::query) async fn execute(
     }
     #[cfg(test)]
     bound.provider.record_tree(plan.as_ref());
+    // Inspect the final tree after all physical replacements and binding.
+    use datafusion::common::tree_node::TreeNode;
+    let mut scans = 0;
+    let mut repeated = false;
+    plan.apply(|node| {
+        if node.downcast_ref::<super::scan::ScanExec>().is_some()
+            || node.downcast_ref::<super::scan::PendingScan>().is_some()
+        {
+            scans += 1;
+        }
+        repeated |= node.downcast_ref::<super::pk::PkLookupExec>().is_some()
+            || node
+                .downcast_ref::<datafusion::physical_plan::recursive_query::RecursiveQueryExec>()
+                .is_some();
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map_err(from_sql)?;
+    registration.classify_scans(scans, repeated);
     let stream = execute_stream(plan, bound.task_context()).map_err(from_sql)?;
     let charge = MemoryConsumer::new("canonical query output").register(registration.memory());
     let provenance = memory::provenance(registration.memory()).expect("query memory view");

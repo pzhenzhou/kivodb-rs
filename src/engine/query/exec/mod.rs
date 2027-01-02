@@ -26,6 +26,6 @@ pub(crate) use self::cursor::RESULT_QUEUE;
 pub(crate) use self::mutation_lookup::{MutationMatches, MutationProjection, MutationRows};
 pub(in crate::query) use self::scan::ScanContext;
 #[cfg(test)]
-pub(in crate::query) use self::scan::{ScanExec, ScanTask};
+pub(in crate::query) use self::scan::ScanExec;
 #[cfg(test)]
 pub(in crate::query) use self::table::KivoTable;

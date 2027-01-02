@@ -807,3 +807,6 @@ fn materialize(
 }
 #[cfg(test)]
 mod tests;
+
+mod footer;
+pub(crate) use footer::VerifiedFooter;

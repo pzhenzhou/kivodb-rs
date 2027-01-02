@@ -717,6 +717,8 @@ pub use update::Change;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::scan_fixture;
 
 #[cfg(test)]
 pub fn read_deletions(

@@ -2,20 +2,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, StringArray, UInt64Array};
+use arrow_array::{ArrayRef, StringArray};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use vortex::expr::Expression;
 
 pub(super) use self::prune::BloomReader;
-use self::prune::ZonemapStatistics;
 use super::dynamic::extract::{DynamicPlan, VirtualDynamicColumn};
-use super::snapshot::{FileVisibility, QuerySnapshot};
+use super::snapshot::FileVisibility;
 use crate::common::schema::{FieldPath, LogicalType, TableDef};
-use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
 use crate::storage::analytics::FileState;
 
@@ -214,121 +210,9 @@ fn typed_literal<'a>(
         .then_some((FieldPath(path), value))
 }
 
-/// Base files that can contain rows of a query.
-pub(super) struct Candidates;
-
-/// The count includes files rejected by statistics before scan tasks are built.
-pub(super) struct Selected {
-    pub files: Vec<FileState>,
-    pub pruned: u64,
-}
-
-impl Candidates {
-    /// Unknown or unsupported statistics retain the candidate. The query still
-    /// evaluates the complete predicate over every selected visible row.
-    pub(super) async fn select(
-        snapshot: &QuerySnapshot,
-        predicate: Option<Arc<dyn PhysicalExpr>>,
-        schema: &SchemaRef,
-        blooms: &BloomReader,
-        dynamic_plan: Option<&DynamicPlan>,
-    ) -> Result<Selected, EngineError> {
-        let Some(zonemap) = snapshot
-            .view()
-            .directories()
-            .and_then(|directories| directories.files.as_ref())
-        else {
-            return Ok(Selected {
-                files: Vec::new(),
-                pruned: 0,
-            });
-        };
-        let files = zonemap.rows().map_err(|error| EngineError::Corruption {
-            reason: format!("zonemap files: {error}"),
-        })?;
-        let selected = |rows: Vec<crate::format::zonemap::FileRow<'_>>, pruned| {
-            let files = rows
-                .into_iter()
-                .map(|row| zonemap.materialize(row))
-                .collect::<Result<_, _>>()
-                .map_err(crate::domain::failure::corrupt)?;
-            Ok(Selected { files, pruned })
-        };
-        let Some(predicate) = predicate.filter(|_| !files.is_empty()) else {
-            return selected(files, 0);
-        };
-        let (predicate, columns) =
-            prune::rewrite(predicate, snapshot.view().schema(), schema, dynamic_plan)?;
-        let Some(pruning) = PruningPredicateBuilder::new()
-            .with_file_schema(columns.schema.clone())
-            .build(predicate)
-            .filter(|pruning| !pruning.always_true())
-        else {
-            return selected(files, 0);
-        };
-        let updates = snapshot.view().roots().updates();
-        let containers = updates
-            .base_files()
-            .collect::<std::collections::HashMap<_, _>>();
-        let dynamic = snapshot
-            .view()
-            .schema()
-            .fields()
-            .iter()
-            .find(|f| f.logical_type == crate::common::schema::LogicalType::Dynamic)
-            .map(|f| f.id);
-        let stats = ZonemapStatistics {
-            updates: &updates,
-            containers: &containers,
-            dynamic,
-            snapshot: zonemap,
-            files: &files,
-            columns: &columns,
-            selection: None,
-            blooms: None,
-        };
-        let mut keep = pruning
-            .prune(&stats)
-            .map_err(super::error::from_datafusion)?;
-        stats.preserve_errors(&mut keep);
-        let mut pruned = keep.iter().filter(|keep| !**keep).count() as u64;
-        let files: Vec<_> = files
-            .into_iter()
-            .zip(&keep)
-            .filter_map(|(file, keep)| keep.then_some(file))
-            .collect();
-        let Some(loaded) = blooms.load(snapshot, &columns, &pruning, &files).await? else {
-            return selected(files, pruned);
-        };
-        let selection = UInt64Array::from_iter_values(
-            keep.iter()
-                .enumerate()
-                .filter_map(|(index, keep)| keep.then_some(index as u64)),
-        );
-        let stats = ZonemapStatistics {
-            updates: &updates,
-            containers: &containers,
-            dynamic,
-            snapshot: zonemap,
-            files: &files,
-            columns: &columns,
-            selection: (pruned != 0).then_some(&selection),
-            blooms: Some(&loaded),
-        };
-        let mut keep = pruning
-            .prune(&stats)
-            .map_err(super::error::from_datafusion)?;
-        stats.preserve_errors(&mut keep);
-        pruned += keep.iter().filter(|keep| !**keep).count() as u64;
-        let files = files
-            .into_iter()
-            .zip(keep)
-            .filter_map(|(file, keep)| keep.then_some(file))
-            .collect();
-        selected(files, pruned)
-    }
-}
-
+mod candidates;
+mod pages;
+pub(super) use candidates::{Candidates, Position, Survivors};
 /// One output column requested from a base file or live Tail scan.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ProjectionSlot {

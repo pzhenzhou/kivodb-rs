@@ -607,6 +607,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new(file_rows: usize) -> Self {
+        Self::with_shards(
+            file_rows,
+            KivoConfig::default().checkpoint.zonemap_shard_rows,
+        )
+        .await
+    }
+
+    async fn with_shards(file_rows: usize, shard_rows: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = KivoConfig::default();
         config.wal.dir = dir.path().join("wal").to_string_lossy().into_owned();
@@ -614,6 +622,7 @@ impl Fixture {
         config.s3.bucket = "checkpoint-test".into();
         config.compaction.enabled = false;
         config.checkpoint.rows_per_file = file_rows;
+        config.checkpoint.zonemap_shard_rows = shard_rows;
         config.checkpoint.max_rows = file_rows * 8;
         config.checkpoint.max_files = 8;
         config.checkpoint.memory_bytes = 128 << 20;

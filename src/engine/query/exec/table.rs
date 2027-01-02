@@ -19,16 +19,14 @@ use datafusion::physical_plan::ExecutionPlan;
 
 use super::pk::PkLookupExec;
 use super::scan::description::ScanDescription;
-use super::scan::{PendingScan, ScanContext, ScanExec, ScanTask};
-use super::tail;
+use super::scan::{PendingScan, ScanContext, ScanExec};
 use crate::common::schema::TableDef;
-use crate::query::access::{BloomReader, FileProjection, PkKeys};
+use crate::query::access::{FileProjection, PkKeys};
 use crate::query::dynamic::extract::{self as dynamic_extract, DynamicPlan};
 #[cfg(test)]
 use crate::query::dynamic::probe as path_probe;
 use crate::query::dynamic::projection as path_projection;
 use crate::query::error::to_datafusion;
-use crate::query::source::FileScan;
 
 #[cfg(test)]
 #[derive(Debug, Default)]
@@ -402,65 +400,28 @@ impl KivoTable {
         } else {
             None
         };
-        let limit = description.limit;
-        let tail_filter = description.filter();
-        let blooms = BloomReader {
-            cache: context.base.cache.clone(),
-            reads: context.base.reads.clone(),
-            partitions: context.partitions,
-        };
         #[cfg(test)]
         self.selected();
-        let selected = description
-            .select(&context.snapshot, &blooms)
-            .await
-            .map_err(to_datafusion)?;
-        debug_assert_eq!(
-            selected.files.len() as u64 + selected.pruned,
-            context
+        if !description.filtered() {
+            let files = context
                 .snapshot
                 .view()
                 .directories()
-                .and_then(|directories| directories.files.as_ref())
-                .map_or(0, |files| files.directory.len() as u64),
-            "selection must account for every base file"
-        );
-        let mut tasks: Vec<ScanTask> = selected
-            .files
-            .into_iter()
-            .filter_map(|file| {
-                let count = file.data().row_count();
-                if count == 0 {
-                    return None;
-                }
-                let file = Arc::new(FileScan::new(rows.file(file)));
-                Some(ScanTask::Base {
-                    file,
-                    rows: 0..count,
-                })
-            })
-            .collect();
-        context.base.reads.registration.record_selected(tasks.len());
-        let tail_pages = tail::prune_pages(&context.snapshot, rows.tail(), &tail_filter);
-        let tail = tail::groups(tail_pages);
-        if let Some(limit) = limit {
-            let tail_rows: u64 = tail
-                .iter()
-                .flat_map(|pages| pages.iter())
-                .map(|page| page.live.cardinality())
-                .sum();
-            // All Tail rows are visible and unfiltered. Avoid admitting base
-            // work on another partition before the first Tail batch arrives.
-            if tail_rows >= limit as u64 {
-                tasks.clear();
-            }
-            tasks = tail.into_iter().map(ScanTask::Tail).chain(tasks).collect();
-        } else {
-            tasks.extend(tail.into_iter().map(ScanTask::Tail));
+                .and_then(|dirs| dirs.files.as_ref());
+            let count = files
+                .map(|s| s.counts())
+                .transpose()
+                .map_err(crate::format::format_error)
+                .map_err(to_datafusion)?
+                .unwrap_or_default();
+            context
+                .base
+                .reads
+                .registration
+                .record_selected(count.nonempty_files as usize);
         }
         Ok(Arc::new(ScanExec::new(
             context.clone(),
-            tasks,
             description,
             count,
         )?))

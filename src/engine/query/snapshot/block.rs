@@ -46,6 +46,30 @@ pub(super) fn check_block_masks(
         }
     }
     assert_eq!(&actual, expected);
+    for start in (0..rows).step_by(SELECTION_PAGE_ROWS) {
+        let end = rows.min(start + SELECTION_PAGE_ROWS as u64);
+        let pool =
+            crate::query::memory::QueryMemory::new(&crate::common::config::QueryConfig::default())
+                .unwrap()
+                .view("range".into(), (end - start) * 4 + 16384);
+        let work = MemoryConsumer::new("range selection").register(&pool);
+        let selection = blocks.range_selection(&(start..end), &work).unwrap();
+        let actual = match selection {
+            Visible::Nothing => vec![],
+            Visible::Rows(selection) => (start..end)
+                .filter(|i| selection.row_count_in_range(&(*i..*i + 1)) == 1)
+                .collect::<Vec<_>>(),
+        };
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .copied()
+                .filter(|i| (start..end).contains(i))
+                .collect::<Vec<_>>()
+        );
+        assert!(work.size() <= 8 * ((end - start) as usize / 2));
+    }
 }
 
 impl FileVisibility {
@@ -98,6 +122,71 @@ impl FileVisibility {
 }
 
 impl BlockVisibility {
+    /// Absolute indices apply only inside this Vortex row range. Never
+    /// publish them under the file-wide visible selection key.
+    pub(in crate::query) fn range_selection(
+        &self,
+        rows: &std::ops::Range<u64>,
+        charge: &MemoryReservation,
+    ) -> Result<Visible, EngineError> {
+        if self.hidden {
+            return Ok(Visible::Nothing);
+        }
+        if self.pages.is_empty() && self.overlay.is_none() && self.covered.is_empty() {
+            return Ok(Visible::Rows(Selection::All));
+        }
+        let start = usize::try_from(rows.start).map_err(|_| memory_error())?;
+        let end = usize::try_from(rows.end).map_err(|_| memory_error())?;
+        let len = end - start;
+        let scratch = charge.new_empty();
+        scratch
+            .try_grow(len.div_ceil(BLOCK_ROWS) * (BLOCK_ROWS / 8 + size_of::<BooleanBuffer>()))
+            .map_err(|_| memory_error())?;
+        let masks = (start..end)
+            .step_by(BLOCK_ROWS)
+            .map(|i| self.mask(i..end.min(i + BLOCK_ROWS)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::indices(start, len, &masks, charge)
+    }
+
+    fn indices(
+        start: usize,
+        len: usize,
+        masks: &[BooleanBuffer],
+        charge: &MemoryReservation,
+    ) -> Result<Visible, EngineError> {
+        let live = masks
+            .iter()
+            .map(BooleanBuffer::count_set_bits)
+            .sum::<usize>();
+        if live == 0 {
+            return Ok(Visible::Nothing);
+        }
+        if live == len {
+            return Ok(Visible::Rows(Selection::All));
+        }
+        let count = live.min(len - live);
+        charge
+            .try_grow(count * size_of::<u64>())
+            .map_err(|_| memory_error())?;
+        let include = live == count;
+        let mut ids = Vec::with_capacity(count);
+        for (block, mask) in masks.iter().enumerate() {
+            let origin = start + block * BLOCK_ROWS;
+            ids.extend(
+                mask.iter()
+                    .enumerate()
+                    .filter_map(|(i, set)| (set == include).then_some((origin + i) as u64)),
+            );
+        }
+        let ids = StrictSortedBuffer::try_new(Buffer::from(ids)).map_err(failure::corrupt)?;
+        Ok(Visible::Rows(if include {
+            Selection::IncludeByIndex(ids)
+        } else {
+            Selection::ExcludeByIndex(ids)
+        }))
+    }
+
     pub(in crate::query) fn selection(
         &self,
         charge: &MemoryReservation,

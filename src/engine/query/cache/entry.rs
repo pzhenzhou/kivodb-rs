@@ -117,6 +117,7 @@ pub(in crate::query) enum CacheValue {
     Tail(Arc<SealedTailBlock>),
     Footer(super::CachedFooter),
     Bloom(Arc<super::Metadata<Bloom>>),
+    Directory(Arc<super::Metadata<crate::format::page::VerifiedPage>>),
     SelectionPages(Arc<super::Metadata<BTreeMap<u64, SelectionPage>>>),
     Visible(Arc<super::Metadata<Option<Selection>>>),
 }
@@ -130,6 +131,7 @@ impl CacheValue {
             Self::Tail(tail) => tail.weight(),
             Self::Footer(cached) => cached.bytes,
             Self::Bloom(value) => value.weight(),
+            Self::Directory(value) => value.weight(),
             Self::SelectionPages(value) => value.weight(),
             Self::Visible(value) => value.weight(),
         }
@@ -146,6 +148,7 @@ impl Code for CacheValue {
             Self::Column(_)
             | Self::Tail(_)
             | Self::Footer(_)
+            | Self::Directory(_)
             | Self::Bloom(_)
             | Self::SelectionPages(_)
             | Self::Visible(_) => Err(Error::new(ErrorKind::Unsupported, "value is memory-only")),

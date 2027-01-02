@@ -104,6 +104,8 @@ impl BaseScan {
             rows,
             charge,
         } = prepared;
+        let single_output =
+            ordered || rows.start != 0 || rows.end != file.visibility.file().data().row_count();
         let inferred = self
             .executor
             .session()
@@ -181,7 +183,7 @@ impl BaseScan {
                     })?,
                     None => adapter,
                 };
-            let batches = open_adapter(adapter.as_ref(), context, ordered)?;
+            let batches = open_adapter(adapter.as_ref(), context, single_output)?;
             let schema = output.clone();
             #[cfg(test)]
             let history = file.visibility.schema.identity().clone();
@@ -312,7 +314,7 @@ impl BaseScan {
             }
             None => adapter,
         };
-        let batches = open_adapter(adapter.as_ref(), context, ordered)?;
+        let batches = open_adapter(adapter.as_ref(), context, single_output)?;
         let schema = output.clone();
         let visibility = file.visibility.clone();
         let (early, late) = OutputGroup::split(&schema, slots, plan.output_builds, &mut residual)

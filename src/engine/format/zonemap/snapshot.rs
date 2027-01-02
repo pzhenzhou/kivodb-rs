@@ -77,6 +77,18 @@ impl Snapshot {
             .map(Some)
     }
 
+    pub(crate) fn scan_row(
+        &self,
+        position: FilePosition,
+        shard: &super::Shard,
+    ) -> Result<FileRow<'_>, FormatError> {
+        Ok(FileRow {
+            id: self.directory.row_id(position)?,
+            rows: shard.row_count(position.row)?,
+            position,
+        })
+    }
+
     pub(crate) fn rows(&self) -> Result<Vec<FileRow<'_>>, FormatError> {
         let mut rows = Vec::with_capacity(self.directory.len());
         for shard in 0..self.directory.shard_count() {
@@ -99,13 +111,17 @@ impl Snapshot {
     }
 
     pub(crate) fn materialize(&self, row: FileRow<'_>) -> Result<FileState, FormatError> {
+        self.scan_file(row, &self.directory.stored(row.position.shard)?.shard)
+    }
+
+    pub(crate) fn scan_file(
+        &self,
+        row: FileRow<'_>,
+        shard: &super::Shard,
+    ) -> Result<FileState, FormatError> {
         #[cfg(test)]
         self.directory.record_materialized();
-        let entry = self.directory.stored(row.position.shard)?.shard.entry(
-            &self.layout,
-            row.position.row,
-            usize::MAX,
-        )?;
+        let entry = shard.entry(&self.layout, row.position.row, usize::MAX)?;
         let root = self.root(row.id, row.rows)?;
         FileState::new(root.domain().0, root.domain().1, entry.file, root.clone())
             .map(|file| file.with_patches(entry.patches))
@@ -190,6 +206,31 @@ impl Snapshot {
 }
 
 impl Directory {
+    /// A single shard already has a complete generation-bound local route.
+    /// Verify the aggregate before skipping the redundant pack read.
+    pub(crate) fn scan_roots(&self) -> Result<Option<&super::Roots>, FormatError> {
+        if self.trees.generation == 0 {
+            return Ok(None);
+        }
+        let root = self.trees.files.as_ref().ok_or_else(bad)?;
+        if self.shard_count() == 1 {
+            if root.entries() != 1
+                || root.summary() != &crate::format::SubtreeSummary::Files(self.stats)
+            {
+                return Err(bad());
+            }
+            return Ok(None);
+        }
+        Ok(Some(&self.trees))
+    }
+
+    pub(crate) fn scan_shard_bytes(&self, index: usize) -> Result<usize, FormatError> {
+        if self.shards.projected.is_some() {
+            return Ok(self.raw(index)?.len());
+        }
+        Ok(self.stored(index)?.shard.memory_bytes())
+    }
+
     fn counts(
         &self,
         roots: &imbl::OrdMap<String, Arc<SelectionRoot>>,

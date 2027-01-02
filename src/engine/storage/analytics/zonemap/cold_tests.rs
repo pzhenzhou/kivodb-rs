@@ -16,6 +16,7 @@ use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::tree::{Mutation, PageSet, Tree};
 #[derive(Default)]
 struct Store {
+    page_cap: Option<ArtifactCaps>,
     objects: Mutex<HashMap<ObjectKey, Object>>,
     pages: Mutex<PageSet>,
     reads: Mutex<Vec<(String, u64)>>,
@@ -152,6 +153,9 @@ impl Store {
             return None;
         }
         let mut limits = AnalyticsFormatLimits::reader_limits();
+        if let Some(cap) = self.page_cap {
+            limits.directory_page = cap;
+        }
         Roots::limit_pack(
             &mut limits,
             ArtifactCaps {
@@ -232,82 +236,8 @@ async fn cold_paged_file_metadata_has_bounded_waves() {
     let resources = crate::directory::bbtree::ExactResources::new(Default::default()).unwrap();
     let mut prior = None;
     for count in [100, 10000, 16384, 32768] {
-        let store = Arc::new(Store::default());
-        let layout = layout();
-        let entries = (0..count)
-            .map(|id| entry(id, id * 10, id * 10 + 5))
-            .collect::<Vec<_>>();
-        let mut shards = Vec::new();
-        // Small configured shards force several scheduling waves at 10K.
-        for (number, entries) in entries.chunks(1024).enumerate() {
-            let shard = Shard::build(&layout, entries).unwrap();
-            let object = store.save(
-                &format!("zonemap-shard-{number}"),
-                shard.encode(caps()).unwrap(),
-            );
-            shards.push(StoredShard {
-                object,
-                shard: Arc::new(shard),
-            });
-        }
-        let directory = Directory::new(shards).unwrap();
-        let files = store
-            .publish(
-                DirectoryKind::Files,
-                directory
-                    .test_shards()
-                    .iter()
-                    .map(|s| Mutation {
-                        key: s.shard.key(0).unwrap().directory_key(),
-                        expected: Default::default(),
-                        value: Some(s.leaf().unwrap()),
-                    })
-                    .collect(),
-                None,
-            )
-            .await;
-        let trees = Roots {
-            files,
-            deletions: None,
-            generation: 1,
-            schema: [2; 32],
-        };
-        let deletions = store.save(
-            "deletions",
-            trees.encode_deletions(&layout, caps()).unwrap(),
-        );
-        let index = store.save(
-            "zonemap-index",
-            trees.encode_index(&layout, &deletions, caps()).unwrap(),
-        );
-        let expected = directory
-            .test_shards()
-            .iter()
-            .map(|shard| shard.object.length())
-            .sum::<u64>()
-            + index.length()
-            + deletions.length();
-        let shard_count = directory.shards.len();
-        // Drop all decoded source arrays before the cold load.
-        drop((directory, entries));
-        let (loaded, metrics) = load(
-            store.as_ref(),
-            LoadRequest {
-                pages: store.as_ref(),
-                generation: 1,
-                schema: [2; 32],
-                project: Some(&|| resources.projection_writer(dir.path())),
-                index,
-                deletions,
-                layout,
-                caps: caps(),
-                budget: 256 << 20,
-                retention: Retained::new(()),
-            },
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .unwrap();
+        let (loaded, metrics, store, expected, shard_count) =
+            cold_snapshot(count, 1024, &resources, &dir).await;
         assert_eq!(loaded.directory.len(), count as usize);
         assert_eq!(loaded.directory.resident_shards(), 0);
         let retained = loaded.directory.lookup_bytes();
@@ -593,4 +523,123 @@ async fn sparse_generation_crosses_flat_directory_limits_and_traces_every_pack()
             assert!(pack_bytes > 4 << 20);
         }
     }
+}
+
+async fn cold_snapshot(
+    count: u64,
+    shard_rows: usize,
+    resources: &Arc<crate::directory::bbtree::ExactResources>,
+    dir: &tempfile::TempDir,
+) -> (
+    Arc<Snapshot>,
+    crate::storage::analytics::zonemap::LoadMetrics,
+    Arc<Store>,
+    u64,
+    usize,
+) {
+    let store = Arc::new(Store {
+        // Force an internal root with the small-shard scan fixture.
+        page_cap: (shard_rows == 16).then_some(ArtifactCaps {
+            encoded: 64 << 10,
+            decoded: 256 << 10,
+        }),
+        ..Default::default()
+    });
+    let layout = layout();
+    let entries = (0..count)
+        .map(|id| entry(id, id * 10, id * 10 + 5))
+        .collect::<Vec<_>>();
+    let mut shards = Vec::new();
+    // Small configured shards force several scheduling waves at 10K.
+    for (number, entries) in entries.chunks(shard_rows).enumerate() {
+        let shard = Shard::build(&layout, entries).unwrap();
+        let object = store.save(
+            &format!("zonemap-shard-{number}"),
+            shard.encode(caps()).unwrap(),
+        );
+        shards.push(StoredShard {
+            object,
+            shard: Arc::new(shard),
+        });
+    }
+    let directory = Directory::new(shards).unwrap();
+    let files = store
+        .publish(
+            DirectoryKind::Files,
+            directory
+                .test_shards()
+                .iter()
+                .map(|s| Mutation {
+                    key: s.shard.key(0).unwrap().directory_key(),
+                    expected: Default::default(),
+                    value: Some(s.leaf().unwrap()),
+                })
+                .collect(),
+            None,
+        )
+        .await;
+    let trees = Roots {
+        files,
+        deletions: None,
+        generation: 1,
+        schema: [2; 32],
+    };
+    let deletions = store.save(
+        "deletions",
+        trees.encode_deletions(&layout, caps()).unwrap(),
+    );
+    let index = store.save(
+        "zonemap-index",
+        trees.encode_index(&layout, &deletions, caps()).unwrap(),
+    );
+    let expected = directory
+        .test_shards()
+        .iter()
+        .map(|shard| shard.object.length())
+        .sum::<u64>()
+        + index.length()
+        + deletions.length();
+    let shard_count = directory.shards.len();
+    // Drop all decoded source arrays before the cold load.
+    drop((directory, entries));
+    let (loaded, metrics) = load(
+        store.as_ref(),
+        LoadRequest {
+            pages: store.as_ref(),
+            generation: 1,
+            schema: [2; 32],
+            project: Some(&|| resources.projection_writer(dir.path())),
+            index,
+            deletions,
+            layout,
+            caps: caps(),
+            budget: 256 << 20,
+            retention: Retained::new(()),
+        },
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+
+    (loaded, metrics, store, expected, shard_count)
+}
+
+pub(crate) async fn scan_fixture(
+    count: u64,
+    shard_rows: usize,
+    objects: &mut HashMap<ObjectKey, Object>,
+) -> (Arc<Snapshot>, u8) {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = crate::directory::bbtree::ExactResources::new(Default::default()).unwrap();
+    let (loaded, _, store, _, _) = cold_snapshot(count, shard_rows, &resources, &dir).await;
+    let level = store
+        .pages
+        .lock()
+        .unwrap()
+        .get(loaded.directory.trees.files.as_ref().unwrap())
+        .unwrap()
+        .binding()
+        .level;
+    objects.extend(store.objects.lock().unwrap().drain());
+    (loaded, level)
 }

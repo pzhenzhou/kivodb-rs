@@ -188,12 +188,14 @@ async fn a2_tail_groups_skip_overwritten_pages_and_empty_tables() {
     let display = physical_plan::displayable(plan.as_ref())
         .one_line()
         .to_string();
-    assert!(display.contains("tasks=1"), "{display}");
+    assert!(display.contains("lazy ranges, partitions=1"), "{display}");
+    let before = table.read_sample().scan_tail_tasks;
     drop(plan);
     assert_eq!(
         ids(&read(&table, indexed("SELECT id FROM tail_groups ORDER BY id")).await),
         model.keys().copied().collect::<Vec<_>>()
     );
+    assert_eq!(table.read_sample().scan_tail_tasks - before, 1);
     db.close().await.unwrap();
 }
 

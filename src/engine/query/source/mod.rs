@@ -181,6 +181,8 @@ struct FileFooters {
     base: ObjectInput,
     fixed: ObjectInput,
     fixed_input: OnceCell<VortexFile>,
+    base_input: Arc<OnceCell<VortexFile>>,
+    _descriptor: Option<MemoryReservation>,
     dynamic: ObjectInput,
     sparse: OnceCell<Arc<columns::SparseInput>>,
 }
@@ -194,6 +196,79 @@ struct PreparedRows {
 }
 
 impl FileScan {
+    pub(super) fn admitted(
+        visibility: FileVisibility,
+        reads: &QueryReads,
+    ) -> Result<Self, EngineError> {
+        let charge = MemoryConsumer::new("active scan file").register(reads.registration.memory());
+        let state = visibility.file();
+        let data = state.data();
+        let (lower, upper) = data.cluster_bounds();
+        let objects = state
+            .patches()
+            .objects()
+            .chain([data.data(), data.metadata()])
+            .map(|o| size_of::<crate::format::ObjectRef>() + o.key().len() + o.version().len() + 32)
+            .sum::<usize>();
+        let bytes = objects
+            + state.patches().directory_bytes()
+            + state.patches().packs().count() * size_of::<PatchInput>()
+            + size_of::<FileFooters>()
+            + size_of::<Self>()
+            + size_of::<FileVisibility>()
+            + data.file_id().len() * 4
+            + lower.len() * 3
+            + upper.len()
+            + visibility.dynamic.as_ref().map_or(0, |d| d.len());
+        charge.try_grow(bytes).map_err(from_datafusion)?;
+        let mut file = Self::new(visibility);
+        Arc::get_mut(&mut file.footers)
+            .expect("new scan file")
+            ._descriptor = Some(charge);
+        Ok(file)
+    }
+
+    /// The estimate only sizes future work. Decoder and cache reservations
+    /// still admit actual inputs, masks and output independently.
+    pub(super) fn range_width(
+        &self,
+        projection: &FileProjection,
+        filter: &filter::ScanFilter,
+        target: usize,
+    ) -> u64 {
+        use crate::format::{PATCH_ROWS, SELECTION_PAGE_ROWS};
+        let rows = PATCH_ROWS as usize;
+        let fields = self.visibility.schema.fields();
+        let slots = projection
+            .with_inputs(&filter.inputs(), fields.len())
+            .slots_or_all(fields.len());
+        let mut bytes = filter.mask_bytes(rows) + rows / 2 + 512;
+        for slot in slots {
+            let (index, ty) = match slot {
+                ProjectionSlot::Virtual(v) => (v.source_index, v.target_type),
+                ProjectionSlot::Real(i) => (
+                    i,
+                    crate::storage::relation::arrow_type(&fields[i].logical_type),
+                ),
+            };
+            if self.visibility.file().data().row_count() > 2 * PATCH_ROWS
+                && fields[index].logical_type == crate::common::schema::LogicalType::Dynamic
+            {
+                return PATCH_ROWS;
+            }
+            let Some(space) = sizing::conversion_space(&ty, rows) else {
+                return PATCH_ROWS;
+            };
+            bytes = bytes
+                .saturating_add(space)
+                .saturating_add(sizing::metadata_space(&ty, rows));
+            if self.visibility.field_patched(fields[index].id) {
+                bytes = bytes.saturating_add(rows * size_of::<u64>())
+            }
+        }
+        (target / bytes.max(1)).clamp(1, SELECTION_PAGE_ROWS / rows) as u64 * PATCH_ROWS
+    }
+
     /// A projection has a single physical schema. Split a mixed scan lazily
     /// so that a root dependency in one block cannot widen an adjacent leaf.
     pub(super) fn mixed_windows(
@@ -265,17 +340,29 @@ impl BaseScan {
         {
             return Ok(stream);
         }
-        let visible = self.visible(file).await?;
-        let selection = match visible.as_ref().as_ref() {
-            Visible::Nothing => return Ok(empty(output)),
-            Visible::Rows(selection) if selection.row_count_in_range(&rows) == 0 => {
-                return Ok(empty(output));
-            }
-            Visible::Rows(selection) => selection.clone(),
-        };
         let pool = self.reads.registration.memory();
         let charge = Arc::new(MemoryConsumer::new("scan segments").register(pool));
-        let opened = self.open(file, charge.clone()).await?;
+        let split = rows.start != 0 || rows.end != file.visibility.file().data().row_count();
+        let selection = if split {
+            self.block_visibility(file)
+                .await?
+                .range_selection(&rows, &charge)?
+        } else {
+            match self.visible(file).await?.as_ref().as_ref() {
+                Visible::Nothing => Visible::Nothing,
+                Visible::Rows(s) => Visible::Rows(s.clone()),
+            }
+        };
+        let Visible::Rows(selection) = selection else {
+            return Ok(empty(output));
+        };
+        let opened = if split {
+            self.block_input(file, &file.footers.base_input, false)
+                .await?
+                .clone()
+        } else {
+            self.open(file, charge.clone()).await?
+        };
         self.project(
             file,
             PreparedRows {
@@ -606,7 +693,7 @@ impl BaseScan {
             .await
             .map_err(from_vortex)?;
         if input.opened.set(()).is_ok() {
-            self.reads.registration.record_scan_file(object);
+            self.reads.registration.record_scan_file(object)?;
         }
         let segments = FileSegments::for_footer(
             self.cache.file(object.clone()),

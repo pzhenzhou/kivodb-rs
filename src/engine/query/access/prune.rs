@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use arrow_select::{concat, take};
+use arrow_select::take;
 use datafusion::common::Column as LogicalColumn;
 use datafusion::common::pruning::PruningStatistics;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -38,13 +38,14 @@ pub(super) struct PruningColumns {
     strict: Vec<Option<String>>,
 }
 
-/// One container per file, in Snapshot::files() order. Physical statistics
+/// One container per file in one authenticated shard. Physical statistics
 /// cover visible rows even after deletions, so their bounds remain conservative.
 pub(super) struct ZonemapStatistics<'a> {
     pub(super) updates: &'a crate::index::UpdateSegment,
     pub(super) containers: &'a HashMap<&'a str, &'a crate::index::Container>,
     pub(super) dynamic: Option<u64>,
     pub(super) snapshot: &'a zonemap::Snapshot,
+    pub(super) shard: &'a zonemap::Shard,
     pub(super) files: &'a [zonemap::FileRow<'a>],
     pub(super) columns: &'a PruningColumns,
     /// Original shard row ordinals for the second pass's surviving files.
@@ -59,10 +60,7 @@ impl ZonemapStatistics<'_> {
         member: Option<&crate::domain::path::CanonicalPath>,
     ) -> bool {
         self.dynamic.is_some_and(|id| {
-            let Ok(stored) = self.snapshot.directory.stored(f.position.shard) else {
-                return true;
-            };
-            let shard = &stored.shard;
+            let shard = self.shard;
             (shard.block_field(f.position.row, id)
                 && shard
                     .patch_bindings(f.position.row, f.rows)
@@ -112,28 +110,18 @@ impl ZonemapStatistics<'_> {
             Statistic::Nulls => &DataType::UInt64,
         };
         let name = zonemap::statistic_name(kind, path);
-        let directory = &self.snapshot.directory;
-        let arrays = (0..directory.shard_count())
-            .map(|i| {
-                let stored = directory.stored(i).ok()?;
-                let array = stored.shard.batch().column_by_name(&name)?;
-                (array.data_type() == expected).then(|| array.clone())
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let refs = arrays.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-        let values = concat::concat(&refs).ok()?;
+        let values = self.shard.batch().column_by_name(&name)?;
+        if values.data_type() != expected {
+            return None;
+        }
         let values = match self.selection {
             Some(selection) => take::take(values.as_ref(), selection, None).ok()?,
-            None => values,
+            None => values.slice(self.files.first()?.position.row, self.files.len()),
         };
         let id = path.0[0];
         let masked = |file: &zonemap::FileRow<'_>| {
             (matches!(kind, Statistic::Nulls) || path.0.len() > 1)
-                && directory
-                    .stored(file.position.shard)
-                    .map_or(true, |stored| {
-                        stored.shard.block_field(file.position.row, id)
-                    })
+                && self.shard.block_field(file.position.row, id)
         };
         if !self.files.iter().any(masked)
             && !self
@@ -283,6 +271,7 @@ impl BloomReader {
         snapshot: &QuerySnapshot,
         columns: &PruningColumns,
         predicate: &PruningPredicate,
+        shard: &zonemap::Shard,
         files: &[zonemap::FileRow<'_>],
     ) -> Result<Option<LoadedBlooms>, EngineError> {
         let view = snapshot.view();
@@ -354,11 +343,7 @@ impl BloomReader {
         for (file, state) in files.iter().enumerate() {
             let position = state.position;
             for (column, (_, key)) in wanted.iter().enumerate() {
-                if let Some(object) = zonemap
-                    .directory
-                    .stored(position.shard)
-                    .map_err(failure::corrupt)?
-                    .shard
+                if let Some(object) = shard
                     .bloom(
                         &zonemap.layout,
                         position.row,
@@ -404,7 +389,7 @@ impl BloomReader {
                     }
                 }
             })
-            .buffer_unordered(self.partitions);
+            .buffer_unordered(self.partitions.min(self.reads.concurrency));
         let mut failure = None;
         while let Some(result) = pending.next().await {
             match result {

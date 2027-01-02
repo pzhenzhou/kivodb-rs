@@ -378,7 +378,11 @@ impl BaseScan {
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
 
-        let input = Arc::new(OnceCell::new());
+        let input = if exact.is_none() {
+            file.footers.base_input.clone()
+        } else {
+            Arc::new(OnceCell::new())
+        };
         let footer = async {
             if file.footers.base.cached.get().is_none() {
                 if let Some(footer) = self
@@ -437,15 +441,17 @@ impl BaseScan {
 
         let excluded = if exact.is_none()
             && filter.has_row_filter()
-            && rows.end - rows.start > WINDOW as u64
+            && file.visibility.file().data().row_count() > WINDOW as u64
         {
-            self.excluded_blocks(file, filter, options, &plan).await
+            self.excluded_blocks(file, filter, options, &plan, rows)
+                .await
         } else {
             Vec::new()
         };
         let cursor = Cursor {
             phases: load::PhasePlan::build(&reads, &predicate),
             clean_block: false,
+            first_block: rows.start as usize / WINDOW,
             excluded,
             sparse_blocks: Default::default(),
             resolved: vec![None; reads.len()],
@@ -487,6 +493,9 @@ impl BaseScan {
                         break;
                     }
                     output = base.next_block(&mut cursor).await.map_err(to_datafusion)?;
+                    if output.is_none() {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 Ok(None)
             },
@@ -522,6 +531,7 @@ type PatchKey = (u64, Option<CanonicalPath>);
 struct Cursor {
     phases: [load::PhasePlan; 2],
     clean_block: bool,
+    first_block: usize,
     excluded: Vec<bool>,
     resolved: Vec<Option<FieldRead>>,
     sparse_blocks: std::collections::BTreeMap<PatchKey, Arc<super::columns::SparseInput>>,
@@ -703,7 +713,7 @@ impl BaseScan {
         let end = (origin + WINDOW).min(cursor.rows.end as usize);
         let range = start..end;
         cursor.rows.start = end as u64;
-        if cursor.excluded.get(block) == Some(&true) {
+        if cursor.excluded.get(block - cursor.first_block) == Some(&true) {
             self.cache.observations().record_skipped_block();
             return Ok(None);
         }

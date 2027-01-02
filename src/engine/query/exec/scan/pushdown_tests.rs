@@ -81,12 +81,20 @@ fn m9_native_pushdown_binds_the_active_leaf_at_each_partition_count() {
                     .execute(0, Arc::new(TaskContext::default()))
                     .is_err()
             );
+            let unbound = active.clone().reset_state().unwrap();
+            assert!(
+                unbound
+                    .execute(0, Arc::new(TaskContext::default()))
+                    .is_err()
+            );
             pending
                 .bind(Arc::new(
                     EmptyExec::new(pending.schema()).with_partitions(partitions),
                 ))
                 .unwrap();
             assert!(pending.execute(0, Arc::new(TaskContext::default())).is_ok());
+            let reset = active.clone().reset_state().unwrap();
+            assert!(reset.execute(0, Arc::new(TaskContext::default())).is_ok());
         }
     }
 }

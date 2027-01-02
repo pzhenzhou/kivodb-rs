@@ -349,6 +349,7 @@ fn shared_shards_retain_one_metadata_charge_until_last_view_releases() {
 
 #[path = "../../storage/analytics/zonemap/cold_tests.rs"]
 mod cold;
+pub(crate) use cold::scan_fixture;
 
 #[test]
 fn single_file_selection_round_trip_rejects_wrong_domain_and_preserves_shards() {

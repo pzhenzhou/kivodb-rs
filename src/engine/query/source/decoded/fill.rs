@@ -94,7 +94,7 @@ impl BaseScan {
         Ok(result)
     }
 
-    pub(super) async fn block_input<'a>(
+    pub(in crate::query::source) async fn block_input<'a>(
         &self,
         file: &'a FileScan,
         input: &'a OnceCell<VortexFile>,

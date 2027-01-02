@@ -57,6 +57,7 @@ pub(crate) struct QueryMetrics {
     scan_partition_max_ns: AtomicU64,
     scan_poll_max_ns: AtomicU64,
     scan_selected_files: AtomicU64,
+    scan_selection_incomplete: AtomicU64,
     scan_executed_files: AtomicU64,
     scan_tasks: AtomicU64,
     scan_tail_tasks: AtomicU64,
@@ -92,6 +93,11 @@ impl QueryMetrics {
         self.scan_partition_max_ns
             .fetch_max(active, Ordering::Relaxed);
         self.scan_poll_max_ns.fetch_max(longest, Ordering::Relaxed);
+    }
+
+    pub(super) fn incomplete(&self) {
+        self.scan_selection_incomplete
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_selected(&self, files: usize) {
@@ -194,6 +200,7 @@ impl QueryMetrics {
             scan_service_ns: self.scan_service_ns.load(Ordering::Relaxed),
             scan_partition_max_ns: self.scan_partition_max_ns.load(Ordering::Relaxed),
             scan_poll_max_ns: self.scan_poll_max_ns.load(Ordering::Relaxed),
+            scan_selection_incomplete: self.scan_selection_incomplete.load(Ordering::Relaxed),
             scan_selected_files: self.scan_selected_files.load(Ordering::Relaxed),
             scan_executed_files: self.scan_executed_files.load(Ordering::Relaxed),
             scan_tasks: self.scan_tasks.load(Ordering::Relaxed),
@@ -238,7 +245,11 @@ pub struct ReadSample {
     pub scan_partition_max_ns: u64,
     /// Longest scan partition poll since startup.
     pub scan_poll_max_ns: u64,
-    /// Base files selected before LIMIT scheduling.
+    /// Filtered scan executions dropped before candidate selection reached the end.
+    pub scan_selection_incomplete: u64,
+    /// Nonempty Base files at planning for unfiltered scans. Filtered scans
+    /// count confirmed candidates as they advance. Early termination can
+    /// leave a prefix. Exact lookups count their selected file groups.
     pub scan_selected_files: u64,
     /// Base inputs started, once across all ranges.
     pub scan_executed_files: u64,

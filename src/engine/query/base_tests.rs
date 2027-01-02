@@ -43,8 +43,9 @@ pub(crate) async fn assert_range_tasks(service: &QueryService, snapshot: QuerySn
         files.iter().any(|file| file.data().row_count() > 16_384),
         "expected a file larger than one 16,384-row split"
     );
+    let registration = tests::registration();
     let context = service.context(
-        &tests::registration(),
+        &registration,
         &Arc::new(snapshot),
         QueryLimits {
             memory_bytes: 1 << 20,
@@ -57,7 +58,10 @@ pub(crate) async fn assert_range_tasks(service: &QueryService, snapshot: QuerySn
     let text = physical_plan::displayable(plan.as_ref())
         .one_line()
         .to_string();
-    assert!(text.contains(&format!("tasks={count},")), "{text}");
+    assert!(text.contains("lazy ranges, partitions=1"), "{text}");
+    let sample = registration.metrics_sample();
+    assert_eq!(sample.scan_selected_files, count as u64);
+    assert_eq!(sample.scan_tasks, 0);
 }
 
 async fn injected(

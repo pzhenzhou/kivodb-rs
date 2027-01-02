@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::spill_file::SpillFile;
 use tokio::sync::watch;
 
@@ -246,6 +246,7 @@ impl Registry {
         }
         Ok(Arc::new(Registration {
             opened: Default::default(),
+            unique_scan: Default::default(),
             entry,
             registry: self.clone(),
             metrics: input.metrics,
@@ -336,11 +337,17 @@ fn poisoned() -> EngineError {
     }
 }
 
+struct Opened {
+    objects: Mutex<std::collections::HashSet<Arc<crate::format::ObjectRef>>>,
+    charge: MemoryReservation,
+}
+
 /// Shared by the query task and the result cursor. The last holder removes
 /// the entry and records the query's metrics.
 #[must_use]
 pub(crate) struct Registration {
-    opened: Mutex<std::collections::HashSet<Arc<crate::format::ObjectRef>>>,
+    unique_scan: std::sync::atomic::AtomicBool,
+    opened: std::sync::OnceLock<Opened>,
     entry: Arc<Entry>,
     registry: Arc<Registry>,
     metrics: Arc<QueryMetrics>,
@@ -409,16 +416,62 @@ impl Registration {
         self.metrics.record_footer_init();
     }
 
-    pub(crate) fn record_scan_file(&self, object: &Arc<crate::format::ObjectRef>) {
-        // Aliases can own independent inputs for the same immutable object.
-        if self
-            .opened
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(object.clone())
-        {
-            self.metrics.scan_file();
+    pub(super) fn incomplete_selection(&self) {
+        self.metrics.incomplete();
+    }
+
+    /// A single traversal has one ObjectInput for each physical object.
+    /// Recursive terms and aliases must share exact identities from first open.
+    pub(super) fn classify_scans(&self, scans: usize, repeated: bool) {
+        self.unique_scan
+            .store(scans == 1 && !repeated, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn opened_count(&self) -> usize {
+        self.opened.get().map_or(0, |opened| {
+            opened.objects.lock().expect("opened objects").len()
+        })
+    }
+
+    pub(crate) fn record_scan_file(
+        &self,
+        object: &Arc<crate::format::ObjectRef>,
+    ) -> Result<(), EngineError> {
+        if !self.unique_scan.load(Ordering::Acquire) {
+            let opened = self.opened.get_or_init(|| Opened {
+                objects: Mutex::default(),
+                charge: MemoryConsumer::new("opened object identities").register(self.memory()),
+            });
+            if opened
+                .objects
+                .lock()
+                .map_err(|_| poisoned())?
+                .contains(object)
+            {
+                return Ok(());
+            }
+            // Cover retained strings and the hash buckets during growth.
+            let bytes = object.key().len()
+                + object.version().len()
+                + size_of::<crate::format::ObjectRef>()
+                + 128;
+            opened
+                .charge
+                .try_grow(bytes)
+                .map_err(super::error::from_datafusion)?;
+            let first = opened
+                .objects
+                .lock()
+                .map_err(|_| poisoned())?
+                .insert(object.clone());
+            if !first {
+                opened.charge.shrink(bytes);
+                return Ok(());
+            }
         }
+        self.metrics.scan_file();
+        Ok(())
     }
 
     pub(crate) fn record_scan_bytes(&self, bytes: u64) {
