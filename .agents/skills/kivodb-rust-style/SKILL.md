@@ -1,24 +1,57 @@
 ---
 name: kivodb-rust-style
-description: Write, test, review, or refactor KivoDB Rust code. Apply project conventions, module design, concurrency safety, style migration, and deslop-please diagnostics.
+description: Use when writing, testing, reviewing, or refactoring KivoDB Rust code or resolving deslop-please findings.
 ---
 
 # KivoDB Rust style
 
-## Authority
+## Decision order
 
-Apply [AGENTS.md](../../../AGENTS.md) and the [engineering contracts](../../engineering-contracts.md) first.
-Then use the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)
-with [KivoDB deviations](references/deviations.md). Use the
+Apply these priorities to every Rust change and review, including private
+functions. Use idiomatic Rust throughout. After correctness and engineering
+contracts, performance takes priority over style preferences and brevity.
+
+1. **Preserve correctness and engineering contracts.** Follow [AGENTS.md](../../../AGENTS.md)
+   and the [engineering contracts](../../engineering-contracts.md). Preserve
+   failure distinctions, publication order and resource limits. For
+   performance-sensitive paths, follow [performance design](../kivodb-performance-design/SKILL.md).
+   Choose by measured results for the target workload and budget. Rule out
+   shifts of cost to other paths. Measure any claimed speedup.
+2. **Give each rule one authoritative implementation.** Look for the existing
+   predicate, conversion or calculation. Ask which paths must change together.
+   Route them through one decision. Keep similar code separate when its rules
+   can change independently.
+3. **Protect invariants with types and ownership.** Validate untrusted input
+   at the boundary. Let internal callers rely on the validated type.
+   Make invalid states unrepresentable where possible. Give each transition
+   and resource a clear owner through completion.
+4. **Keep the main flow readable in place.** Use local bindings and blocks for
+   steps that only make sense together. A long function with one clear job is
+   fine. Inline a helper if it forces a jump and hides no decision or obligation.
+5. **Extract real boundaries and shared decisions.** Isolate a shared rule,
+   state transition or resource lifetime. A self-contained algorithm can
+   justify a function even with one caller. Judge the boundary by what callers
+   can safely ignore. Line counts and call counts alone cannot decide it.
+6. **Use idiomatic Rust.** Prefer borrowing, pattern matching and `?` where
+   they express the contract. Use closures and iterators for transformations,
+   filters and aggregates. Keep a loop or batch operation when it makes effects
+   clearer or avoids extra work. See [style rules §11](references/style-rules.md#11-expressions-iteration-and-other-implementation-details).
+7. **Use simplicity as the final tie-breaker.** Choose the simplest
+   implementation only when the preceding requirements hold and correctness
+   and measured performance are equivalent.
+
+## Sources and scope
+
+Use the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)
+with [KivoDB deviations](references/deviations.md). Apply only the
+[Microsoft guidelines](https://microsoft.github.io/rust-guidelines/) cited in
+this skill, within their stated scope. For gaps, see the
 [Rust Style Guide](https://doc.rust-lang.org/style-guide/) and
-[Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) for gaps.
-Record each new deviation and obtain review. Valid reasons are a project
-requirement, a Chromium, Android or Fuchsia restriction, or Google's own exception.
+[Rust API Guidelines](https://rust-lang.github.io/api-guidelines/).
 
-| Visibility | API rules |
-| --- | --- |
-| Library `pub` | Binding library rules |
-| `pub(crate)` and narrower | Application code. Strong recommendations. Prefer direct implementations for current callers. |
+API design rules bind library `pub` items. For `pub(crate)` and narrower
+items, treat them as strong recommendations. Prefer direct implementations
+for current callers.
 
 ## Required reading
 
@@ -28,30 +61,18 @@ tasks overlap. Read all five references for a full review.
 | Trigger | Reference |
 | --- | --- |
 | Any Rust change or review | [Style rules](references/style-rules.md) for the constructs and tests involved |
-| Module, interface, state, configuration, or ownership decisions | [Module design](references/module-design.md), including its review procedure |
+| Module, interface, state, configuration, or ownership decisions | [Module design](references/module-design.md), including §3 for module boundary changes |
 | Locks, threads, async code, cancellation, resource lifetimes, or concurrent tests | [Concurrency](references/concurrency.md) |
-| Applying or changing a Google exception | [Deviations](references/deviations.md) |
+| Applying or changing a Google exception or project deviation | [Deviations](references/deviations.md) |
 | Lints, diagnostics, or structural debt | [Tooling](references/tooling.md) and the module design rules |
-
-For performance-sensitive code also follow [performance design](../kivodb-performance-design/SKILL.md).
-Measure any claimed speedup.
-
-## Review risks
-
-Check these risks on changed lines in addition to the applicable reference rules.
-
-- Import types directly and qualify functions by module. Follow the three glob exceptions. Avoid obscure abbreviations. Split large files by responsibility around 1,000 lines.
-- Use named fields for distinct meanings, newtypes for confusable identities, and enums for ambiguous flags or mutually exclusive states. Give each decision, fact, and constant one owner. Require a caller for each interface item. Remove forwarding that adds no abstraction.
-- Return matchable errors for external data and fallible I/O. Reserve panic for internal bugs. Prefer `expect("reason")` over `unwrap()` for production invariants. Never depend on `catch_unwind` for correctness or cleanup.
-- Fail the component on mutex poison. Never read poisoned state. Default to `std::sync::Mutex`. Justify async locks. Build outside critical sections, swap protected state inside, then release old state outside. Keep publication and cache guards clear of waiting, I/O, bulk work, allocation, and callbacks.
-- Mark resource owners `#[must_use]`. Check cancellation safety at every `select!` and timeout. Accepted work must retain an owner through completion. Force test interleavings with hooks or barriers and control time with Tokio's paused clock. Never order events with sleeps or assert wall time.
-- Reuse adopted frameworks and general-purpose structures under the engineering contracts. Resolve structural findings by project contracts first, module design second, and tool heuristics last. Review and justify allowlist exceptions.
 
 ## Changes and reviews
 
-Apply the rules to new code without reformatting unrelated code. Run the
+Apply the rules to changed code. Keep unrelated cleanup out of the diff. Run the
 [repository gates](../../repository-guide.md#verification-gates).
 Report each finding with location, rule and section, consequence, and correction.
+For duplication, identify the decision that could drift. For a proposed
+extraction, name the knowledge or obligation it removes from the caller.
 Separate existing migration candidates from defects in the change.
 
 ## Style migration

@@ -2,12 +2,8 @@
 
 Project rules refer to the [engineering contracts](../../../engineering-contracts.md).
 
-The other reference files set rules for syntax and signatures. This file sets
-rules for the level above them: what a module hides, how wide its interface
-is, where a module boundary goes, and how many entities represent one
-concept. Use it when you add a module, a trait, a public or `pub(crate)`
-function, a configuration key, or a field that holds state, and when you
-review a change that does.
+Use the [decision order](../SKILL.md#decision-order) for individual functions.
+This reference covers module boundaries, interfaces and state.
 
 ## Contents
 
@@ -72,15 +68,17 @@ an encoding or an ordering rule, the decision has leaked: a change in one
 module breaks the other, and no compiler error shows it. Move the decision into
 one module and give the other an operation or a type instead of the knowledge.
 
-Examples in the code: `object_store::VerifiedBytes` keeps "these bytes were
-checked" inside one type; only the verifying constructor can make it.
-`object_store` holds no publication policy (its module comment says so); the
-Catalog and the checkpoint owner hold it.
+Check for duplicate decisions inside that module too. For example, two
+constructors that accept different buffer types can share the same size
+limit check. A change to the inclusive bound should have one implementation
+site. Keep input conversion and any resource transfer in the appropriate path.
 
-The engineering contracts assign specific decisions.
-Configuration lives in `common::config`, Vortex encoding and row-domain logic
-live under engine storage, and object I/O adapters do not own publication
-protocols. This rule extends it to every design decision.
+Conversely, catalog and checkpoint publication both use object I/O.
+Each owner decides how to resolve its own publication outcome. Combining
+their policies in the I/O adapter would couple independent protocols.
+
+See the [engineering contracts](../../../engineering-contracts.md#source-layout-and-module-boundaries)
+for the assigned owners.
 
 ### 1.2 Split modules by knowledge, not by execution order
 
@@ -120,10 +118,9 @@ it a real job. Give a pass-through variable to the lower layer directly: put it
 in the object that the lower layer already owns, or in a context struct that
 the layers already share.
 
-A forwarding method is acceptable when it exists to make a boundary, for
-example a trait that the consumer defines, and an adapter that implements it.
-
-The engineering contracts prohibit forwarding traits.
+A short delegation can implement a real contract. Examples include a
+consumer-defined adapter and a `TryFrom` implementation that routes input
+to the validating constructor ([style rules](style-rules.md#6-types)).
 
 ### 1.5 Adjacent layers have different abstractions
 
@@ -157,20 +154,13 @@ first caller wanted?
 
 Name and shape the operation after the module's own job, so that the second
 caller does not need a special case. Do not add generality that no caller uses.
-The book's chapter "General-Purpose Modules are Deeper" argues for a somewhat
-general interface; in KivoDB the limit is the current callers. For
-`pub(crate)` code, simple and direct code comes before speculative reuse (the
-class table in `SKILL.md`).
 
 ### 1.8 Split files by responsibility, not functions into fragments
 
-Review question: does a reader need to read the new small function together
-with its caller to understand either?
-
-The 1,000-line file limit (style-rules §1) is a limit on files. Meet it by
-moving a responsibility into its own module. Do not meet it by splitting one
-function into several shallow functions that only make sense together. A long
-function with one clear job is acceptable.
+The [file size guideline](style-rules.md#1-code-organization-and-imports)
+applies to files. Move a cohesive responsibility with the state and decisions
+it owns. Keep the function boundaries that the [decision order](../SKILL.md#decision-order)
+justifies.
 
 ### 1.9 Remove an error case by its semantics, never by hiding it
 
@@ -272,11 +262,11 @@ update both, and the first path that updates only one makes them disagree.
 
 The rule has three parts.
 
-**2.3.1 No meaningless combinations.** When one state is spread across several
-fields (`Option` next to `Option`, `bool` next to `Option`, `Option<bool>`),
-the type allows combinations that the protocol forbids, and every reader must
-know which combinations to ignore. Use one enum. Each variant carries exactly
-the data that is valid in that state.
+#### 2.3.1 No meaningless combinations
+
+If separate flags or optional fields allow states that the protocol forbids,
+each reader must know which combinations to ignore. Use one enum. Each variant
+carries exactly the data that is valid in that state.
 
 ```rust
 // Bad: `paused_at` without `pause`, or `catalog` together with
@@ -304,8 +294,9 @@ A `bool` field is acceptable for a fact that is independent of every other
 field. An `Option<bool>` is almost always a three-state enum with names
 (style-rules §4).
 
-**2.3.2 No synonymous representations.** Two fields, two variants or two
-values must not mean the same thing.
+#### 2.3.2 No synonymous representations
+
+Two fields, two variants or two values must not mean the same thing.
 
 | Form | Example | Correction |
 |---|---|---|
@@ -319,9 +310,10 @@ Signals in code: a condition written as `a || b` where `a` and `b` mean the
 same, a write such as `a |= b` that keeps two fields in step, or a comment
 that says "also set X".
 
-**2.3.3 One outcome, one channel.** Each outcome of an operation goes through
-exactly one channel: the `Ok` value, the `Err` value, or a panic for an
-internal bug (style-rules §5). Do not report one outcome both ways.
+#### 2.3.3 One outcome, one channel
+
+Give each outcome one channel. Use `Ok` for a normal result and `Err` for
+a failure. Reserve panics for internal bugs ([style rules §5](style-rules.md#5-error-reporting)).
 
 ```rust
 // Bad: a rejection can arrive as `Err(EngineError::Rejected)` or as
@@ -337,12 +329,8 @@ fn submit(batch: Batch) -> Result<Outcome, EngineError>; // rejection is only Er
 fn find(key: &Key) -> Result<Option<Row>, EngineError>; // absence is only Ok(None)
 ```
 
-Choose the channel by the outcome category: a normal result is in `Ok`,
-including absence that is a normal answer (style-rules §5 `Option`); a failure
-that `engineering-contracts.md` defines (invalid input, resource exhaustion, conflict,
-corruption, unknown outcome and the others) is in `Err`, including absence of
-something that the operation requires. Document the choice on the function
-when a caller could expect the other channel.
+Use `Ok(None)` when absence is a normal answer. Return `Err` when a required
+object is missing. Document the choice when a caller could expect either.
 
 ### 2.4 One invariant is protected by one lock or one atomic
 
@@ -412,8 +400,8 @@ For a change that adds or changes a module boundary:
    that owns it (1.1). Two names mean a leak.
 3. List the new interface items. For each, name the caller that needs it
    (1.3). No caller means remove it.
-4. Read each new method. Mark the ones that only forward (1.4) or that repeat
-   the layer below (1.5).
+4. Check for duplicate implementations inside the owner (1.1), forwarding
+   without a contract (1.4) and repeated layers (1.5).
 5. List the new configuration keys. For each, give the reason that an operator
    must choose it (1.6).
 6. List the new or changed state fields. For each, name its concept and that
@@ -424,7 +412,5 @@ For a change that adds or changes a module boundary:
 7. For each new or changed function result, list its outcomes and the one
    channel of each (2.3.3).
 8. Search for a second definition of each new constant and name (2.5, 2.6).
-9. Report each finding with the file and line, the rule, the knowledge that
-   leaks or the cost the caller pays, and the corrected form, as `SKILL.md`
-   "When you review code" requires. For structural fixes flagged by
-   `deslop-please`, include a before/after diagram.
+9. Follow [Changes and reviews](../SKILL.md#changes-and-reviews) and the
+   [diagnostic reporting rules](tooling.md#deslop-please).

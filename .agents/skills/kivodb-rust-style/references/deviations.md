@@ -1,11 +1,9 @@
 # Deviations from the Google Rust Style Guide
 
-Project rules refer to the [engineering contracts](../../../engineering-contracts.md).
-
-This file lists every deviation. Outside this file, the
-[Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)
-applies. A new deviation needs one of the three reasons in SKILL.md, a new row
-here, and review.
+Follow the [source order](../SKILL.md#sources-and-scope). Record each new
+departure from Google here and obtain review. Identify the project requirement,
+platform restriction or explicit Google exception. Distinguish a local policy
+from an exception that Google grants.
 
 ## 1 Deviations
 
@@ -13,6 +11,7 @@ here, and review.
 |---|---|---|---|
 | Libraries prefer generics over `dyn Trait` | Static dispatch is the default. `Arc<dyn Trait>` is used only at a demonstrated dynamic injection boundary, where a type parameter would spread into the signatures of a non-generic owner. | Scope of the Google rule | The Google rule addresses function parameters. `engineering-contracts.md` requires that business logic not construct concrete backends, and tests replace these dependencies with fixtures. |
 | Prefer small crates and a flat file layout | One crate with five top-level directories | Project structure contract; Chromium-only rule | `engineering-contracts.md` defines the source layout. |
+| [Do not call `catch_unwind`](https://google.github.io/styleguide/rustguide.html#catch-unwind) | Only the reviewed exception in [style rules §11](style-rules.md#11-expressions-iteration-and-other-implementation-details) | Project requirement | A critical entry point can mark its component failed if it catches a panic during unwinding. |
 
 ## 2 Rules that do not apply
 
@@ -33,7 +32,6 @@ These are not deviations. An exception in the Google guide covers them.
 | Avoid `Rc` and `Arc` | Allowed when the alternative is unreasonably complex | Immutable snapshots shared across Tokio tasks, resource leases, injected adapters ([style-rules.md](style-rules.md) §3). |
 | Error types should be `Copy` | Not possible with non-`Copy` fields such as `String` | `EngineError` carries context strings and object identities. |
 | Report broken invariants with `panic!` | A codebase can avoid panics and use `Result` | KivoDB uses this option ([style-rules.md](style-rules.md) §5). |
-| Do not call `catch_unwind` | Defense in depth that nothing depends on | The only allowed use ([style-rules.md](style-rules.md) §11). |
 
 ## 4 Google rules that conflict with existing code habits
 
@@ -48,4 +46,3 @@ Migrate them with the refactoring procedure in SKILL.md, one rule at a time:
 - An enum instead of a non-obvious `bool` parameter
   ([style-rules.md](style-rules.md) §4).
 - No abbreviations ([style-rules.md](style-rules.md) §9).
-- `catch_unwind` only as defense in depth ([style-rules.md](style-rules.md) §11).

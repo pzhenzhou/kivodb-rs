@@ -10,10 +10,9 @@ Project rules refer to the [engineering contracts](../../../engineering-contract
 4. Testing principles
 5. Cancellation safety
 
-Concurrent code in KivoDB has three goals in this order: correct, readable, then
-fast. A faster design that a reader cannot verify is not acceptable. `engineering-contracts.md`
-holds the binding resource and ownership contracts; this file adds coding,
-performance and testing rules on top of them.
+Follow the [decision order](../SKILL.md#decision-order). Reviewers must be
+able to verify ownership, synchronization and cancellation safety before
+comparing performance.
 
 Google's concurrency section has one general rule (do not read a poisoned
 mutex). Its other rules apply only to Chromium or Fuchsia (see
@@ -44,7 +43,7 @@ and from the measurement method in the `kivodb-performance-design` skill.
 | Document what the lock protects | The struct that owns a lock says, in a doc comment, which invariants the lock protects and which fields must change together. |
 | Document lock order | When code can hold two locks at once, the owning struct documents the order. Code acquires locks only in that order. Prefer designs that never hold two locks. |
 | Make guard scope visible | Limit a guard to a block, or end it with `drop(guard)` before the next step. Do not rely on the end of a long function to release it. Do not shadow a guard variable. |
-| Do not leak guards | Do not return a `MutexGuard` from an accessor. Use `with_foo(\|foo\| ...)` or return a cloned `Arc` snapshot. |
+| Do not leak guards | Do not return a `MutexGuard` from an accessor. Read the required value or clone the snapshot under the lock. Release the guard before invoking a callback (§3 P2). |
 | Name the linearization point | Where a protocol decides an outcome under a lock (a pin against a retirement, a publish against a flush), a comment names that point and the check it makes. |
 | Use descriptive names | A guard that lives longer than a few lines gets a name such as `publication` or `checkpoint_state`, not `p` or `s`. |
 

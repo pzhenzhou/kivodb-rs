@@ -3,6 +3,12 @@
 Tools enforce rules for every contributor and every agent, so prefer a tool
 check to a written rule wherever one exists.
 
+Fix a new finding at its cause. For a justified local lint exception, prefer
+`#[expect(lint, reason = "...")]` on the smallest applicable item when the
+diagnostic is reliable. An unfulfilled expectation exposes a stale exception.
+See [M-LINT-OVERRIDE-EXPECT](https://microsoft.github.io/rust-guidelines/guidelines/universal/#M-LINT-OVERRIDE-EXPECT).
+The separate `deslop-please` review rules below still apply.
+
 ## rustfmt
 
 `rustfmt.toml` enforces import granularity (`Module`), import grouping
