@@ -440,3 +440,17 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         built.roots.estimated_bytes()
     );
 }
+
+#[test]
+fn advancing_completion_uses_the_write_pool_past_12227_files() {
+    let mut config = crate::common::config::KivoConfig::default();
+    config.resources.memory_limit = Some(512 << 20);
+    config.resources.local_disk_space = Some(8 << 30);
+    config.resolve_resources().unwrap();
+    let write = &config.write;
+    for files in [12_226, 12_227, 1_000_000] {
+        let (reserved, capacity) = IndexSnapshot::completion_bytes(write, files).unwrap();
+        assert!(reserved <= write.index_handoff_bytes);
+        assert_eq!(capacity, 12_226);
+    }
+}

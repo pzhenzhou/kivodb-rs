@@ -109,6 +109,10 @@ impl ObjectBytes {
         &self.0
     }
 
+    pub(crate) fn into_bytes(self) -> bytes::Bytes {
+        self.0
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

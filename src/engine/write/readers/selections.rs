@@ -1,10 +1,33 @@
 use arrow_buffer::{BooleanBuffer, Buffer};
 
 use super::*;
-use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection};
+use crate::common::config::ArtifactCaps;
+use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection, SelectionPage};
 use crate::format::zonemap::selection;
 use crate::format::{SelectionMode, SelectionPayload, selection_span};
 use crate::index::base::{DeletionRequest, DeletionSource};
+
+impl<S: MetadataObjects> ObjectReader<S> {
+    /// Checkpoint and compaction read the same authenticated file. Only its
+    /// individual nested pages use the smaller selection page limits.
+    pub(in crate::write) async fn file_selection(
+        &self,
+        object: &ObjectRef,
+        domain: &Domain,
+        caps: ArtifactCaps,
+        deadline: Instant,
+    ) -> Result<std::collections::BTreeMap<u64, SelectionPage>, EngineError> {
+        let bytes = self.object(object, caps.encoded, deadline).await?;
+        selection::decode_authenticated(
+            bytes,
+            object,
+            domain,
+            self.format.limits().selection_page,
+            caps,
+        )
+        .map_err(format_error)
+    }
+}
 
 impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
     fn page(&self, r: DeletionRequest) -> BoxFuture<'_, Result<RowSelection, EngineError>> {
@@ -25,8 +48,8 @@ impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
                 SelectionMode::Flat(object) => {
                     let mut caps = self.format.limits().zonemap;
                     caps.decoded = caps.decoded.min(r.output_bytes);
-                    let encoded_cap = caps.encoded.min(r.output_bytes);
-                    bound("analytics object", object.length(), encoded_cap)?;
+                    caps.encoded = caps.encoded.min(r.output_bytes);
+                    bound("analytics object", object.length(), caps.encoded)?;
                     let pages = match &self.selection_cache {
                         Some(cache) => {
                             cache
@@ -40,24 +63,15 @@ impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
                                         lease: r.lease.clone(),
                                     },
                                     expired,
-                                    || self.object(object, encoded_cap, r.deadline),
+                                    || self.object(object, caps.encoded, r.deadline),
                                 )
                                 .await?
                         }
-                        None => {
-                            let bytes = self.object(object, encoded_cap, r.deadline).await?;
-                            Arc::new(
-                                selection::decode(
-                                    bytes,
-                                    object,
-                                    &domain,
-                                    self.format.limits().selection_page,
-                                    caps,
-                                )
-                                .map_err(format_error)?
+                        None => Arc::new(
+                            self.file_selection(object, &domain, caps, r.deadline)
+                                .await?
                                 .into(),
-                            )
-                        }
+                        ),
                     };
                     if pages.values().map(|p| p.cardinality()).sum::<u64>()
                         != r.file.deleted().cardinality()

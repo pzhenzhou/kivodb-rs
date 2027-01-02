@@ -9,6 +9,7 @@ use crate::common::identity::CommitSeq;
 /// physical proposal, so these counters carry no map-height assumption.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RemapDemand {
+    pub replacements: u128,
     pub fixed: u128,
     pub member_cells: u128,
     pub member_path_bytes: u128,

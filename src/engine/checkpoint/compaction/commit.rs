@@ -280,7 +280,7 @@ fn added_deletions(before: &[u64], after: &[u64]) -> Result<Vec<u64>, EngineErro
     Ok(added)
 }
 
-async fn deleted(
+pub(crate) async fn deleted(
     source: &dyn DeletionSource,
     snapshot: Arc<DirectorySnapshot>,
     file: FileState,
@@ -305,7 +305,7 @@ async fn deleted(
                 snapshot: snapshot.clone(),
                 file: file.clone(),
                 number,
-                output_bytes: snapshot.format.limits().selection_page.decoded,
+                output_bytes: snapshot.format.limits().zonemap.decoded,
                 deadline,
                 lease: lease.clone(),
             })

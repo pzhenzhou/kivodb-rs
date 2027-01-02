@@ -261,30 +261,21 @@ impl<S: DataObjects + 'static> Ready<S> {
         let pages = match file.deleted().mode() {
             SelectionMode::None => BTreeMap::new(),
             SelectionMode::Flat(object) => {
-                // Match the uncached deletion reader's per-request limits.
-                let mut caps = limits.zonemap;
-                caps.decoded = caps.decoded.min(limits.selection_page.decoded);
+                let caps = limits.zonemap;
                 let reader = ObjectReader {
                     objects: self.writer.objects(),
                     schema: self.view.schema().clone(),
                     format: format.clone(),
                     selection_cache: None,
                 };
-                let bytes = reader
-                    .object(
+                let pages = reader
+                    .file_selection(
                         object,
-                        caps.encoded.min(limits.selection_page.decoded),
+                        &row_selection::Domain::from_root(file.deleted()),
+                        caps,
                         deadline.ok_or_else(|| corrupt("selection deadline"))?,
                     )
                     .await?;
-                let pages = analytics::zonemap::selection::decode_authenticated(
-                    bytes,
-                    object,
-                    &row_selection::Domain::from_root(file.deleted()),
-                    limits.selection_page,
-                    caps,
-                )
-                .map_err(format_error)?;
                 if pages.values().map(SelectionPage::cardinality).sum::<u64>()
                     != file.deleted().cardinality()
                 {
@@ -491,4 +482,141 @@ fn selection_masks_match_page_membership_and_release_workspace() {
     assert_eq!(ledger.used("file metadata"), cap);
     drop(pages);
     assert_eq!(ledger.used("file metadata"), 0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn multi_page_file_selection_checkpoint_and_compaction_agree() {
+    use row_selection::{Domain, DomainKind, Membership, RowSelection};
+
+    use crate::api::{IndexTracker, Writer};
+    use crate::database::Database;
+    use crate::format::DataFileRef;
+    use crate::object_store::{MetadataObjects, ObjectBytes, ObjectKey, WriteCondition};
+    use crate::resources::{Retained, WorkLimit};
+    use crate::write::publication_tests::{Memory, configured, create_table};
+    use crate::write::tests::batch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), configured(&dir), "db".into())
+        .await
+        .unwrap();
+    let writer = create_table(&db, "pages").await;
+    let put = writer.put(batch(vec![1])).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
+    writer.request_checkpoint().unwrap().wait().await.unwrap();
+    writer.publish_checkpoint().unwrap().wait().await.unwrap();
+    let view = writer.read_view().unwrap();
+    let snapshot = view.directories().unwrap().clone();
+    let limits = snapshot.format.limits();
+    let id = &snapshot.identity;
+    // Exercise both sides of a page boundary without writing 65K data rows.
+    let rows = 65538;
+    let domain = Domain::new(
+        id.table_id.clone(),
+        id.history_id.clone(),
+        DomainKind::File("f".into()),
+        rows,
+    )
+    .unwrap();
+    let expected = Arc::new(vec![0, 65535, 65536]);
+    let selection =
+        RowSelection::new(domain.clone(), Membership::Positions(expected.clone())).unwrap();
+    let pages = (0..2)
+        .map(|n| {
+            (
+                n,
+                SelectionPage::from_selection(&selection, n, limits.selection_page)
+                    .unwrap()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let bytes =
+        analytics::zonemap::selection::encode(&pages, limits.selection_page, limits.zonemap)
+            .unwrap();
+    let stored = objects
+        .put(
+            ObjectKey::new("rust-analytics-1/checkpoint/test/selection-f").unwrap(),
+            ObjectBytes::new(bytes, limits.zonemap.encoded as usize).unwrap(),
+            WriteCondition::IfAbsent,
+        )
+        .await
+        .unwrap();
+    let object = Arc::new(
+        ObjectRef::new(
+            stored.key.as_str().into(),
+            stored.version.0,
+            stored.length,
+            stored.sha256,
+            ObjectKind::Selection,
+        )
+        .unwrap(),
+    );
+    let reader = ObjectReader {
+        objects,
+        schema: view.schema().clone(),
+        format: snapshot.format.clone(),
+        selection_cache: None,
+    };
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    assert_eq!(
+        reader
+            .file_selection(&object, &domain, limits.zonemap, deadline)
+            .await
+            .unwrap(),
+        pages
+    );
+    let reference = |kind| {
+        Arc::new(
+            ObjectRef::new(
+                "rust-analytics-1/checkpoint/test/data-f".into(),
+                "1".into(),
+                64,
+                [0; 32],
+                kind,
+            )
+            .unwrap(),
+        )
+    };
+    let data = DataFileRef::new(
+        "f".into(),
+        reference(ObjectKind::Data),
+        rows,
+        *view.schema().fingerprint(),
+        1,
+        [0; 32],
+        vec![0],
+        vec![1],
+        reference(ObjectKind::FileMetadata),
+        64,
+    )
+    .unwrap();
+    let root = SelectionRoot::new(
+        id.table_id.clone(),
+        id.history_id.clone(),
+        "f".into(),
+        rows,
+        expected.len() as u64,
+        SelectionMode::Flat(object),
+    )
+    .unwrap();
+    let file =
+        FileState::new(&id.table_id, &id.history_id, Arc::new(data), Arc::new(root)).unwrap();
+    let deleted = crate::checkpoint::compaction::commit::deleted(
+        &reader,
+        snapshot,
+        file,
+        deadline,
+        Retained::new(()),
+        &WorkLimit::new("two pages", 2),
+    )
+    .await
+    .unwrap();
+    tokio::time::resume();
+    assert_eq!(deleted, *expected);
+    drop(view);
+    db.close().await.unwrap();
 }

@@ -8,7 +8,7 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 
 use super::{bad, codec};
-use crate::common::config::ArtifactCaps;
+use crate::common::config::{AnalyticsFormatLimits, ArtifactCaps};
 use crate::format::row_selection::{Domain, SelectionPage};
 use crate::format::{FormatError, ObjectRef, PageShape};
 
@@ -20,6 +20,53 @@ fn schema() -> Arc<Schema> {
         ],
         [("kivodb.format", "analytics-file-selection/1")],
     ))
+}
+
+/// A positional deletion bitmap represents any subset of a page. The writer
+/// chooses the shortest admissible representation, so the bitmap IPC bound
+/// also bounds each binary value in the outer file.
+pub(crate) fn file_rows(limits: &AnalyticsFormatLimits) -> Result<usize, FormatError> {
+    use crate::format::{IpcBounds, SELECTION_PAGE_ROWS, selection_schema};
+    let shape = PageShape {
+        rows: 1,
+        file_keys: 0,
+        key_bytes: 0,
+        object_bytes: 0,
+        selection_items: 0,
+    };
+    let bitmap = IpcBounds::for_schema(&selection_schema(), shape)?;
+    let page = limits.selection_page;
+    let caps = limits.zonemap;
+    if !bitmap.fits(page.encoded, page.decoded) {
+        return Err(FormatError::ResourceExhausted("selection bitmap page"));
+    }
+    // Reserve file framing (fixed two-column schema and footer) separately
+    // from the record batch. Include the decoded map and its owned payloads.
+    let schema = schema();
+    let mut low = 0;
+    let mut high = 65536u64;
+    while low < high {
+        let rows = (low + high).div_ceil(2);
+        let outer = IpcBounds::for_schema(
+            &schema,
+            PageShape {
+                rows,
+                key_bytes: bitmap.encoded,
+                ..shape
+            },
+        )?;
+        if outer.encoded + 4096 <= caps.encoded
+            && outer.decoded + rows * (512 + bitmap.encoded) <= caps.decoded
+        {
+            low = rows;
+        } else {
+            high = rows - 1;
+        }
+    }
+    if low == 0 {
+        return Err(FormatError::ResourceExhausted("file deletion selection"));
+    }
+    Ok((low as usize).saturating_mul(SELECTION_PAGE_ROWS))
 }
 
 pub fn encode(
@@ -85,7 +132,10 @@ pub(crate) fn decode_authenticated(
     if bytes.len() as u64 != object.length() {
         return Err(bad());
     }
-    let batch = codec::decode_authenticated(bytes, schema(), caps, 65536)?;
+    let schema = schema();
+    let outer = codec::stored_page(&bytes, &schema, caps, 65536)?;
+    let mut remaining = caps.decoded - outer.reservation();
+    let batch = outer.decode(bytes, schema)?;
     let numbers = batch
         .column(0)
         .as_any()
@@ -101,7 +151,6 @@ pub(crate) fn decode_authenticated(
     }
     // The outer IPC preflight bounds the binary column. Nested decoded
     // entries also coexist with that column until the last page is valid.
-    let mut remaining = caps.decoded;
     let mut pages = BTreeMap::new();
     for row in 0..batch.num_rows() {
         let number = numbers.value(row);

@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::{fs, io, mem};
 
+use imbl::HashMap as PersistentMap;
+use serde::{Deserialize, Serialize};
+
 use crate::domain::error::EngineError;
 use crate::resources::{Claim, Lease, Ledger};
 
@@ -15,7 +18,58 @@ struct Retired {
 #[derive(Default)]
 struct Pending {
     head: Option<Box<Retired>>,
-    installed: HashMap<PathBuf, Arc<HashMap<PathBuf, Arc<Lease>>>>,
+    installed: HashMap<PathBuf, Installed>,
+}
+
+/// Identity of the immutable route file owned with the installed shard set.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Routes {
+    pub snapshot: u64,
+    pub id: u128,
+    pub count: u64,
+    pub digest: [u8; 32],
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Installed {
+    pub routes: Option<Routes>,
+    files: PersistentMap<PathBuf, Charge>,
+}
+#[derive(Clone)]
+struct Charge {
+    lease: Arc<Lease>,
+    lower: Arc<[u8]>,
+}
+
+impl Installed {
+    pub fn add(&mut self, file: &OwnedFile, lower: &[u8]) -> Result<(), EngineError> {
+        if !self.files.contains_key(file.path()) {
+            self.files.insert(
+                file.path.clone(),
+                Charge {
+                    lease: file.lease.clone().ok_or_else(failed)?,
+                    lower: lower.into(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    // Keep unchanged paths shared with the installed generation. Only a
+    // shard rewrite changes the index. Delta and carry commits skip this.
+    pub fn prune(&mut self, keep: impl Fn(&Path, &[u8]) -> bool) -> Vec<PathBuf> {
+        let mut retired = Vec::new();
+        for (path, charge) in &self.files {
+            if !keep(path, &charge.lower) {
+                retired.push(path.clone());
+            }
+        }
+        for path in &retired {
+            self.files.remove(path);
+        }
+        retired
+    }
 }
 /// Composition supplies the service ledger. The lock only links owned nodes;
 /// allocation, file I/O and lease release happen outside the critical section.
@@ -41,29 +95,76 @@ impl LocalFiles {
         }
     }
 
-    /// Installed files keep their disk charge after their last mmap closes.
+    fn charge(&self, path: &Path, bytes: u64) -> Result<Arc<Lease>, EngineError> {
+        let installed = self
+            .pending
+            .lock()
+            .map_err(|_| failed())?
+            .installed
+            .get(path.parent().ok_or_else(failed)?)
+            .and_then(|state| state.files.get(path))
+            .map(|charge| charge.lease.clone());
+        if let Some(lease) = installed {
+            return Ok(lease);
+        }
+        let claims = vec![Claim::global("exact local shards", bytes, self.limit)];
+        let lease = self
+            .ledger
+            .reserve(&mut self.ledger.lock(), claims, "exact shard build")?;
+        Ok(Arc::new(lease))
+    }
+
+    /// Never create an unlink-on-drop owner for an existing file before
+    /// admission succeeds. A resource error must preserve the installation.
+    pub fn restore(
+        self: &Arc<Self>,
+        path: &Path,
+        bytes: u64,
+        lower: &[u8],
+    ) -> Result<OwnedFile, EngineError> {
+        let lease = self.charge(path, bytes)?;
+        let file = OwnedFile {
+            path: path.to_owned(),
+            lease: Some(lease),
+            owner: self.clone(),
+        };
+        self.retain(&file, lower)?;
+        Ok(file)
+    }
+
+    pub fn current(&self, directory: &Path) -> Result<Installed, EngineError> {
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|_| failed())?
+            .installed
+            .get(directory)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// The publication owner serializes replacements for one history.
-    pub fn install(&self, directory: &Path, files: &[&OwnedFile]) -> Result<(), EngineError> {
-        let replacement: HashMap<_, _> = files
-            .iter()
-            .map(|file| Ok((file.path.clone(), file.lease.clone().ok_or_else(failed)?)))
-            .collect::<Result<_, EngineError>>()?;
-        let replacement = Arc::new(replacement);
+    pub fn install(
+        &self,
+        directory: &Path,
+        replacement: Installed,
+        retired: &[PathBuf],
+    ) -> Result<(), EngineError> {
         let previous = self
             .pending
             .lock()
             .map_err(|_| failed())?
             .installed
-            .insert(directory.to_path_buf(), replacement.clone());
+            .insert(directory.to_path_buf(), replacement);
         if let Some(previous) = previous {
-            for (path, lease) in previous.iter() {
-                // One reference belongs to the previous installed record. A live
-                // ReadView owns another reference and defers deletion to Drop.
-                if !replacement.contains_key(path) && Arc::strong_count(lease) == 1 {
+            for path in retired {
+                if let Some(charge) = previous.files.get(path)
+                    && Arc::strong_count(&charge.lease) == 1
+                {
                     self.retire(
                         Box::new(Retired {
                             path: path.clone(),
-                            _lease: Some(lease.clone()),
+                            _lease: Some(charge.lease.clone()),
                             next: None,
                         }),
                         |path| fs::remove_file(path),
@@ -74,29 +175,13 @@ impl LocalFiles {
         Ok(())
     }
 
-    pub fn retain(&self, file: &OwnedFile) -> Result<(), EngineError> {
-        let lease = file.lease.clone().ok_or_else(failed)?;
-        let directory = file.path.parent().ok_or_else(failed)?.to_path_buf();
-        let previous = self
-            .pending
-            .lock()
-            .map_err(|_| failed())?
-            .installed
-            .get(&directory)
-            .cloned();
-        let mut replacement = previous.as_deref().cloned().unwrap_or_default();
-        replacement.insert(file.path.clone(), lease);
-        let replacement = Arc::new(replacement);
-        // All installation and recovery mutations hold the service exact-work
-        // permit. File Drop only observes this registry.
-        let old = self
-            .pending
-            .lock()
-            .map_err(|_| failed())?
-            .installed
-            .insert(directory, replacement);
-        drop(old);
-        Ok(())
+    pub fn retain(&self, file: &OwnedFile, lower: &[u8]) -> Result<(), EngineError> {
+        let directory = file.path.parent().ok_or_else(failed)?;
+        let mut current = self.current(directory)?;
+        // Recovery may replace a missing shard under a fresh filename.
+        current.routes = None;
+        current.add(file, lower)?;
+        self.install(directory, current, &[])
     }
 
     /// Retry a detached list once. A failed unlink stays charged for a later
@@ -172,26 +257,7 @@ impl OwnedFile {
                 reason: "local file already charged".into(),
             });
         }
-        let installed = self
-            .owner
-            .pending
-            .lock()
-            .map_err(|_| failed())?
-            .installed
-            .get(self.path.parent().ok_or_else(failed)?)
-            .and_then(|files| files.get(&self.path))
-            .cloned();
-        if let Some(lease) = installed {
-            self.lease = Some(lease);
-            return Ok(());
-        }
-        let claims = vec![Claim::global("exact local shards", bytes, self.owner.limit)];
-        let lease = self.owner.ledger.reserve(
-            &mut self.owner.ledger.lock(),
-            claims,
-            "exact shard build",
-        )?;
-        self.lease = Some(Arc::new(lease));
+        self.lease = Some(self.owner.charge(&self.path, bytes)?);
         Ok(())
     }
 }
@@ -203,7 +269,7 @@ impl Drop for OwnedFile {
                     .path
                     .parent()
                     .and_then(|parent| state.installed.get(parent))
-                    .is_some_and(|files| files.contains_key(&self.path)) =>
+                    .is_some_and(|state| state.files.contains_key(&self.path)) =>
             {
                 return;
             }

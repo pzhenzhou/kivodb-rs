@@ -96,8 +96,9 @@ impl Request {
         let directory = self.directory.clone();
         let identity = self.identity.clone();
         let generation = self.generation;
+        let resources = self.resources.clone();
         let installed = self
-            .blocking(move || Installed::load(&directory, &identity, generation))
+            .blocking(move || Installed::load(&directory, &identity, generation, &resources))
             .await?;
         let (files, restored_shards) = if let Some(object) = &self.remote.snapshot {
             let bytes = source.read(object.clone()).await?;
@@ -135,7 +136,9 @@ impl Request {
                 let object_identity = references::identity(&spec.object)?;
                 let path = installed
                     .as_ref()
-                    .and_then(|local| local.path(&self.directory, &object_identity));
+                    .map(|local| local.path(&self.directory, &object_identity))
+                    .transpose()?
+                    .flatten();
                 let shard = if let Some(path) = path {
                     let object = spec.object.clone();
                     let lower = spec.lower.clone();

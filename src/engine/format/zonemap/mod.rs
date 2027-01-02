@@ -320,6 +320,15 @@ impl Shard {
         self.batch.num_rows() == 0
     }
 
+    fn row_count(&self, row: usize) -> Result<u64, FormatError> {
+        Ok(self
+            .batch()
+            .column_by_name("row_count")
+            .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(bad)?
+            .value(row))
+    }
+
     fn ids(&self) -> Result<&StringArray, FormatError> {
         self.batch.column(0).as_any().downcast_ref().ok_or_else(bad)
     }
@@ -512,7 +521,7 @@ pub struct Directory {
     materialized: std::sync::atomic::AtomicUsize,
     pub shards: Vec<StoredShard>,
     maxima: HashMap<u64, u64>,
-    positions: HashMap<String, FilePosition>,
+    positions: HashMap<String, (FilePosition, u64)>,
     // Derived only from immutable uncovered shard rows. Replace with the directory.
     uncovered: HashMap<String, crate::format::page::FileKey>,
 }
@@ -531,6 +540,7 @@ impl Directory {
     pub fn new(shards: Vec<StoredShard>) -> Result<Self, FormatError> {
         let mut maxima = HashMap::<u64, u64>::new();
         let mut positions = HashMap::new();
+        let mut offset = 0u64;
         let mut uncovered = HashMap::new();
         let mut previous: Option<(Vec<u8>, String)> = None;
         for (index, shard) in shards.iter().enumerate() {
@@ -548,9 +558,13 @@ impl Directory {
             for row in 0..shard.shard.len() {
                 let id = shard.shard.ids()?.value(row);
                 let key = (shard.shard.lower()?.value(row).to_vec(), id.to_owned());
+                let start = offset;
+                offset = offset
+                    .checked_add(shard.shard.row_count(row)?)
+                    .ok_or_else(bad)?;
                 if previous.as_ref().is_some_and(|previous| previous >= &key)
                     || positions
-                        .insert(id.to_owned(), FilePosition { shard: index, row })
+                        .insert(id.to_owned(), (FilePosition { shard: index, row }, start))
                         .is_some()
                 {
                     return Err(bad());
@@ -610,7 +624,7 @@ impl Directory {
                 .map(|key| 64 + key.file_id().len() * 2 + key.cluster_min().len())
                 .sum::<usize>()
             + self.positions.capacity()
-                * (std::mem::size_of::<String>() + std::mem::size_of::<FilePosition>() + 1)
+                * (std::mem::size_of::<String>() + std::mem::size_of::<(FilePosition, u64)>() + 1)
             + self.positions.keys().map(String::capacity).sum::<usize>()
     }
 
@@ -619,7 +633,24 @@ impl Directory {
     }
 
     pub fn position(&self, file: &str) -> Option<&FilePosition> {
-        self.positions.get(file)
+        self.positions.get(file).map(|(position, _)| position)
+    }
+
+    /// Dense ordinal in this manifest only. Check the entire file key before
+    /// using its physical interval in recovery's positional bitmap.
+    pub(crate) fn recovery_ordinal(
+        &self,
+        file: &crate::format::page::FileKey,
+        ordinal: u64,
+    ) -> Result<u64, FormatError> {
+        let (position, offset) = self.positions.get(file.file_id()).ok_or_else(bad)?;
+        let shard = &self.shards[position.shard].shard;
+        if shard.lower()?.value(position.row) != file.cluster_min()
+            || ordinal >= shard.row_count(position.row)?
+        {
+            return Err(bad());
+        }
+        Ok(offset + ordinal)
     }
 
     pub fn range(&self, lower: &[u8], upper: &[u8]) -> Result<Vec<FilePosition>, FormatError> {

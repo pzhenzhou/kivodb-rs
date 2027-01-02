@@ -117,12 +117,13 @@ pub async fn load<S: MetadataObjects>(
             .reserve(&mut ledger.lock(), vec![claim], "file metadata load")
             .map(Retained::new)
     };
-    load_charged(objects, request, scratch, scratch).await
+    load_charged(objects, request, || {}, scratch, scratch).await
 }
 
 pub(crate) async fn load_charged<S: MetadataObjects>(
     objects: &S,
     request: LoadRequest,
+    progress: impl Fn(),
     charge: impl Fn(u64) -> Result<Retained, EngineError>,
     scratch: impl Fn(u64) -> Result<Retained, EngineError>,
 ) -> Result<(Arc<Snapshot>, LoadMetrics), EngineError> {
@@ -148,6 +149,7 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
     )
     .await?
     .into_iter();
+    progress();
     let (batch, _index_workspace) = batches
         .next()
         .ok_or_else(|| corrupt("missing zonemap index"))?;
@@ -166,6 +168,7 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
         .pop()
         .ok_or_else(|| corrupt("missing deletion directory"))?,
     };
+    progress();
     let roots = super::deletions_from_batch(&batch, &request.layout).map_err(format_error)?;
     drop(batch);
     metrics.dependency_layers += 1;
@@ -207,6 +210,7 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
             memory = memory.saturating_add(bytes);
             bound("file metadata memory", memory, request.budget)?;
             shards.push(Arc::new(shard.retain(charge(bytes)?)));
+            progress();
         }
     }
     let directory = index.assemble(shards).map_err(corrupt)?;

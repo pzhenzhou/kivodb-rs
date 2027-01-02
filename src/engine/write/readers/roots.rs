@@ -92,7 +92,7 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
             }
             let bytes = self
                 .reader
-                .object(&schema, limits.schema.encoded, r.deadline)
+                .object(&schema, limits.schema.encoded, r.progress.deadline())
                 .await?;
             let stored: SchemaDefinition = serde_json::from_slice(&bytes).map_err(corrupt)?;
             if stored.format_version != 1
@@ -100,6 +100,7 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
             {
                 return Err(corrupt("recovered schema identity"));
             }
+            r.progress.advance();
             let operations = root(&value["operations"])?;
             let revisions = root(&value["revisions"])?;
             for (kind, root) in [
@@ -108,10 +109,11 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
             ] {
                 if let Some(root) = root {
                     self.reader
-                        .page(kind, root.clone(), r.deadline, r.lease.clone())
+                        .page(kind, root.clone(), r.progress.deadline(), r.lease.clone())
                         .await?
                         .page()
                         .map_err(format_error)?;
+                    r.progress.advance();
                 }
             }
             let id = r.schema.identity();
@@ -150,6 +152,7 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                     budget: self.limits.index_retained_bytes,
                     retention: Retained::new(()),
                 },
+                || r.progress.advance(),
                 |bytes| {
                     reserve(
                         "Q retained",

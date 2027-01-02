@@ -272,13 +272,11 @@ impl Shard {
         }))
     }
 
-    pub(super) fn install_all(
-        directory: &Path,
-        shards: &[Arc<Self>],
-        local_files: &LocalFiles,
+    pub(super) fn register(
+        &self,
+        state: &mut super::local_files::Installed,
     ) -> Result<(), EngineError> {
-        let files: Vec<_> = shards.iter().map(|shard| &shard._file).collect();
-        local_files.install(directory, &files)
+        state.add(&self._file, &self.lower)
     }
 
     pub(super) fn restore(
@@ -296,11 +294,8 @@ impl Shard {
         if file.metadata().map_err(io)?.len() != object.length() {
             return Err(corrupt("local exact shard length"));
         }
-        let mut owned = local_files.own(path.to_path_buf());
-        owned.reserve(object.length())?;
-        let shard = Self::restore_owned(file, owned, lower, layout, object)?;
-        local_files.retain(&shard._file)?;
-        Ok(Some(shard))
+        let owned = local_files.restore(path, object.length(), &lower)?;
+        Self::restore_owned(file, owned, lower, layout, object).map(Some)
     }
 
     pub(super) fn download(

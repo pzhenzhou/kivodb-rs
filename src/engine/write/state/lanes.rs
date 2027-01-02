@@ -54,7 +54,7 @@ impl ServiceHealth {
 }
 
 /// One monotone suffix allowance. Waiting submitters retain only a
-/// receiver, so retiring the physical owner wakes all of them.
+/// receiver, so retiring the publication owner wakes all of them.
 pub(in crate::write) struct PhysicalSuffix {
     pub pricing: crate::index::snapshot::remap::RemapPricing,
     pub remaining: std::sync::atomic::AtomicU64,
@@ -73,7 +73,7 @@ pub(in crate::write) struct Gate<W> {
     pub(in crate::write) accepted: usize,
     pub(in crate::write) pending_bytes: u64,
     pub(in crate::write) pending_remap: RemapDemand,
-    /// The physical proposal owns the strong reference until it is resolved.
+    /// The pending publication owns the strong reference until it is resolved.
     pub(in crate::write) suffix: Weak<PhysicalSuffix>,
 }
 

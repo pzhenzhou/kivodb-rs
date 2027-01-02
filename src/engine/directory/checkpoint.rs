@@ -303,15 +303,14 @@ pub(crate) fn fully_rewritten(directory: &dyn ExactDirectory) -> bool {
         .downcast_ref::<BbtreeDirectory>()
         .is_some_and(|directory| directory.layer_counts() == (0, 0))
 }
-/// Validate the backend before the caller waits for its blocking-work permit.
+/// Stage immutable routing before dispatching the manifest CAS.
 pub(crate) fn installation(
     directory: &dyn ExactDirectory,
-) -> Result<impl FnOnce() -> Result<(), EngineError> + Send + 'static, EngineError> {
-    let directory = (directory as &dyn Any)
+) -> Result<super::bbtree::local::Installation, EngineError> {
+    (directory as &dyn Any)
         .downcast_ref::<BbtreeDirectory>()
         .ok_or_else(|| failure::corrupt("installed exact backend"))?
-        .clone();
-    Ok(move || directory.install_local())
+        .stage_local()
 }
 pub(crate) fn base_snapshot(
     previous: &DirectorySnapshot,

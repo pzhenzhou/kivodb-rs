@@ -13,6 +13,43 @@ use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary}
 #[cfg(test)]
 use crate::wal::TableHistory;
 
+/// Only a completed recovery step can renew the idle deadline. Keep the
+/// same future and its validated prefix through successive timeout windows.
+pub struct Progress {
+    timeout: std::time::Duration,
+    until: tokio::sync::watch::Sender<tokio::time::Instant>,
+}
+impl Progress {
+    pub fn deadline(&self) -> tokio::time::Instant {
+        *self.until.borrow()
+    }
+
+    pub fn advance(&self) {
+        self.until
+            .send_replace(tokio::time::Instant::now() + self.timeout);
+    }
+}
+
+async fn while_progress<T, F: Future<Output = Result<T, EngineError>>>(
+    timeout: std::time::Duration,
+    load: impl FnOnce(Progress) -> F,
+) -> Result<T, EngineError> {
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    let (until, current) = tokio::sync::watch::channel(deadline);
+    let mut work = std::pin::pin!(load(Progress { timeout, until }));
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(deadline, &mut work).await {
+            return result;
+        }
+        deadline = *current.borrow();
+        if tokio::time::Instant::now() >= deadline {
+            return Err(EngineError::MaintenanceDeadline {
+                phase: "analytics recovery roots",
+            });
+        }
+    }
+}
+
 /// Authenticated control bytes under the fenced CURRENT identity. The reader
 /// validates schema and the four necessary root pages, without walking all
 /// leaves or reading data files. Escaped roots retain the supplied allocation.
@@ -22,7 +59,7 @@ pub struct RecoveryRequest {
     pub schema: Arc<TableDef>,
     pub generation: crate::common::identity::ManifestGeneration,
     pub checkpoint: u64,
-    pub deadline: tokio::time::Instant,
+    pub progress: Progress,
     pub output_bytes: u64,
     pub lease: Retained,
 }
@@ -138,28 +175,19 @@ impl WriteTable {
         coverage
             .check_root(head.current.checkpoint, operations)
             .map_err(crate::checkpoint::corrupt)?;
-        let roots = tokio::time::timeout_at(
-            deadline,
+        let roots = while_progress(bounds.operation_timeout, |progress| {
             source.load(RecoveryRequest {
                 manifest: head.current.manifest.clone(),
                 bytes: object.bytes.clone(),
                 schema: self.inner.definition.clone(),
                 generation: head.current.generation,
                 checkpoint: head.current.checkpoint,
-                deadline,
+                progress,
                 output_bytes: root_budget,
                 lease: Retained::from_arc(lease.clone()),
-            }),
-        )
-        .await
-        .map_err(|_| EngineError::MaintenanceDeadline {
-            phase: "analytics recovery roots",
-        })??;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(EngineError::MaintenanceDeadline {
-                phase: "analytics recovery roots",
-            });
-        }
+            })
+        })
+        .await?;
         let snapshot = &roots.snapshot;
         snapshot.validate(&self.inner.definition)?;
         let manifest = snapshot
@@ -225,12 +253,12 @@ impl WriteTable {
                 &value["pk"],
                 head.current.generation,
                 head.current.checkpoint,
-                deadline,
             )
             .await?,
         ));
-        super::recovery_coverage::verify(&self.inner, &snapshot, objects, bounds, deadline).await?;
-        super::exact::install_snapshot(&self.inner, &snapshot).await?;
+        super::recovery_coverage::verify(&self.inner, &snapshot, objects, bounds).await?;
+        let installation = super::exact::stage(&self.inner, &snapshot, false).await?;
+        super::exact::install(&self.inner, installation, false).await?;
         // The manifest bounds the decoded root references and the pin's child list.
         // Custom sources retain their own lease if they keep decoded pages.
         let retained = reserve(
@@ -356,6 +384,26 @@ fn check_header(
 mod tests {
     use super::*;
     use crate::object_store::{ObjectKey, ObjectVersion};
+    #[tokio::test(start_paused = true)]
+    async fn recovery_deadline_tracks_completed_steps_and_still_bounds_stalls() {
+        use std::time::Duration;
+        let timeout = Duration::from_secs(30);
+        let steps = while_progress(timeout, |progress| async move {
+            for _ in 0..4 {
+                tokio::time::sleep(timeout / 2).await;
+                progress.advance();
+            }
+            Ok(4)
+        })
+        .await
+        .unwrap();
+        assert_eq!(steps, 4);
+        assert!(matches!(
+            while_progress::<(), _>(timeout, |_| std::future::pending()).await,
+            Err(EngineError::MaintenanceDeadline { .. })
+        ));
+    }
+
     #[test]
     fn analytics_recovery_retired_defaults_and_validates_identities() {
         assert!(retired_objects(&serde_json::json!({})).unwrap().is_empty());

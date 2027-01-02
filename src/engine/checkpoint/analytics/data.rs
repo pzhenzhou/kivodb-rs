@@ -366,6 +366,13 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     config: crate::common::config::CheckpointConfig,
 ) -> Result<LocalData, EngineError> {
+    let format = view
+        .history_format()
+        .ok_or_else(|| super::super::corrupt("analytics format"))?;
+    let rows_per_file = config.rows_per_file.min(
+        crate::format::zonemap::selection::file_rows(format.limits())
+            .map_err(super::format_error)?,
+    );
     let sort_chunk = config.analytics_sort_chunk_bytes();
     let materialize_limit = config.analytics_materialize_bytes();
     let mut materializer = Materializer {
@@ -375,9 +382,8 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
         pending: VecDeque::new(),
     };
     let mut files = Vec::new();
-    while let Some((rows, batch, closing)) = materializer
-        .next(materialize_limit, config.rows_per_file)
-        .await?
+    while let Some((rows, batch, closing)) =
+        materializer.next(materialize_limit, rows_per_file).await?
     {
         let physical = physical(
             materializer.view.schema(),

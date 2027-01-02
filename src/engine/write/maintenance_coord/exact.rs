@@ -7,7 +7,6 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use tokio::sync::Semaphore;
 use tokio::task;
-use tokio::time::Instant;
 
 use super::checkpoint_state::RemoteBounds;
 use super::table_core::Table;
@@ -18,46 +17,67 @@ use crate::domain::error::EngineError;
 use crate::object_store::{self, ObjectBytes, ReadTarget, control};
 use crate::resources::{Claim, Ledger, Retained};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
-use crate::visibility::ReadView;
 use crate::write::failed;
 
-/// Durable local bookkeeping runs outside the publication lock.
-pub(super) async fn install_local(table: &Arc<Table>, view: &ReadView) -> Result<(), EngineError> {
-    match view.directories() {
-        Some(snapshot) => install_snapshot(table, snapshot).await,
-        None => Ok(()),
-    }
-}
-
-pub(super) async fn install_snapshot(
+/// Physical compaction already owns its worker through the local switch.
+async fn local_work<T: Send + 'static>(
     table: &Arc<Table>,
-    snapshot: &crate::directory::DirectorySnapshot,
-) -> Result<(), EngineError> {
-    let Some(directory) = snapshot.exact.as_ref() else {
-        return Ok(());
+    physical: bool,
+    work: impl FnOnce() -> Result<T, EngineError> + Send + 'static,
+) -> Result<T, EngineError> {
+    let permit = if physical {
+        None
+    } else {
+        Some(
+            table
+                .service
+                .exact_work
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| EngineError::Closed)?,
+        )
     };
-    let install = crate::directory::checkpoint::installation(directory.as_ref())?;
     let _timer =
         crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.exact_install_us);
-    let permit = table
-        .service
-        .exact_work
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| EngineError::Closed)?;
     task::spawn_blocking(move || {
         let _permit = permit;
-        install()
+        work()
     })
     .await
     .map_err(checkpoint::worker_error)?
 }
 
+pub(super) async fn stage(
+    table: &Arc<Table>,
+    snapshot: &crate::directory::DirectorySnapshot,
+    physical: bool,
+) -> Result<Option<Arc<local::Installation>>, EngineError> {
+    let Some(directory) = snapshot.exact.clone() else {
+        return Ok(None);
+    };
+    local_work(table, physical, move || {
+        Ok(Some(Arc::new(crate::directory::checkpoint::installation(
+            directory.as_ref(),
+        )?)))
+    })
+    .await
+}
+
+pub(super) async fn install(
+    table: &Arc<Table>,
+    prepared: Option<Arc<local::Installation>>,
+    physical: bool,
+) -> Result<(), EngineError> {
+    let Some(prepared) = prepared else {
+        return Ok(());
+    };
+    local_work(table, physical, move || prepared.install()).await
+}
+
 struct RemoteSource<'a, S> {
     objects: &'a S,
     bounds: RemoteBounds,
-    deadline: Instant,
     config: &'a KivoConfig,
     ledger: &'a Arc<Ledger>,
     work: Arc<Semaphore>,
@@ -106,7 +126,7 @@ impl<S: crate::catalog::MetadataObjects> recover::Source for RemoteSource<'_, S>
                 ReadTarget::Pinned(identity.clone()),
                 identity.length as usize,
                 &self.bounds.control,
-                self.deadline,
+                self.bounds.deadline(),
             )
             .await?;
             let permit = self
@@ -139,14 +159,12 @@ pub(super) async fn recover(
     value: &serde_json::Value,
     generation: u64,
     checkpoint: u64,
-    deadline: Instant,
 ) -> Result<BbtreeDirectory, EngineError> {
     let remote_pk: persist::Remote =
         serde_json::from_value(value.clone()).map_err(checkpoint::corrupt)?;
     let source = RemoteSource {
         objects,
         bounds,
-        deadline,
         config: &table.service.config,
         ledger: &table.service.resources,
         work: table.service.exact_work.clone(),
@@ -166,11 +184,6 @@ pub(super) async fn recover(
     }
     .load(&source)
     .await?;
-    if Instant::now() >= deadline {
-        return Err(EngineError::MaintenanceDeadline {
-            phase: "PK recovery",
-        });
-    }
     Ok(directory)
 }
 
@@ -479,7 +492,6 @@ mod tests {
         let source = RemoteSource {
             objects: &store,
             bounds,
-            deadline: bounds.deadline(),
             config: &config,
             ledger: &ledger,
             work: work.clone(),
@@ -556,7 +568,6 @@ mod tests {
         let source = RemoteSource {
             objects: &objects,
             bounds,
-            deadline: bounds.deadline(),
             config: &config,
             ledger: &ledger,
             work: work.clone(),

@@ -48,6 +48,12 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     readers: Readers,
 ) -> Result<Built, EngineError> {
+    let mut settings = config.clone();
+    settings.rows_per_file = settings.rows_per_file.min(
+        crate::format::zonemap::selection::file_rows(input.snapshot.format.limits())
+            .map_err(crate::format::format_error)?,
+    );
+    let config = &settings;
     let mut owners = tokio::task::JoinSet::new();
     let result = build_inner(input, view, directory, config, writer, readers, &mut owners).await;
     let mut failure = None;

@@ -224,6 +224,8 @@ pub(super) async fn start_analytics(
     frozen.snapshot.lease = Some(Retained::new((frozen.snapshot.lease.take(), pin.clone())));
     drop(frozen.construction);
     drop(proposal);
+    let installation =
+        crate::write::exact::stage(table, &frozen.snapshot, physical_rewrite).await?;
     let (prepared, mode) = if carry {
         table
             .checkpoint
@@ -281,13 +283,13 @@ pub(super) async fn start_analytics(
         let write = &table.service.config.write;
         // Compaction owns its relocation estimate. For advancing checkpoints,
         // protect the frozen shape before any irreversible remote operation.
-        let completion = if advancing {
+        let (completion, file_capacity) = if advancing {
             IndexSnapshot::completion_bytes(
                 write,
                 snapshot.files.as_ref().map_or(0, |f| f.directory.len()),
             )?
         } else {
-            write.index_handoff_bytes
+            (write.index_handoff_bytes, 0)
         };
         let mut handoff = table.service.resources.reserve(
             &mut table.service.resources.lock(),
@@ -311,6 +313,26 @@ pub(super) async fn start_analytics(
                 || (target, IndexSnapshot::empty(&table.definition), 0),
                 |s| (s.indexed_csn, s.resolved, s.mask_bytes),
             );
+            let suffix = if snapshot
+                .files
+                .as_ref()
+                .is_some_and(|files| files.directory.len() as u64 > file_capacity)
+            {
+                let remaining = file_capacity
+                    .checked_sub(roots.overlays().len() as u64)
+                    .ok_or(EngineError::ResourceExhausted {
+                        resource: "checkpoint completion",
+                    })?;
+                Some(super::physical::reserve_suffix(
+                    table,
+                    &capture,
+                    completed_h,
+                    remaining,
+                    crate::index::snapshot::remap::RemapPricing::Advancing,
+                )?)
+            } else {
+                None
+            };
             let tail = capture.tail().subinterval(target, target)?;
             let template = ReadView {
                 protection: Some(pin),
@@ -327,6 +349,7 @@ pub(super) async fn start_analytics(
             drop(workspace);
             roots.fund_handoff(&mut handoff, mask_bytes)?;
             let state = CatchUp {
+                _suffix: suffix,
                 completed_h,
                 roots: Arc::new(roots),
                 work: None,
@@ -439,6 +462,7 @@ pub(super) async fn start_analytics(
     let pending = Arc::new(PendingPublication {
         confirmed: Default::default(),
         authority,
+        installation,
         mode,
         catalog: frozen.catalog,
         manifest_attempt_bytes,

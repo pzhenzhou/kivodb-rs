@@ -70,6 +70,7 @@ pub(in crate::write) struct CatchUp {
     pub work: Option<InProgress>,
     pub handoff: Lease,
     pub mask_bytes: u64,
+    pub _suffix: Option<Arc<crate::write::lanes::PhysicalSuffix>>,
 }
 
 pub(in crate::write) struct InProgress {

@@ -67,6 +67,7 @@ pub(in crate::write) struct PendingPublication {
     pub(in crate::write) current: Current,
     pub(in crate::write) bytes: ObjectBytes,
     pub(in crate::write) prepared: Arc<ReadView>,
+    pub(in crate::write) installation: Option<Arc<crate::directory::bbtree::local::Installation>>,
     pub(in crate::write) catalog: Option<Result<Arc<Catalog>, EngineError>>,
     pub(in crate::write) mode: InstallMode,
     pub(in crate::write) confirmed: OnceLock<ConfirmedLocal>,

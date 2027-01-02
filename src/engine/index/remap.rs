@@ -90,6 +90,7 @@ pub(super) fn file_bytes(pages: u64) -> u128 {
 impl RemapDemand {
     pub(crate) fn checked_add(self, b: Self) -> Option<Self> {
         Some(Self {
+            replacements: self.replacements.checked_add(b.replacements)?,
             fixed: self.fixed.checked_add(b.fixed)?,
             member_cells: self.member_cells.checked_add(b.member_cells)?,
             member_path_bytes: self.member_path_bytes.checked_add(b.member_path_bytes)?,
@@ -98,6 +99,7 @@ impl RemapDemand {
 
     pub(crate) fn checked_sub(self, b: Self) -> Option<Self> {
         Some(Self {
+            replacements: self.replacements.checked_sub(b.replacements)?,
             fixed: self.fixed.checked_sub(b.fixed)?,
             member_cells: self.member_cells.checked_sub(b.member_cells)?,
             member_path_bytes: self.member_path_bytes.checked_sub(b.member_path_bytes)?,
@@ -106,6 +108,7 @@ impl RemapDemand {
 
     pub(crate) fn replacements(rows: u64) -> Self {
         Self {
+            replacements: rows.into(),
             fixed: rows as u128 * DELETION as u128,
             ..Self::default()
         }
@@ -126,6 +129,8 @@ impl RemapDemand {
         types: impl Iterator<Item = &'a LogicalType>,
     ) -> Self {
         let mut d = Self::patch(rows, keys as u128);
+        // Update can resolve to a full-row replacement.
+        d.replacements = rows.into();
         // Input shape includes PK columns. Normalization may introduce
         // Variant children even for a single logical input cell.
         for ty in types {
@@ -180,13 +185,17 @@ impl RemapDemand {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RemapPricing {
-    pub(super) member_unit: u64,
+pub(crate) enum RemapPricing {
+    Physical { member_unit: u64 },
+    Advancing,
 }
 
 impl RemapPricing {
     pub(crate) fn quote(self, d: RemapDemand) -> Option<u64> {
-        let cells = d.member_cells.checked_mul(self.member_unit as u128)?;
+        let Self::Physical { member_unit } = self else {
+            return d.replacements.try_into().ok();
+        };
+        let cells = d.member_cells.checked_mul(member_unit as u128)?;
         d.fixed
             .checked_add(cells)?
             .checked_add(d.member_path_bytes)?
@@ -252,6 +261,7 @@ fn physical_completion_wide_prefix_and_schema() {
         RemapDemand::default()
     );
     let a = RemapDemand {
+        replacements: 1,
         fixed: u64::MAX as u128,
         member_cells: u64::MAX as u128,
         member_path_bytes: u64::MAX as u128,
@@ -259,7 +269,7 @@ fn physical_completion_wide_prefix_and_schema() {
     let b = a.checked_add(a).unwrap();
     assert_eq!(b.checked_sub(a), Some(a));
     assert_eq!(a.checked_sub(b), None);
-    assert_eq!(RemapPricing { member_unit: 1 }.quote(b), None);
+    assert_eq!(RemapPricing::Physical { member_unit: 1 }.quote(b), None);
     assert!(
         RemapDemand {
             fixed: u128::MAX,

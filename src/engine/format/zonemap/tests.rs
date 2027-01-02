@@ -105,6 +105,22 @@ fn freeze(changes: Vec<Change>, sequence: usize) -> Directory {
     .unwrap()
 }
 #[test]
+fn recovery_ordinals_are_disjoint_and_validate_file_domains() {
+    use crate::format::page::FileKey;
+    let directory = Directory::new(vec![stored(
+        Shard::build(&layout(), &[entry(1, 0, 9), entry(2, 10, 19)]).unwrap(),
+        1,
+    )])
+    .unwrap();
+    let file = |n: u64, id: &str| FileKey::new(n.to_be_bytes().to_vec(), id.into()).unwrap();
+    assert_eq!(directory.recovery_ordinal(&file(0, "1"), 9).unwrap(), 9);
+    assert_eq!(directory.recovery_ordinal(&file(10, "2"), 0).unwrap(), 10);
+    assert!(directory.recovery_ordinal(&file(0, "1"), 10).is_err());
+    assert!(directory.recovery_ordinal(&file(0, "2"), 0).is_err());
+    assert!(directory.recovery_ordinal(&file(0, "3"), 0).is_err());
+}
+
+#[test]
 fn round_trip_rejects_order_duplicates_schema_and_digest() {
     let layout = layout();
     let original = Shard::build(&layout, &[entry(1, 0, 100), entry(2, 10, 20)]).unwrap();

@@ -334,6 +334,15 @@ async fn analytics_history_control_is_catalog_authority_and_survives_reopen() {
         .await
         .unwrap()
         .snapshot;
+    let mut unsupported = snapshot.clone();
+    unsupported.tables[0].history_format.as_mut().unwrap()["payload"]["limits"]["zonemap"]["decoded"] =
+        serde_json::json!("33554433");
+    let original = serde_json::to_vec(&unsupported).unwrap();
+    assert!(matches!(
+        disk::definitions(&unsupported, &limits),
+        Err(CatalogError::Unsupported(_))
+    ));
+    assert_eq!(serde_json::to_vec(&unsupported).unwrap(), original);
     snapshot.tables[0].history_format.as_mut().unwrap()["history"] =
         serde_json::json!("another-history");
     assert!(disk::definitions(&snapshot, &limits).is_err());

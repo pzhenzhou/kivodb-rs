@@ -274,6 +274,57 @@ mod tests {
     use crate::format::row_selection::Membership;
 
     #[test]
+    fn multi_page_file_selection_exceeds_one_page_budget() {
+        use crate::format::zonemap::selection;
+        use crate::format::{ObjectKind, ObjectRef};
+        let mut limits = AnalyticsFormatLimits::reader_limits();
+        let rows = selection::file_rows(&limits).unwrap();
+        let domain = Domain::new(
+            "t".into(),
+            "h".into(),
+            DomainKind::File("f".into()),
+            rows as u64,
+        )
+        .unwrap();
+        let pages = (0..(rows / SELECTION_PAGE_ROWS) as u64)
+            .map(|number| {
+                (
+                    number,
+                    SelectionPage {
+                        domain: domain.clone(),
+                        number,
+                        cardinality: 32768,
+                        payload: SelectionPayload::Bitmap(vec![0x55; 8192]),
+                    },
+                )
+            })
+            .collect();
+        let bytes = selection::encode(&pages, limits.selection_page, limits.zonemap).unwrap();
+        assert!(bytes.len() as u64 > limits.selection_page.decoded);
+        let object = ObjectRef::new(
+            "rust-analytics-1/checkpoint/test/selection-f".into(),
+            "v1".into(),
+            bytes.len() as u64,
+            crate::object_store::digest(&bytes),
+            ObjectKind::Selection,
+        )
+        .unwrap();
+        let decoded = selection::decode(
+            bytes.into(),
+            &object,
+            &domain,
+            limits.selection_page,
+            limits.zonemap,
+        )
+        .unwrap();
+        assert_eq!(decoded, pages);
+        limits.zonemap.encoded = 24 << 10;
+        assert_eq!(selection::file_rows(&limits).unwrap(), SELECTION_PAGE_ROWS);
+        limits.selection_page.encoded = 1024;
+        assert!(selection::file_rows(&limits).is_err());
+    }
+
+    #[test]
     fn page_choice_matches_smallest_ipc_encoding_with_stable_ties() {
         let caps = AnalyticsFormatLimits::correctness_profile().selection_page;
         let domain =

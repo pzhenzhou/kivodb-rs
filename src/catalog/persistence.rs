@@ -120,10 +120,19 @@ pub(crate) fn definitions(
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
     let mut histories = HashSet::new();
+    let restore = |wire: &Definition| {
+        crate::format::HistoryFormat::restore_table(wire.clone(), &limits.schema).map_err(|error| {
+            match error {
+                crate::common::schema::SchemaError::Unsupported(reason) => {
+                    CatalogError::Unsupported(reason)
+                }
+                other => CatalogError::Corruption(other.to_string()),
+            }
+        })
+    };
     let mut defs = Vec::new();
     for wire in &snapshot.tables {
-        let def = crate::format::HistoryFormat::restore_table(wire.clone(), &limits.schema)
-            .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        let def = restore(wire)?;
         if !names.insert(def.name().to_owned())
             || !ids.insert(def.identity().table_id.clone())
             || !histories.insert(def.identity().history_id.clone())
@@ -137,9 +146,7 @@ pub(crate) fn definitions(
     }
     let mut retired_ids = HashSet::new();
     for retired in &snapshot.retired {
-        let def =
-            crate::format::HistoryFormat::restore_table(retired.definition.clone(), &limits.schema)
-                .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        let def = restore(&retired.definition)?;
         if !retired_ids.insert(def.identity().clone())
             || !ids.insert(def.identity().table_id.clone())
             || !histories.insert(def.identity().history_id.clone())

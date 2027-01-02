@@ -55,6 +55,12 @@ impl AnalyticsFormatLimits {
     /// Deterministic correctness profile. This is not a production recommendation
     /// or evidence that every page/schema/value fits these caps.
     pub fn correctness_profile() -> Self {
+        Self::reader_limits()
+    }
+
+    /// Maximum supported analytics-1 profile, including graph reads where
+    /// GC has an object identity but no live table definition.
+    pub(crate) fn reader_limits() -> Self {
         let page = ArtifactCaps {
             encoded: 256 << 10,
             decoded: 1 << 20,
@@ -193,6 +199,7 @@ impl AnalyticsFormatLimits {
             self.selection_page,
             self.result_segment,
             self.file_descriptor,
+            self.zonemap,
             self.schema,
             self.manifest,
             self.pack_footer,
@@ -202,6 +209,7 @@ impl AnalyticsFormatLimits {
             persisted.selection_page,
             persisted.result_segment,
             persisted.file_descriptor,
+            persisted.zonemap,
             persisted.schema,
             persisted.manifest,
             persisted.pack_footer,
@@ -221,6 +229,17 @@ impl AnalyticsFormatLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_history_checks_both_zonemap_limits() {
+        let available = AnalyticsFormatLimits::correctness_profile();
+        let mut stored = available.clone();
+        stored.zonemap.encoded += 1;
+        assert!(!available.supports(&stored).unwrap());
+        stored = available.clone();
+        stored.zonemap.decoded += 1;
+        assert!(!available.supports(&stored).unwrap());
+    }
 
     #[test]
     fn correctness_parameters_and_fill_bounds_are_explicit() {

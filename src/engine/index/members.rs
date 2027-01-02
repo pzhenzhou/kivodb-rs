@@ -635,7 +635,7 @@ impl UpdateSegment {
             bytes,
             owners,
             map,
-            pricing: super::super::remap::RemapPricing { member_unit },
+            pricing: super::super::remap::RemapPricing::Physical { member_unit },
         })
     }
 

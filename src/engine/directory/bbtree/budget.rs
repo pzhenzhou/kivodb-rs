@@ -82,7 +82,7 @@ pub struct ExactResources {
     pub(super) config: ExactConfig,
     #[cfg(test)]
     pub(super) disk: Arc<Ledger>,
-    local_files: Arc<LocalFiles>,
+    pub(super) local_files: Arc<LocalFiles>,
     // This lock only changes counters. It never protects builders, I/O or maps.
     state: Mutex<State>,
 }
@@ -140,18 +140,6 @@ impl ExactResources {
         bytes: &[u8],
     ) -> Result<Arc<Shard>, EngineError> {
         Shard::download(directory, lower, layout, object, bytes, &self.local_files)
-    }
-
-    pub(super) fn install_shards(
-        &self,
-        directory: &Path,
-        shards: &[Arc<Shard>],
-    ) -> Result<(), EngineError> {
-        Shard::install_all(directory, shards, &self.local_files)
-    }
-
-    pub(super) fn install_empty(&self, directory: &Path) -> Result<(), EngineError> {
-        self.local_files.install(directory, &[])
     }
 
     pub fn new(config: ExactConfig) -> Result<Arc<Self>, EngineError> {

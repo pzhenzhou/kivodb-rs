@@ -723,7 +723,8 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                                 snapshot: r.snapshot.clone(),
                                 file: r.file.clone(),
                                 number,
-                                output_bytes: r.output_bytes,
+                                // The output batch can be smaller than its file's deletion object.
+                                output_bytes: r.workspace_bytes,
                                 deadline: r.deadline,
                                 lease: r.lease.clone(),
                             },

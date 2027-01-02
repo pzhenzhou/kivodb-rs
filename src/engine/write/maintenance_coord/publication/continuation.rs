@@ -278,25 +278,12 @@ async fn attempt(
                 std::io::Error::from(std::io::ErrorKind::Interrupted).into(),
             ));
         }
-        if matches!(pending.mode, InstallMode::Physical(_)) {
-            // The bundle already owns a bounded compaction worker. Do not
-            // borrow the advancing exact worker after authority changed.
-            if let Some(directory) = pending
-                .prepared
-                .directories()
-                .and_then(|d| d.exact.as_ref())
-            {
-                let install = crate::directory::checkpoint::installation(directory.as_ref())?;
-                let _timer = crate::common::metrics::ElapsedMicros::start(
-                    &table.checkpoint_timings.exact_install_us,
-                );
-                tokio::task::spawn_blocking(install)
-                    .await
-                    .map_err(crate::checkpoint::worker_error)??;
-            }
-        } else {
-            crate::write::exact::install_local(table, &pending.prepared).await?;
-        }
+        crate::write::exact::install(
+            table,
+            pending.installation.clone(),
+            matches!(pending.mode, InstallMode::Physical(_)),
+        )
+        .await?;
         progress.directory_staged = true;
     }
     let mut state = state;

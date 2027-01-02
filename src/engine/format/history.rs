@@ -251,7 +251,9 @@ impl HistoryFormat {
             .supports(&wire.payload.limits)
             .map_err(|_| FormatError::Corruption("history limits"))?
         {
-            return Err(FormatError::ResourceExhausted("persisted history capacity"));
+            return Err(FormatError::Unsupported(
+                "persisted analytics profile exceeds reader capabilities",
+            ));
         }
         let layout = PhysicalLayout::restore(
             table,
@@ -295,6 +297,14 @@ impl HistoryFormat {
         layout: PhysicalLayout,
         limits: AnalyticsFormatLimits,
     ) -> Result<TableDef, crate::common::schema::SchemaError> {
+        if !AnalyticsFormatLimits::reader_limits()
+            .supports(&limits)
+            .map_err(|e| crate::common::schema::invalid(e.to_string()))?
+        {
+            return Err(crate::common::schema::invalid(
+                "unsupported analytics profile",
+            ));
+        }
         let format = Self::new(&table, layout, limits)
             .map_err(|e| crate::common::schema::invalid(e.to_string()))?;
         let bytes = format
@@ -319,8 +329,12 @@ impl HistoryFormat {
             let mut effective = limits.clone();
             effective.max_key_bytes = effective.max_key_bytes.min(derived.max_key_bytes);
             table = table.with_effective_limits(effective);
-            Self::from_definition(&table)
-                .map_err(|e| crate::common::schema::invalid(e.to_string()))?;
+            Self::from_definition(&table).map_err(|e| match e {
+                FormatError::Unsupported(reason) => {
+                    crate::common::schema::SchemaError::Unsupported(reason.into())
+                }
+                other => crate::common::schema::invalid(other.to_string()),
+            })?;
         }
         Ok(table)
     }
@@ -343,17 +357,9 @@ impl HistoryFormat {
         let Some(control) = table.history_format_control() else {
             return Ok(None);
         };
-        let limits: AnalyticsFormatLimits = serde_json::from_value(
-            control
-                .get("payload")
-                .and_then(|p| p.get("limits"))
-                .cloned()
-                .ok_or(FormatError::Corruption("history limits"))?,
-        )
-        .map_err(|_| FormatError::Corruption("history limits"))?;
         let bytes =
             serde_json::to_vec(control).map_err(|_| FormatError::Corruption("history control"))?;
-        Self::decode(&bytes, table, &limits).map(Some)
+        Self::decode(&bytes, table, &AnalyticsFormatLimits::reader_limits()).map(Some)
     }
 }
 
@@ -384,6 +390,24 @@ mod tests {
         (table, format)
     }
     #[test]
+    fn incompatible_definition_is_read_only() {
+        let (table, format) = fixture();
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&format.encode(&table).unwrap()).unwrap();
+        wire["payload"]["limits"]["zonemap"]["decoded"] = "33554433".into();
+        let stored = table.with_history_control(wire.clone()).unwrap();
+        assert!(matches!(
+            HistoryFormat::from_definition(&stored),
+            Err(FormatError::Unsupported(_))
+        ));
+        assert!(matches!(
+            HistoryFormat::restore_table(stored.definition(), stored.limits()),
+            Err(crate::common::schema::SchemaError::Unsupported(_))
+        ));
+        assert_eq!(stored.history_format_control(), Some(&wire));
+    }
+
+    #[test]
     fn persisted_history_roundtrip_uses_canonical_control_fields() {
         let (table, format) = fixture();
         let bytes = format.encode(&table).unwrap();
@@ -410,7 +434,7 @@ mod tests {
         smaller.result_segment.encoded -= 1;
         assert!(matches!(
             HistoryFormat::decode(&bytes, &table, &smaller),
-            Err(FormatError::ResourceExhausted(_))
+            Err(FormatError::Unsupported(_))
         ));
         let mut changed = value.clone();
         changed["history"] = "another".into();

@@ -823,11 +823,16 @@ async fn local_exact_install_failure_keeps_old_manifest() {
         Path::new(&table.inner.service.config.checkpoint.directory),
         table.identity(),
     );
+    // The marker is now synced before CAS. Block the final rename, then
+    // restore the prepared bytes so the same publication can resume.
     let blocked = root.join("installed.tmp");
+    let staged = root.join("staged-marker");
+    std::fs::rename(&blocked, &staged).unwrap();
     std::fs::create_dir(&blocked).unwrap();
     table.inner.publication_hooks.release.notify_one();
     let result = observer.wait().await;
     std::fs::remove_dir(&blocked).unwrap();
+    std::fs::rename(staged, blocked).unwrap();
     assert!(matches!(result, Err(EngineError::LocalIo(_))), "{result:?}");
     let current = table.read_view().unwrap();
     assert_eq!(current.base_manifest(), old.base_manifest());

@@ -349,18 +349,23 @@ impl IndexSnapshot {
     /// Protect one mutable candidate before dispatch. Each survivor has
     /// at least 224 retained bytes. Its primary path and worst sparse mask need
     /// <=66+101 bytes. A revision costs <=226 per >=4096 retained bytes.
-    /// Three quarters covers both. Only the frozen files can acquire masks.
-    pub(crate) fn completion_bytes(write: &WriteConfig, files: usize) -> Result<u64, EngineError> {
+    /// Three quarters covers both. Spend the remaining write/index memory
+    /// pool on distinct files. Admission limits new masks until the switch.
+    pub(crate) fn completion_bytes(
+        write: &WriteConfig,
+        files: usize,
+    ) -> Result<(u64, u64), EngineError> {
         let retained = write.index_retained_bytes;
-        let charge = Self::ROOT_BYTES
-            .saturating_add(retained - retained / 4)
-            .saturating_add(FileOverlay::FILE_ENTRY.saturating_mul(files as u64));
-        if charge > write.index_handoff_bytes {
-            return Err(EngineError::ResourceExhausted {
-                resource: "checkpoint completion",
-            });
-        }
-        Ok(charge)
+        let fixed = Self::ROOT_BYTES.saturating_add(retained - retained / 4);
+        let room =
+            write
+                .index_handoff_bytes
+                .checked_sub(fixed)
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "checkpoint completion",
+                })?;
+        let capacity = (room / FileOverlay::FILE_ENTRY).min(files as u64);
+        Ok((fixed + FileOverlay::FILE_ENTRY * capacity, capacity))
     }
 
     /// Transfer protection to the actual private shape. Only this owner

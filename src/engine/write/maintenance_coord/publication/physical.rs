@@ -7,6 +7,7 @@ use crate::checkpoint;
 use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
+use crate::index::snapshot::remap::RemapPricing;
 use crate::resources::Claim;
 use crate::visibility::ReadView;
 use crate::write::checkpoint_round::PhysicalCompletionBudget;
@@ -19,6 +20,48 @@ fn capacity() -> EngineError {
     EngineError::ResourceExhausted {
         resource: "physical completion",
     }
+}
+
+pub(super) fn reserve_suffix(
+    table: &Table,
+    live: &ReadView,
+    h: u64,
+    allowance: u64,
+    pricing: RemapPricing,
+) -> Result<Arc<PhysicalSuffix>, EngineError> {
+    let suffix = Arc::new(PhysicalSuffix {
+        pricing,
+        remaining: Default::default(),
+        retired: Default::default(),
+    });
+    {
+        // Admission and I are captured together. A request crossing
+        // commit may be counted twice, but can never escape both sets.
+        let mut gate = table.gate.lock().map_err(|_| failed())?;
+        let p = table.publication.lock().map_err(|_| failed())?;
+        if p.index.view.base_manifest() != live.base_manifest()
+            || p.index.pause.is_some()
+            || gate.suffix.upgrade().is_some()
+        {
+            return Err(checkpoint::corrupt("publication suffix owner"));
+        }
+        let committed = p.runs.remap_since(h).ok_or_else(failed)?;
+        let demand = committed
+            .checked_add(gate.pending_remap)
+            .ok_or_else(capacity)?;
+        let remaining = pricing
+            .quote(demand)
+            .and_then(|cost| allowance.checked_sub(cost))
+            .ok_or(EngineError::ResourceExhausted {
+                resource: match pricing {
+                    RemapPricing::Advancing => "checkpoint completion",
+                    RemapPricing::Physical { .. } => "physical completion",
+                },
+            })?;
+        suffix.remaining.store(remaining, Ordering::Relaxed);
+        gate.suffix = Arc::downgrade(&suffix);
+    }
+    Ok(suffix)
 }
 
 pub(super) async fn prepare(
@@ -41,13 +84,6 @@ pub(super) async fn prepare(
         || relocation.positions.len() != relocation.mapping.inputs.len()
     {
         return Err(checkpoint::corrupt("physical parent"));
-    }
-    if let Some(directory) = &snapshot.exact {
-        // Check the local installation backend before dispatch. The
-        // compaction bundle retains its slot and staged files through install.
-        drop(crate::directory::checkpoint::installation(
-            directory.as_ref(),
-        )?);
     }
     let root = live.roots.clone();
     let mapping = relocation.mapping.clone();
@@ -82,34 +118,7 @@ pub(super) async fn prepare(
         )?;
         (Arc::new(lease), limit)
     };
-    let suffix = Arc::new(PhysicalSuffix {
-        pricing: plan.pricing,
-        remaining: Default::default(),
-        retired: Default::default(),
-    });
-    {
-        // Admission and I are captured together. A request crossing
-        // commit may be counted twice, but can never escape both sets.
-        let mut gate = table.gate.lock().map_err(|_| failed())?;
-        let p = table.publication.lock().map_err(|_| failed())?;
-        if p.index.view.base_manifest() != live.base_manifest()
-            || p.index.pause.is_some()
-            || gate.suffix.upgrade().is_some()
-        {
-            return Err(checkpoint::corrupt("physical suffix owner"));
-        }
-        let h = live.indexed_csn();
-        let committed = p.runs.remap_since(h).ok_or_else(failed)?;
-        let demand = committed
-            .checked_add(gate.pending_remap)
-            .ok_or_else(capacity)?;
-        let remaining = limit
-            .checked_sub(base)
-            .and_then(|n| n.checked_sub(plan.pricing.quote(demand)?))
-            .ok_or_else(capacity)?;
-        suffix.remaining.store(remaining, Ordering::Relaxed);
-        gate.suffix = Arc::downgrade(&suffix);
-    }
+    let suffix = reserve_suffix(table, &live, live.indexed_csn(), limit - base, plan.pricing)?;
     let budget = PhysicalCompletionBudget {
         relocation,
         lease,
@@ -203,4 +212,46 @@ pub(super) fn installed(budget: &PhysicalCompletionBudget, view: &ReadView) {
         "index handoff",
         view.roots.retained_remap(&budget.relocation.outputs),
     );
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advancing_suffix_charges_committed_pending_and_future_replacements() {
+    use crate::api::{IndexTracker, Writer};
+    use crate::write::tests::{batch, close, config, fixture, until};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, service, tables) = fixture(&config(&dir), &["suffix"]).await;
+    let table = &tables[0];
+    let live = table.read_view().unwrap();
+    let first = table
+        .try_submit_put(batch(vec![1, 7]))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
+    until(|| service.resources.used("accepted bytes") == 0).await;
+    table.inner.hooks.prepare.lock().unwrap().0 = true;
+    let pending = table.try_submit_put(batch(vec![-1, 9])).unwrap();
+    until(|| table.inner.hooks.prepare.lock().unwrap().1).await;
+    assert!(reserve_suffix(&table.inner, &live, 0, 3, RemapPricing::Advancing).is_err());
+    let suffix = reserve_suffix(&table.inner, &live, 0, 5, RemapPricing::Advancing).unwrap();
+    assert_eq!(suffix.remaining.load(Ordering::Relaxed), 1);
+    let next = table.try_submit_put(batch(vec![12])).unwrap();
+    assert!(matches!(
+        table.try_submit_put(batch(vec![13])),
+        Err(EngineError::Backlog { .. })
+    ));
+    table.inner.hooks.release();
+    pending.wait().await.unwrap();
+    next.wait().await.unwrap();
+    drop(suffix);
+    table
+        .try_submit_put(batch(vec![13]))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    close(&service, &tables).await;
 }

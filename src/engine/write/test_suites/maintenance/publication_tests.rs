@@ -657,7 +657,7 @@ async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
     t.await_indexed(put.commit_point()).await.unwrap();
-    // Own both manual rounds. Releasing the handoff reservation also enables
+    // Own the manual rounds. Releasing the handoff reservation also enables
     // automatic maintenance to discard the failed proposal and retry.
     until(|| t.inner.try_claim_maintenance()).await;
     t.inner.begin_maintenance_turn();
@@ -667,6 +667,23 @@ async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
         .read(ReadTarget::Latest(key.clone()), 65536)
         .await
         .unwrap();
+    // A failed marker sync must leave CURRENT and the locally visible base unchanged.
+    let directory = crate::directory::bbtree::local::directory(
+        std::path::Path::new(&c.checkpoint.directory),
+        t.identity(),
+    );
+    let blocked = directory.join("installed.tmp");
+    std::fs::create_dir_all(&blocked).unwrap();
+    assert!(matches!(
+        t.publish_checkpoint().unwrap().wait().await,
+        Err(EngineError::LocalIo(_))
+    ));
+    assert!(memory.attempts.lock().unwrap().is_empty());
+    assert!(!directory.join("installed.json").exists());
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
+    std::fs::remove_dir(blocked).unwrap();
+    t.discard_local_checkpoint().await.unwrap();
+    t.request_checkpoint().unwrap().wait().await.unwrap();
     let reservation = crate::write::tests::handoff_lease(
         t,
         c.write.index_handoff_pool_bytes,

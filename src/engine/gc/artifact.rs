@@ -70,11 +70,7 @@ pub(super) async fn children<S: DataObjects>(
         } else if attachments {
             edges::attachments(bytes.bytes().as_slice())
         } else {
-            graph::children(
-                &bytes,
-                &AnalyticsFormatLimits::correctness_profile(),
-                budget,
-            )
+            graph::children(&bytes, &AnalyticsFormatLimits::reader_limits(), budget)
         }
     }
 }
