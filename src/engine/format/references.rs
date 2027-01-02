@@ -82,7 +82,16 @@ pub(crate) fn page(page: &Page) -> Result<Vec<ObjectIdentity>, EngineError> {
         Entries::Leaf(entries) => {
             for entry in entries {
                 match &entry.value {
-                    LeafValue::Operation { segment, .. } | LeafValue::Revision { segment, .. } => {
+                    LeafValue::Deletion { object: None, .. } => {}
+                    LeafValue::FileShard {
+                        object: segment, ..
+                    }
+                    | LeafValue::Deletion {
+                        object: Some(segment),
+                        ..
+                    }
+                    | LeafValue::Operation { segment, .. }
+                    | LeafValue::Revision { segment, .. } => {
                         objects.push(identity(segment)?);
                     }
                     LeafValue::GcWork(_)

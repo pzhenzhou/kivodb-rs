@@ -98,9 +98,8 @@ impl DescriptorStream for Files {
                 bytes += charge;
                 bound("compaction descriptors", bytes, r.output_bytes)?;
                 let root = directory
-                    .roots
-                    .get(data.file_id())
-                    .ok_or_else(|| corrupt("missing file deletion root"))?;
+                    .root(data.file_id(), data.row_count())
+                    .map_err(format_error)?;
                 files.push(
                     FileState::new(
                         &r.snapshot.identity.table_id,

@@ -58,7 +58,7 @@ impl Predecessors {
         location: &BaseLocation,
         room: u64,
     ) -> Option<u64> {
-        let position = *directory
+        let position = directory
             .files
             .as_ref()?
             .directory

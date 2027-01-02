@@ -231,6 +231,7 @@ impl PackRef {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum SubtreeSummary {
+    Files(FileSummary),
     Count(u64),
     Revisions(super::Coverage),
 }
@@ -1099,5 +1100,68 @@ mod domain_tests {
                 .is_err()
             );
         }
+    }
+}
+
+/// File trees count physical rows and PK-covered files. Sparse deletion
+/// trees count affected domains, removed rows and completely deleted files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct FileSummary {
+    pub files: u64,
+    pub rows: u64,
+    pub covered: u64,
+    pub deleted: u64,
+    pub empty: u64,
+    pub lower: u64,
+    pub upper: u64,
+}
+
+impl FileSummary {
+    /// Truncation and zero padding preserve weak lexicographic order.
+    pub fn prefix(key: &[u8]) -> u64 {
+        let mut bytes = [0; 8];
+        let n = key.len().min(bytes.len());
+        bytes[..n].copy_from_slice(&key[..n]);
+        u64::from_be_bytes(bytes)
+    }
+
+    pub fn overlaps(&self, low: &[u8], high: &[u8]) -> bool {
+        Self::prefix(low) <= self.upper && Self::prefix(high) >= self.lower
+    }
+
+    pub fn validate(self, deletions: bool) -> Result<(), FormatError> {
+        if self.files == 0
+            || self.files > self.rows
+            || self.covered > self.files
+            || self.lower > self.upper
+            || self.deleted > self.rows
+            || self.empty > self.files
+            || if deletions {
+                self.covered != 0
+                    || self.lower != 0
+                    || self.upper != 0
+                    || self.deleted < self.files
+                    || self.rows - self.deleted < self.files - self.empty
+                    || (self.files == self.empty && self.rows != self.deleted)
+            } else {
+                self.deleted != 0 || self.empty != 0
+            }
+        {
+            return Err(FormatError::Corruption("file subtree counts"));
+        }
+        Ok(())
+    }
+
+    pub fn append(self, other: Self) -> Result<Self, FormatError> {
+        use super::checked_sum;
+        Ok(Self {
+            files: checked_sum(self.files, other.files)?,
+            rows: checked_sum(self.rows, other.rows)?,
+            covered: checked_sum(self.covered, other.covered)?,
+            deleted: checked_sum(self.deleted, other.deleted)?,
+            empty: checked_sum(self.empty, other.empty)?,
+            lower: self.lower.min(other.lower),
+            upper: self.upper.max(other.upper),
+        })
     }
 }

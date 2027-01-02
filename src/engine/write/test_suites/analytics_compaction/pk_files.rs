@@ -114,21 +114,7 @@ async fn real_pk_projection_resolves_files_deletions_stamps_and_errors() {
     // Keep both physical versions live in this controlled capture. The reader
     // must choose the latest full stamp across files, not the first match.
     let old_files = uncovered.files.as_ref().unwrap();
-    let mut roots = old_files.roots.clone();
-    for root in roots.values_mut() {
-        let (table, history, file, rows) = root.domain();
-        *root = Arc::new(
-            crate::storage::analytics::SelectionRoot::new(
-                table.into(),
-                history.into(),
-                file.into(),
-                rows,
-                0,
-                crate::storage::analytics::SelectionMode::None,
-            )
-            .unwrap(),
-        );
-    }
+    let roots = Default::default();
     let mut all_live = (*uncovered).clone();
     all_live.files = Some(Arc::new(crate::storage::analytics::zonemap::Snapshot {
         index: old_files.index.clone(),

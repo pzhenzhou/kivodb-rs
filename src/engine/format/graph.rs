@@ -60,6 +60,8 @@ pub(crate) fn children(
         None
     } else {
         let directory = match value("kivodb.directory")? {
+            "11" => DirectoryKind::Files,
+            "12" => DirectoryKind::Deletions,
             "3" => DirectoryKind::Operation,
             "4" => DirectoryKind::Revision,
             _ => return Err(failure::corrupt("graph directory kind")),
@@ -104,6 +106,7 @@ pub(crate) fn children(
     let key_cap = super::derive_schema_limits(limits)
         .map_err(failure::corrupt)?
         .max_key_bytes;
+    let key_cap = binding.as_ref().map_or(key_cap, |b| b.key_cap(key_cap));
     let mut children = BTreeMap::new();
     let mut used = 0u64;
     let mut previous_end = 8;

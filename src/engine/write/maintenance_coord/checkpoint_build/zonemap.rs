@@ -10,8 +10,11 @@ use crate::checkpoint::compaction::catalog::FileChange;
 use crate::checkpoint::corrupt;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
+use crate::format::page::LeafValue;
+use crate::format::{DirectoryKind, PageRef, SelectionMode};
 use crate::resources::Retained;
 use crate::storage::analytics::file_write::DataObjects;
+use crate::storage::analytics::tree::Mutation;
 use crate::storage::analytics::{ObjectKind, references, zonemap};
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -50,6 +53,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             )
             .map_err(format_error)?;
         let caps = previous.format.limits().zonemap;
+        let mut file_edits = BTreeMap::new();
         if let Some(previous) = &previous.files {
             let reused = updates
                 .iter()
@@ -79,6 +83,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                                 index += 1;
                                 continue;
                             }
+                            let shard = &previous.directory.shards[i - 2].shard;
+                            file_edits
+                                .insert(shard.key(0).map_err(format_error)?.directory_key(), None);
                             object
                         }
                     };
@@ -123,9 +130,10 @@ impl<S: DataObjects + 'static> Ready<S> {
             match update {
                 zonemap::Change::Reuse(shard) => shards.push(shard),
                 zonemap::Change::Build(shard) => {
-                    let retention = self
-                        .writer
-                        .reserve_file_metadata(shard.memory_bytes() as u64)?;
+                    let workspace = Retained::from_arc(
+                        self.writer
+                            .reserve_file_metadata(shard.memory_bytes() as u64)?,
+                    );
                     let bytes = match shard.encode(caps) {
                         Err(crate::format::FormatError::ResourceExhausted(_))
                             if shard.len() > 1 =>
@@ -140,6 +148,28 @@ impl<S: DataObjects + 'static> Ready<S> {
                         result => result.map_err(format_error)?,
                     };
                     let name = format!("zonemap-shard-{index}");
+                    let rows = shard.len();
+                    drop(shard);
+                    let mapped = self
+                        .exact_resources
+                        .project(
+                            &self.exact_directory,
+                            &self.exact_work,
+                            bytes::Bytes::copy_from_slice(&bytes),
+                            workspace.clone(),
+                        )
+                        .await?;
+                    let batch = crate::format::zonemap::codec::decode_authenticated(
+                        mapped,
+                        layout.shard.clone(),
+                        caps,
+                        rows,
+                    )
+                    .map_err(format_error)?;
+                    let shard = zonemap::Shard::from_batch(batch, &layout).map_err(format_error)?;
+                    let retention = self
+                        .writer
+                        .reserve_file_metadata(shard.header_bytes() as u64)?;
                     self.issue_object(state, &name, ObjectKind::FileMetadata, bytes, caps)
                         .await?;
                     issued.push((name, Arc::new(shard.retain(Retained::from_arc(retention)))));
@@ -167,45 +197,94 @@ impl<S: DataObjects + 'static> Ready<S> {
                         references::identity(&object)?,
                         references::unique(children)?,
                     )?;
-                    shards.push(zonemap::StoredShard { object, shard });
+                    let stored = zonemap::StoredShard { object, shard };
+                    file_edits.insert(
+                        stored.shard.key(0).map_err(format_error)?.directory_key(),
+                        Some(stored.leaf().map_err(format_error)?),
+                    );
+                    shards.push(stored);
                 }
             }
         }
-        let directory = zonemap::Directory::new(shards).map_err(format_error)?;
+        let old = &directory.trees;
+        let mut directory = directory.transition(shards).map_err(format_error)?;
         let mut roots = previous
             .files
             .as_ref()
-            .map_or_else(BTreeMap::new, |snapshot| snapshot.roots.clone());
-        for id in removed {
-            roots.remove(&id);
-        }
+            .map_or_else(imbl::OrdMap::new, |snapshot| snapshot.roots.clone());
+        let mut deletion_edits = BTreeMap::new();
         for change in changes {
+            let id = change.key.file_id();
+            let prior = roots.get(id);
+            let next = change
+                .value
+                .as_ref()
+                .map(|f| f.deleted())
+                .filter(|r| !matches!(r.mode(), SelectionMode::None));
             if let Some(file) = &change.value {
-                roots.insert(file.data().file_id().to_owned(), file.deleted().clone());
+                directory
+                    .check_domain(&change.key, &layout, file.deleted())
+                    .map_err(format_error)?;
             }
-        }
-        if roots.len() != directory.len() {
-            return Err(corrupt("file metadata deletion coverage"));
-        }
-        let index_bytes = directory.index(&layout, caps).map_err(format_error)?;
-        let index = self
-            .object(
-                state,
-                "zonemap-index",
-                ObjectKind::FileMetadata,
-                index_bytes,
-                caps,
-            )
-            .await?;
-        self.output.confirmed(
-            references::identity(&index)?,
+            if prior == next {
+                continue;
+            }
             directory
-                .shards
-                .iter()
-                .map(|shard| references::identity(&shard.object))
-                .collect::<Result<Vec<_>, _>>()?,
-        )?;
+                .overrides
+                .change(prior.map(Arc::as_ref), next.map(Arc::as_ref))
+                .map_err(format_error)?;
+            let value = if let Some(root) = next {
+                let (_, _, file, rows) = root.domain();
+                if file != id {
+                    return Err(corrupt("deletion file identity"));
+                }
+                roots.insert(id.to_owned(), root.clone());
+                Some(LeafValue::Deletion {
+                    rows,
+                    deleted: root.cardinality(),
+                    object: match root.mode() {
+                        SelectionMode::Flat(object) => Some(object.clone()),
+                        SelectionMode::All => None,
+                        SelectionMode::None => return Err(corrupt("empty deletion override")),
+                    },
+                })
+            } else {
+                roots.remove(id);
+                None
+            };
+            deletion_edits.insert(change.key.directory_key(), value);
+        }
+        directory.trees = zonemap::Roots {
+            files: self
+                .update_pages(
+                    state,
+                    DirectoryKind::Files,
+                    "file-tree",
+                    &old.files,
+                    file_edits,
+                )
+                .await?,
+            deletions: self
+                .update_pages(
+                    state,
+                    DirectoryKind::Deletions,
+                    "deletion-tree",
+                    &old.deletions,
+                    deletion_edits,
+                )
+                .await?,
+            generation: previous
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| corrupt("checkpoint generation"))?,
+            schema: *self.view.schema().fingerprint(),
+        };
+        directory.verify(roots.len()).map_err(format_error)?;
+        let trees = &directory.trees;
         let deletions = if self.ordinal.is_some() {
+            if trees.deletions != old.deletions {
+                return Err(corrupt("ordinal deletion change"));
+            }
             previous
                 .files
                 .as_ref()
@@ -213,40 +292,33 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .deletions
                 .clone()
         } else {
-            let roots_vec = roots.values().cloned().collect::<Vec<_>>();
-            let bytes = zonemap::deletions(&layout, &roots_vec, caps).map_err(format_error)?;
-            let deletions = self
+            let bytes = trees
+                .encode_deletions(&layout, caps)
+                .map_err(format_error)?;
+            let object = self
                 .object(state, "deletions", ObjectKind::FileMetadata, bytes, caps)
                 .await?;
-            let mut children = Vec::new();
-            for root in &roots_vec {
-                if let crate::storage::analytics::SelectionMode::Flat(object) = root.mode() {
-                    children.push(references::identity(object)?);
-                }
-            }
-            self.output.confirmed(
-                references::identity(&deletions)?,
-                references::unique(children)?,
-            )?;
-            deletions
+            self.output
+                .confirmed(references::identity(&object)?, children(&trees.deletions)?)?;
+            object
         };
-        let memory_bytes = directory.lookup_bytes() as u64
-            + roots
-                .iter()
-                .map(|(id, root)| {
-                    (id.capacity()
-                        + root.domain().0.len()
-                        + root.domain().1.len()
-                        + root.domain().2.len()
-                        + 256
-                        + match root.mode() {
-                            crate::storage::analytics::SelectionMode::Flat(object) => {
-                                object.object_bytes() + 128
-                            }
-                            _ => 0,
-                        }) as u64
-                })
-                .sum::<u64>();
+        let bytes = trees
+            .encode_index(&layout, &deletions, caps)
+            .map_err(format_error)?;
+        let index = self
+            .object(
+                state,
+                "zonemap-index",
+                ObjectKind::FileMetadata,
+                bytes,
+                caps,
+            )
+            .await?;
+        self.output
+            .confirmed(references::identity(&index)?, children(&trees.files)?)?;
+        let memory_bytes = (directory.lookup_bytes() as u64)
+            .checked_add(directory.overrides.bytes)
+            .ok_or_else(|| corrupt("file metadata bytes"))?;
         let retention = self.writer.reserve_file_metadata(memory_bytes)?;
         Ok(Arc::new(zonemap::Snapshot {
             index,
@@ -257,4 +329,34 @@ impl<S: DataObjects + 'static> Ready<S> {
             retention: Retained::from_arc(retention),
         }))
     }
+
+    async fn update_pages(
+        &self,
+        state: &mut FreezeState,
+        kind: DirectoryKind,
+        name: &str,
+        old: &Option<Arc<PageRef>>,
+        edits: BTreeMap<Vec<u8>, Option<LeafValue>>,
+    ) -> Result<Option<Arc<PageRef>>, EngineError> {
+        if edits.is_empty() {
+            return Ok(old.clone());
+        }
+        let tree = self.tree(kind, old.clone())?;
+        let mutations = edits
+            .into_iter()
+            .map(|(key, value)| Mutation {
+                key,
+                value,
+                expected: Default::default(),
+            })
+            .collect();
+        self.directory(state, name, tree, mutations).await
+    }
+}
+fn children(
+    root: &Option<Arc<PageRef>>,
+) -> Result<Vec<crate::object_store::ObjectIdentity>, EngineError> {
+    root.iter()
+        .map(|r| references::identity(r.pack().object()))
+        .collect()
 }

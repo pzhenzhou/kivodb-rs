@@ -34,6 +34,8 @@ pub enum DirectoryKind {
     GcGraphJob = 9,
     /// Durable lexical discovery progress.
     GcSweep = 10,
+    Files = 11,
+    Deletions = 12,
 }
 
 /// File-directory identity without an object descriptor or deletion state.
@@ -46,6 +48,21 @@ struct FileIdentity {
     file_id: String,
 }
 impl FileKey {
+    /// Escape zero in the first component. A double zero sorts before every
+    /// continuation, including an escaped zero, for prefix-related keys.
+    pub fn directory_key(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &byte in &self.0.cluster_min {
+            bytes.push(byte);
+            if byte == 0 {
+                bytes.push(255);
+            }
+        }
+        bytes.extend([0, 0]);
+        bytes.extend(self.file_id().as_bytes());
+        bytes
+    }
+
     pub fn new(cluster_min: Vec<u8>, file_id: String) -> Result<Self, FormatError> {
         if cluster_min.is_empty() || file_id.is_empty() || file_id.len() > IDENTITY_CAP {
             return Err(FormatError::Corruption("file key"));

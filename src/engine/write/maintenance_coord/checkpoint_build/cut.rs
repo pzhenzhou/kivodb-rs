@@ -189,7 +189,7 @@ impl Lookup<'_> {
                 .ok_or_else(|| corrupt("cut file position"))?;
             hits.push(
                 CutHit {
-                    position: *pos,
+                    position: pos,
                     ordinal: hit.ordinal,
                 }
                 .into(),
@@ -309,7 +309,7 @@ pub(super) fn build(
         if mutation.kind == MutationKind::Patch
             && let Some(location) = updates.base_location(logical.as_bytes())
         {
-            let position = *snapshot
+            let position = snapshot
                 .files
                 .as_ref()
                 .and_then(|files| files.directory.position(location.file.file_id()))
@@ -417,10 +417,9 @@ impl Hits {
             .map_err(corrupt)?;
         let key = FileKey::from_file(&entry.file);
         let root = files
-            .roots
-            .get(key.file_id())
-            .ok_or_else(|| corrupt("cut root"))?;
-        let mut overlay = crate::index::snapshot::FileOverlay::empty(root);
+            .root(key.file_id(), entry.file.row_count())
+            .map_err(corrupt)?;
+        let mut overlay = crate::index::snapshot::FileOverlay::empty(&root);
         let mut hits = 0;
         while let Some(row) = &self.next {
             if row.position != pos {

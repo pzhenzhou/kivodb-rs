@@ -2,9 +2,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(test)]
+use arrow_array::UInt8Array;
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, RecordBatch, StringArray, StructArray, UInt8Array,
-    UInt64Array,
+    Array, BinaryArray, BooleanArray, RecordBatch, StringArray, StructArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
@@ -20,8 +21,12 @@ pub(crate) mod codec;
 pub(crate) mod graph;
 mod patches;
 
+pub(crate) mod roots;
+mod routing;
 pub mod selection;
 mod snapshot;
+pub use roots::{Counts, Roots};
+pub(crate) use routing::Overrides;
 pub(crate) use snapshot::FileRow;
 pub use snapshot::Snapshot;
 
@@ -67,7 +72,9 @@ pub(crate) fn bad() -> FormatError {
 #[derive(Clone)]
 pub struct Layout {
     pub(crate) shard: SchemaRef,
+    #[cfg(test)]
     pub(crate) index: SchemaRef,
+    #[cfg(test)]
     pub(crate) deletions: SchemaRef,
     bloom_keys: Vec<u64>,
     statistics: SchemaRef,
@@ -126,6 +133,7 @@ impl Layout {
         };
         Ok(Self {
             shard: make("zonemap-shard", fields),
+            #[cfg(test)]
             index: make(
                 "zonemap-index",
                 vec![
@@ -135,6 +143,7 @@ impl Layout {
                     Field::new("file_count", DataType::UInt64, false),
                 ],
             ),
+            #[cfg(test)]
             deletions: make(
                 "deletions",
                 vec![
@@ -213,6 +222,18 @@ impl Shard {
     }
 
     /// Actual Arrow backing allocation retained by this shard.
+    pub(crate) fn header_bytes(&self) -> usize {
+        self.batch
+            .columns()
+            .iter()
+            .map(|a| {
+                a.get_array_memory_size()
+                    .saturating_sub(a.get_buffer_memory_size())
+            })
+            .sum::<usize>()
+            + std::mem::size_of::<Self>()
+    }
+
     pub fn memory_bytes(&self) -> usize {
         crate::resources::arrow_memory::retained_bytes(self.batch.columns())
     }
@@ -320,7 +341,7 @@ impl Shard {
         self.batch.num_rows() == 0
     }
 
-    fn row_count(&self, row: usize) -> Result<u64, FormatError> {
+    pub(crate) fn row_count(&self, row: usize) -> Result<u64, FormatError> {
         Ok(self
             .batch()
             .column_by_name("row_count")
@@ -454,6 +475,13 @@ impl Shard {
         )
         .map_err(|_| bad())?;
         let file = values::DataFiles::new(&descriptor)?.get(row, key_cap)?;
+        if layout
+            .definition
+            .as_ref()
+            .is_some_and(|def| file.schema() != def.fingerprint())
+        {
+            return Err(FormatError::Corruption("file schema identity"));
+        }
         let sparse = self.object(row, SPARSE)?.ok_or_else(bad)?;
         if sparse.kind() != super::ObjectKind::Sparse {
             return Err(bad());
@@ -516,14 +544,19 @@ pub struct FilePosition {
     pub shard: usize,
     pub row: usize,
 }
+#[derive(Default)]
 pub struct Directory {
+    route_bytes: usize,
+    pub trees: Roots,
+    pub physical_rows: u64,
     #[cfg(test)]
     materialized: std::sync::atomic::AtomicUsize,
     pub shards: Vec<StoredShard>,
     maxima: HashMap<u64, u64>,
-    positions: HashMap<String, (FilePosition, u64)>,
-    // Derived only from immutable uncovered shard rows. Replace with the directory.
-    uncovered: HashMap<String, crate::format::page::FileKey>,
+    routing: routing::Routing,
+    routes: HashMap<String, routing::Route>,
+    stats: crate::format::FileSummary,
+    pub(crate) overrides: routing::Overrides,
 }
 impl Directory {
     #[cfg(test)]
@@ -537,59 +570,8 @@ impl Directory {
         self.materialized.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn new(shards: Vec<StoredShard>) -> Result<Self, FormatError> {
-        let mut maxima = HashMap::<u64, u64>::new();
-        let mut positions = HashMap::new();
-        let mut offset = 0u64;
-        let mut uncovered = HashMap::new();
-        let mut previous: Option<(Vec<u8>, String)> = None;
-        for (index, shard) in shards.iter().enumerate() {
-            let batch = shard.shard.batch();
-            for (field, array) in batch.schema_ref().fields().iter().zip(batch.columns()) {
-                if let Some(id) = field.name().strip_prefix("max_bytes_") {
-                    let values = array
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .ok_or_else(bad)?;
-                    let max = maxima.entry(id.parse().map_err(|_| bad())?).or_default();
-                    *max = (*max).max(values.values().iter().copied().max().unwrap_or_default());
-                }
-            }
-            for row in 0..shard.shard.len() {
-                let id = shard.shard.ids()?.value(row);
-                let key = (shard.shard.lower()?.value(row).to_vec(), id.to_owned());
-                let start = offset;
-                offset = offset
-                    .checked_add(shard.shard.row_count(row)?)
-                    .ok_or_else(bad)?;
-                if previous.as_ref().is_some_and(|previous| previous >= &key)
-                    || positions
-                        .insert(id.to_owned(), (FilePosition { shard: index, row }, start))
-                        .is_some()
-                {
-                    return Err(bad());
-                }
-                if !shard.shard.pk_covered(row)? {
-                    uncovered.insert(
-                        id.to_owned(),
-                        crate::format::page::FileKey::new(key.0.clone(), key.1.clone())?,
-                    );
-                }
-                previous = Some(key);
-            }
-        }
-        Ok(Self {
-            shards,
-            maxima,
-            positions,
-            uncovered,
-            #[cfg(test)]
-            materialized: Default::default(),
-        })
-    }
-
     pub(crate) fn maximum(&self, id: u64, file: Option<&str>) -> u64 {
-        if self.positions.is_empty() {
+        if self.is_empty() {
             return 0;
         }
         let Some(file) = file else {
@@ -604,53 +586,6 @@ impl Directory {
             .column_by_name(&format!("max_bytes_{id}"))
             .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
             .map_or(u64::MAX, |a| a.value(pos.row))
-    }
-
-    pub fn len(&self) -> usize {
-        self.positions.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.positions.is_empty()
-    }
-
-    /// Resident array and lookup allocations. Shared shards retain their charge
-    /// with the owner; callers must not charge the same Arc twice.
-    pub fn lookup_bytes(&self) -> usize {
-        self.uncovered.capacity() * 40
-            + self
-                .uncovered
-                .values()
-                .map(|key| 64 + key.file_id().len() * 2 + key.cluster_min().len())
-                .sum::<usize>()
-            + self.positions.capacity()
-                * (std::mem::size_of::<String>() + std::mem::size_of::<(FilePosition, u64)>() + 1)
-            + self.positions.keys().map(String::capacity).sum::<usize>()
-    }
-
-    pub(crate) fn uncovered_key(&self, file: &str) -> Option<&crate::format::page::FileKey> {
-        self.uncovered.get(file)
-    }
-
-    pub fn position(&self, file: &str) -> Option<&FilePosition> {
-        self.positions.get(file).map(|(position, _)| position)
-    }
-
-    /// Dense ordinal in this manifest only. Check the entire file key before
-    /// using its physical interval in recovery's positional bitmap.
-    pub(crate) fn recovery_ordinal(
-        &self,
-        file: &crate::format::page::FileKey,
-        ordinal: u64,
-    ) -> Result<u64, FormatError> {
-        let (position, offset) = self.positions.get(file.file_id()).ok_or_else(bad)?;
-        let shard = &self.shards[position.shard].shard;
-        if shard.lower()?.value(position.row) != file.cluster_min()
-            || ordinal >= shard.row_count(position.row)?
-        {
-            return Err(bad());
-        }
-        Ok(offset + ordinal)
     }
 
     pub fn range(&self, lower: &[u8], upper: &[u8]) -> Result<Vec<FilePosition>, FormatError> {
@@ -670,6 +605,7 @@ impl Directory {
         Ok(positions)
     }
 
+    #[cfg(test)]
     pub fn index(&self, layout: &Layout, caps: ArtifactCaps) -> Result<Vec<u8>, FormatError> {
         let objects = self
             .shards
@@ -701,6 +637,7 @@ impl Directory {
     }
 }
 
+#[cfg(test)]
 pub fn deletions(
     layout: &Layout,
     roots: &[Arc<SelectionRoot>],
@@ -754,107 +691,7 @@ pub use update::Change;
 #[cfg(test)]
 mod tests;
 
-/// Authenticated shard index; envelopes are rechecked against loaded arrays.
-pub struct Index {
-    entries: Vec<ShardReference>,
-}
-pub struct ShardReference {
-    pub object: Arc<ObjectRef>,
-    pub envelope_min: Vec<u8>,
-    pub envelope_max: Vec<u8>,
-    pub file_count: u64,
-}
-impl Index {
-    pub fn decode(
-        bytes: Bytes,
-        object: &ObjectRef,
-        layout: &Layout,
-        caps: ArtifactCaps,
-        max_shards: usize,
-    ) -> Result<Self, FormatError> {
-        if bytes.len() as u64 != object.length() {
-            return Err(bad());
-        }
-        let batch = codec::decode(
-            bytes,
-            object.digest(),
-            layout.index.clone(),
-            caps,
-            max_shards,
-        )?;
-        Self::from_batch(&batch)
-    }
-
-    pub(crate) fn from_batch(batch: &RecordBatch) -> Result<Self, FormatError> {
-        let objects = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .ok_or_else(bad)?;
-        let objects = values::Objects::new(objects)?;
-        let lower = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(bad)?;
-        let upper = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(bad)?;
-        let counts = batch
-            .column(3)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or_else(bad)?;
-        if lower.null_count() != 0 || upper.null_count() != 0 || counts.null_count() != 0 {
-            return Err(bad());
-        }
-        let mut entries = Vec::new();
-        for row in 0..batch.num_rows() {
-            if counts.value(row) == 0
-                || lower.value(row).is_empty()
-                || lower.value(row) > upper.value(row)
-                || (row > 0 && lower.value(row - 1) > lower.value(row))
-            {
-                return Err(bad());
-            }
-            entries.push(ShardReference {
-                object: objects.get(row)?,
-                envelope_min: lower.value(row).to_vec(),
-                envelope_max: upper.value(row).to_vec(),
-                file_count: counts.value(row),
-            });
-        }
-        Ok(Self { entries })
-    }
-
-    pub fn entries(&self) -> &[ShardReference] {
-        &self.entries
-    }
-
-    pub fn assemble(self, shards: Vec<Arc<Shard>>) -> Result<Directory, FormatError> {
-        if shards.len() != self.entries.len() {
-            return Err(bad());
-        }
-        let mut stored = Vec::new();
-        for (entry, shard) in self.entries.into_iter().zip(shards) {
-            let (lower, upper) = shard.envelope()?;
-            if entry.file_count != shard.len() as u64
-                || entry.envelope_min != lower
-                || entry.envelope_max != upper
-            {
-                return Err(bad());
-            }
-            stored.push(StoredShard {
-                object: entry.object,
-                shard,
-            });
-        }
-        Directory::new(stored)
-    }
-}
-
+#[cfg(test)]
 pub fn read_deletions(
     bytes: Bytes,
     object: &ObjectRef,
@@ -875,6 +712,7 @@ pub fn read_deletions(
     deletions_from_batch(&batch, layout)
 }
 
+#[cfg(test)]
 pub(crate) fn deletions_from_batch(
     batch: &RecordBatch,
     layout: &Layout,

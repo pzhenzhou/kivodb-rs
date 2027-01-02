@@ -1,9 +1,8 @@
 //! Same-manifest file descriptors and deletion roots.
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::{BooleanArray, UInt64Array};
+use arrow_array::UInt64Array;
 
 use super::{Directory, FilePosition, Layout};
 use crate::format::page::FileKey;
@@ -23,24 +22,36 @@ pub struct Snapshot {
     pub deletions: Arc<ObjectRef>,
     pub directory: Directory,
     pub layout: Layout,
-    pub roots: BTreeMap<String, Arc<SelectionRoot>>,
+    pub roots: imbl::OrdMap<String, Arc<SelectionRoot>>,
     pub retention: Retained,
 }
 impl Snapshot {
+    pub(crate) fn root(&self, id: &str, rows: u64) -> Result<Arc<SelectionRoot>, FormatError> {
+        let position = self.directory.position(id).ok_or_else(super::bad)?;
+        if self.directory.shards[position.shard]
+            .shard
+            .row_count(position.row)?
+            != rows
+        {
+            return Err(super::bad());
+        }
+        if let Some(root) = self.roots.get(id) {
+            if root.domain().3 != rows {
+                return Err(super::bad());
+            }
+            return Ok(root.clone());
+        }
+        self.layout
+            .selection(id, rows, 0, crate::format::SelectionMode::None)
+    }
+
+    pub fn counts(&self) -> Result<super::Counts, FormatError> {
+        self.directory.trees.counts()
+    }
+
     /// Missing exact-directory coverage requires reading the file's PK columns.
     pub fn has_uncovered_files(&self) -> Result<bool, FormatError> {
-        for stored in &self.directory.shards {
-            let covered = stored
-                .shard
-                .batch()
-                .column_by_name("pk_covered")
-                .and_then(|array| array.as_any().downcast_ref::<BooleanArray>())
-                .ok_or_else(super::bad)?;
-            if covered.true_count() != covered.len() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.directory.stats.covered != self.directory.stats.files)
     }
 
     pub fn file(&self, key: &FileKey) -> Result<Option<FileState>, FormatError> {
@@ -55,7 +66,7 @@ impl Snapshot {
         if FileKey::from_file(&entry.file) != *key {
             return Err(super::bad());
         }
-        let root = self.roots.get(key.file_id()).ok_or_else(super::bad)?;
+        let root = self.root(key.file_id(), entry.file.row_count())?;
         FileState::new(root.domain().0, root.domain().1, entry.file, root.clone())
             .map(|file| file.with_patches(entry.patches))
             .map(Some)
@@ -79,9 +90,6 @@ impl Snapshot {
                 });
             }
         }
-        if rows.len() != self.roots.len() {
-            return Err(super::bad());
-        }
         Ok(rows)
     }
 
@@ -93,7 +101,7 @@ impl Snapshot {
             row.position.row,
             usize::MAX,
         )?;
-        let root = self.roots.get(row.id).ok_or_else(super::bad)?;
+        let root = self.root(row.id, row.rows)?;
         FileState::new(root.domain().0, root.domain().1, entry.file, root.clone())
             .map(|file| file.with_patches(entry.patches))
     }

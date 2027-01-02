@@ -12,6 +12,9 @@ use crate::wal::SchemaDefinition;
 use crate::write::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
 
 pub(crate) struct Recovery<S> {
+    pub resources: Arc<crate::directory::bbtree::ExactResources>,
+    pub directory: std::path::PathBuf,
+    pub work: Arc<tokio::sync::Semaphore>,
     pub reader: Arc<Reader<S>>,
     pub primary: Arc<dyn PkSnapshot>,
     pub ledger: Arc<crate::resources::Ledger>,
@@ -141,6 +144,13 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
             let (files, _) = zonemap::load_charged(
                 self.reader.objects.as_ref(),
                 zonemap::LoadRequest {
+                    pages: self.reader.as_ref(),
+                    generation: r.generation,
+                    schema: *r.schema.fingerprint(),
+                    project: Some(&|bytes, lease| {
+                        self.resources
+                            .project(&self.directory, &self.work, bytes, lease)
+                    }),
                     index: Arc::new(
                         ObjectRef::deserialize(&value["zonemap_index"]).map_err(corrupt)?,
                     ),
@@ -153,6 +163,7 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                     retention: Retained::new(()),
                 },
                 || r.progress.advance(),
+                || r.progress.deadline(),
                 |bytes| {
                     reserve(
                         "Q retained",

@@ -41,7 +41,7 @@ async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() 
         entry.file = Arc::new(
             DataFileRef::new(
                 id.clone(),
-                file.data().clone(),
+                fixtures::virtual_object(file.data(), &id),
                 file.row_count(),
                 *file.schema(),
                 file.layout_version(),

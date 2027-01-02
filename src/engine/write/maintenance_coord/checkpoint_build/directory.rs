@@ -26,6 +26,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             | DirectoryKind::GcSweep => {
                 return Err(corrupt("GC directory in table checkpoint"));
             }
+            DirectoryKind::Files | DirectoryKind::Deletions => {
+                crate::object_store::digest(b"kivodb.file-key/1")
+            }
             DirectoryKind::Operation => object_store::digest(b"kivodb.operation-utf8/1"),
             DirectoryKind::Revision => object_store::digest(b"kivodb.revision-u64/1"),
         };
@@ -44,12 +47,19 @@ impl<S: DataObjects + 'static> Ready<S> {
         root: Option<Arc<PageRef>>,
     ) -> Result<Tree, EngineError> {
         let mut binding = self.binding(kind)?;
-        let limits = self
+        let mut limits = self
             .view
             .history_format()
             .ok_or_else(|| corrupt("checkpoint history format"))?
             .limits()
             .clone();
+        if matches!(kind, DirectoryKind::Files | DirectoryKind::Deletions) {
+            let table = self.table()?;
+            let gc = &table.service.config.gc;
+            if gc.enabled {
+                crate::format::zonemap::Roots::limit_pack(&mut limits, gc.graph_ipc());
+            }
+        }
         if let Some(root) = root {
             for level in 0..32 {
                 binding.level = level;

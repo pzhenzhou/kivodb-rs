@@ -2,14 +2,22 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::common::config::{AnalyticsFormatLimits, FileWriteConfig};
+use crate::domain::error::EngineError;
+use crate::format::page::{LeafValue, VerifiedPage};
+use crate::format::{DirectoryKind, PageRef, PageSchema};
 use crate::object_store::{
     MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ObjectVersion,
-    ReadTarget, WriteCondition,
+    ReadTarget, VerifiedBytes, WriteCondition, digest,
 };
-
+use crate::storage::analytics::file_write::{DataObjects, FileWriter};
+use crate::storage::analytics::pack::PackProposal;
+use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
+use crate::storage::analytics::tree::{Mutation, PageSet, Tree};
 #[derive(Default)]
 struct Store {
     objects: Mutex<HashMap<ObjectKey, Object>>,
+    pages: Mutex<PageSet>,
     reads: Mutex<Vec<(String, u64)>>,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -74,20 +82,154 @@ impl MetadataObjects for Store {
 
     async fn put(
         &self,
-        _: ObjectKey,
-        _: ObjectBytes,
+        key: ObjectKey,
+        bytes: ObjectBytes,
         _: WriteCondition,
     ) -> Result<ObjectIdentity, ObjectError> {
-        Err(ObjectError::Unsupported("read fixture".into()))
+        let mut objects = self.objects.lock().unwrap();
+        if objects.contains_key(&key) {
+            return Err(ObjectError::PreconditionFailed);
+        }
+        let identity = ObjectIdentity {
+            key: key.clone(),
+            version: ObjectVersion(format!("v{}", objects.len())),
+            length: bytes.len() as u64,
+            sha256: digest(bytes.as_slice()),
+        };
+        objects.insert(
+            key,
+            Object {
+                identity: identity.clone(),
+                bytes: ObjectBytes::new(bytes.as_slice().to_vec(), usize::MAX)?,
+            },
+        );
+        Ok(identity)
     }
 
     async fn close(&self) {}
 }
+impl DataObjects for Store {
+    async fn put_data(
+        &self,
+        key: ObjectKey,
+        bytes: VerifiedBytes,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.put(key, bytes.bytes().clone(), WriteCondition::IfAbsent)
+            .await
+    }
 
-#[tokio::test]
-async fn cold_file_metadata_has_two_dependencies_and_bounded_waves() {
+    async fn verify_data(
+        &self,
+        _: ObjectKey,
+        _: u64,
+        _: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        unreachable!()
+    }
+}
+impl PageSource for Store {
+    fn load(
+        &self,
+        r: PageRequest,
+    ) -> futures_util::future::BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
+        Box::pin(async move {
+            let pages = self.pages.lock().unwrap();
+            Ok(r.references
+                .iter()
+                .map(|p| pages.get(p).unwrap().clone())
+                .collect())
+        })
+    }
+}
+impl Store {
+    async fn publish(
+        self: &Arc<Self>,
+        kind: DirectoryKind,
+        changes: Vec<Mutation>,
+        prior: Option<Arc<PageRef>>,
+    ) -> Option<Arc<PageRef>> {
+        if changes.is_empty() {
+            return None;
+        }
+        let mut limits = AnalyticsFormatLimits::reader_limits();
+        Roots::limit_pack(
+            &mut limits,
+            ArtifactCaps {
+                encoded: 4 << 20,
+                decoded: 4 << 20,
+            },
+        );
+        let mut binding = PageSchema {
+            directory: kind,
+            table: "t".into(),
+            history: "h".into(),
+            level: 0,
+            comparator: digest(b"kivodb.file-key/1"),
+        };
+        let tree = if let Some(root) = prior {
+            let pages = self.pages.lock().unwrap();
+            binding.level = pages.get(&root).unwrap().binding().level;
+            Tree::reopen(binding.clone(), root, limits.clone()).unwrap()
+        } else {
+            Tree::empty(binding.clone(), limits.clone()).unwrap()
+        };
+        let candidate = tree
+            .apply(&changes, &self.pages.lock().unwrap(), 128 << 20)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let writer = FileWriter::new(
+            self.clone(),
+            Arc::default(),
+            FileWriteConfig::default(),
+            dir.path().into(),
+            crate::common::identity::TableHistory {
+                table_id: "t".into(),
+                history_id: "h".into(),
+            },
+        )
+        .unwrap();
+        let packed = PackProposal::new(candidate)
+            .unwrap()
+            .finish(&writer)
+            .await
+            .unwrap();
+        if changes.len() == 1 && tree.binding().level > 0 {
+            assert!(packed.new_pages.len() <= usize::from(tree.binding().level) + 2);
+            assert!(packed.replaced.len() < self.pages.lock().unwrap().len());
+        }
+        for page in packed.new_pages {
+            let objects = self.objects.lock().unwrap();
+            let pack = &objects[&ObjectKey::new(page.pack().object().key()).unwrap()];
+            binding.level = (0..32)
+                .find(|&level| {
+                    let mut b = binding.clone();
+                    b.level = level;
+                    crate::format::schema_identity(&crate::format::page_schema(&b).unwrap())
+                        .unwrap()
+                        == *page.schema()
+                })
+                .unwrap();
+            let range = page.range();
+            let bytes = Bytes::copy_from_slice(
+                &pack.bytes.as_slice()[range.offset() as usize..range.end() as usize],
+            );
+            let decoded = VerifiedPage::decode(
+                page,
+                bytes,
+                binding.clone(),
+                tree.key_cap(),
+                limits.directory_page,
+            )
+            .unwrap();
+            self.pages.lock().unwrap().insert(decoded);
+        }
+        packed.root
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn cold_paged_file_metadata_has_bounded_waves() {
     for count in [100, 10000] {
-        let store = Store::default();
+        let store = Arc::new(Store::default());
         let layout = layout();
         let entries = (0..count)
             .map(|id| entry(id, id * 10, id * 10 + 5))
@@ -106,26 +248,34 @@ async fn cold_file_metadata_has_two_dependencies_and_bounded_waves() {
             });
         }
         let directory = Directory::new(shards).unwrap();
-        let mut roots = (0..count)
-            .map(|id| {
-                Arc::new(
-                    SelectionRoot::new(
-                        "t".into(),
-                        "h".into(),
-                        id.to_string(),
-                        10,
-                        0,
-                        SelectionMode::None,
-                    )
-                    .unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
-        roots.sort_by(|a, b| a.domain().2.cmp(b.domain().2));
-        let index = store.save("zonemap-index", directory.index(&layout, caps()).unwrap());
+        let files = store
+            .publish(
+                DirectoryKind::Files,
+                directory
+                    .shards
+                    .iter()
+                    .map(|s| Mutation {
+                        key: s.shard.key(0).unwrap().directory_key(),
+                        expected: Default::default(),
+                        value: Some(s.leaf().unwrap()),
+                    })
+                    .collect(),
+                None,
+            )
+            .await;
+        let trees = Roots {
+            files,
+            deletions: None,
+            generation: 1,
+            schema: [2; 32],
+        };
         let deletions = store.save(
             "deletions",
-            super::super::deletions(&layout, &roots, caps()).unwrap(),
+            trees.encode_deletions(&layout, caps()).unwrap(),
+        );
+        let index = store.save(
+            "zonemap-index",
+            trees.encode_index(&layout, &deletions, caps()).unwrap(),
         );
         let expected = directory
             .shards
@@ -136,10 +286,14 @@ async fn cold_file_metadata_has_two_dependencies_and_bounded_waves() {
             + deletions.length();
         let shard_count = directory.shards.len();
         // Drop all decoded source arrays before the cold load.
-        drop((directory, entries, roots));
+        drop((directory, entries));
         let (loaded, metrics) = load(
-            &store,
+            store.as_ref(),
             LoadRequest {
+                pages: store.as_ref(),
+                generation: 1,
+                schema: [2; 32],
+                project: None,
                 index,
                 deletions,
                 layout,
@@ -147,11 +301,12 @@ async fn cold_file_metadata_has_two_dependencies_and_bounded_waves() {
                 budget: 256 << 20,
                 retention: Retained::new(()),
             },
+            std::time::Duration::from_secs(30),
         )
         .await
         .unwrap();
         assert_eq!(loaded.directory.len(), count as usize);
-        assert_eq!(metrics.dependency_layers, 2);
+        assert_eq!(metrics.dependency_layers, 3);
         assert_eq!(metrics.gets, 2 + shard_count);
         assert_eq!(metrics.bytes, expected);
         assert_eq!(metrics.waves, 1 + shard_count.div_ceil(4));
@@ -167,5 +322,245 @@ async fn cold_file_metadata_has_two_dependencies_and_bounded_waves() {
             metrics.waves,
             store.peak.load(Ordering::SeqCst)
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sparse_generation_crosses_flat_directory_limits_and_traces_every_pack() {
+    use crate::storage::analytics::zonemap::DirectoryCursor;
+    const FILES: u64 = 25_009;
+    let mut config = crate::common::config::KivoConfig::default();
+    config.gc.enabled = true;
+    config.resources.memory_limit = Some(512 << 20);
+    config.resources.local_disk_space = Some(8 << 30);
+    config.resolve_resources().unwrap();
+    let gc = config.gc.graph_ipc();
+    assert_eq!(gc.encoded, 4 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let resources = crate::directory::bbtree::ExactResources::new(config.exact.clone()).unwrap();
+    let work = Arc::new(tokio::sync::Semaphore::new(2));
+    let project = |bytes, lease| resources.project(dir.path(), &work, bytes, lease);
+    let store = Arc::new(Store::default());
+    let layout = layout();
+    let mut shards = Vec::new();
+    let mut edits = Vec::new();
+    for start in (0..FILES).step_by(32) {
+        let entries = (start..(start + 32).min(FILES))
+            .map(|i| entry(i, i, i))
+            .collect::<Vec<_>>();
+        let shard = Shard::build(&layout, &entries).unwrap();
+        let object = store.save(
+            &format!("zonemap-shard-{start}"),
+            shard.encode(caps()).unwrap(),
+        );
+        let stored = StoredShard {
+            object: object.clone(),
+            shard: Arc::new(shard),
+        };
+        edits.push(Mutation {
+            key: stored.shard.key(0).unwrap().directory_key(),
+            value: Some(stored.leaf().unwrap()),
+            expected: Default::default(),
+        });
+        shards.push(object);
+    }
+    let files = store.publish(DirectoryKind::Files, edits, None).await;
+    let mut prior = None;
+    let mut prior_page = None;
+    for (generation, count) in [(1, 0), (2, 1), (3, FILES), (4, FILES)] {
+        let changed = match generation {
+            3 => 1..FILES,
+            4 => 0..1,
+            _ => 0..count,
+        };
+        let changes = changed
+            .map(|i| {
+                let key =
+                    crate::format::page::FileKey::new(i.to_be_bytes().to_vec(), i.to_string())
+                        .unwrap();
+                let flat = i != 1 && generation != 4;
+                Mutation {
+                    key: key.directory_key(),
+                    value: Some(LeafValue::Deletion {
+                        rows: 10,
+                        deleted: if flat { 1 } else { 10 },
+                        object: flat
+                            .then(|| object(&format!("selection-{i:0100}"), ObjectKind::Selection)),
+                    }),
+                    expected: Default::default(),
+                }
+            })
+            .collect();
+        let deletions = store
+            .publish(DirectoryKind::Deletions, changes, prior_page)
+            .await;
+        prior_page = deletions.clone();
+        let trees = Roots {
+            files: files.clone(),
+            deletions,
+            generation,
+            schema: [2; 32],
+        };
+        let deletions = store.save(
+            &format!("g{generation}/deletions"),
+            trees.encode_deletions(&layout, caps()).unwrap(),
+        );
+        let index = store.save(
+            &format!("g{generation}/zonemap-index"),
+            trees.encode_index(&layout, &deletions, caps()).unwrap(),
+        );
+        assert!(index.length() + deletions.length() < 32 << 10);
+        let request = |generation| LoadRequest {
+            pages: store.as_ref(),
+            generation,
+            schema: [2; 32],
+            project: Some(&project),
+            index: index.clone(),
+            deletions: deletions.clone(),
+            layout: layout.clone(),
+            caps: caps(),
+            budget: config.write.index_retained_bytes,
+            retention: Retained::new(()),
+        };
+        let (loaded, _) = load(
+            store.as_ref(),
+            request(generation),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let counts = loaded.counts().unwrap();
+        assert_eq!(counts.files, FILES);
+        assert_eq!(counts.covered_files, FILES);
+        assert_eq!(counts.physical_rows, 10 * FILES);
+        let empty = u64::from(count > 1) + u64::from(generation == 4);
+        assert_eq!(counts.nonempty_files, FILES - empty);
+        assert_eq!(counts.deleted_rows, count + 9 * empty);
+        assert_eq!(loaded.roots.len() as u64, count);
+        assert_eq!(
+            loaded.root("0", 10).unwrap().cardinality(),
+            if generation == 4 {
+                10
+            } else {
+                u64::from(count > 0)
+            }
+        );
+        assert!(
+            load(
+                store.as_ref(),
+                request(generation + 1),
+                std::time::Duration::from_secs(30)
+            )
+            .await
+            .is_err()
+        );
+        let mut wrong = request(generation);
+        wrong.schema = [3; 32];
+        assert!(
+            load(store.as_ref(), wrong, std::time::Duration::from_secs(30))
+                .await
+                .is_err()
+        );
+        if let Some(old) = prior.take() {
+            let mut wrong = request(generation);
+            wrong.deletions = old;
+            assert!(
+                load(store.as_ref(), wrong, std::time::Duration::from_secs(30))
+                    .await
+                    .is_err()
+            );
+        }
+        prior = Some(deletions.clone());
+        let mut cursor = DirectoryCursor::new(&layout, &trees, DirectoryKind::Files).unwrap();
+        let saved = cursor.clone();
+        let mut restarted = saved.clone();
+        let reserve = |_| Ok(Retained::new(()));
+        let first = cursor
+            .next(
+                store.as_ref(),
+                None,
+                &reserve,
+                &tokio::time::Instant::now,
+                &|| {},
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let second = restarted
+            .next(
+                store.as_ref(),
+                None,
+                &reserve,
+                &tokio::time::Instant::now,
+                &|| {},
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.entries.as_slice(), second.entries.as_slice());
+        let mut pruned = saved;
+        let outside = FILES.to_be_bytes();
+        assert!(
+            pruned
+                .next(
+                    store.as_ref(),
+                    Some((&outside, &outside)),
+                    &reserve,
+                    &tokio::time::Instant::now,
+                    &|| {}
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut seen = HashSet::new();
+        let mut todo = vec![index.key().to_owned(), deletions.key().to_owned()];
+        let objects = store.objects.lock().unwrap();
+        let mut pack_bytes = 0;
+        while let Some(key) = todo.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let Some(obj) = objects.get(&ObjectKey::new(&key).unwrap()) else {
+                continue;
+            };
+            let bytes = VerifiedBytes::hash(obj.bytes.clone());
+            let children = if key.starts_with("rust-analytics-1/pack/") {
+                pack_bytes += obj.identity.length;
+                assert!(obj.identity.length <= caps().encoded);
+                crate::format::graph::children(
+                    &bytes,
+                    &AnalyticsFormatLimits::reader_limits(),
+                    4 << 20,
+                )
+                .unwrap()
+            } else {
+                graph::children(&bytes, caps()).unwrap()
+            };
+            todo.extend(children.into_iter().map(|o| o.key.as_str().to_owned()));
+        }
+        assert!(shards.iter().all(|shard| seen.contains(shard.key())));
+        // A reused pack can also retain obsolete leaf blocks.
+        for i in 0..count {
+            if i != 1 && !(generation == 4 && i == 0) {
+                assert!(
+                    seen.contains(
+                        object(&format!("selection-{i:0100}"), ObjectKind::Selection).key()
+                    )
+                );
+            }
+        }
+        eprintln!(
+            "generation={generation} files={FILES} overrides={count} aggregate_pack_bytes={pack_bytes} markers={} retained_budget={}",
+            index.length() + deletions.length(),
+            config.write.index_retained_bytes
+        );
+        assert_eq!(
+            seen.iter().filter(|k| k.contains("/data-")).count() as u64,
+            FILES
+        );
+        if count == FILES {
+            assert!(pack_bytes > 4 << 20);
+        }
     }
 }

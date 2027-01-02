@@ -25,6 +25,12 @@ pub(super) enum Columns<'a> {
 }
 #[allow(clippy::large_enum_variant)]
 pub(super) enum LeafColumns<'a> {
+    Files(values::Objects<'a>, &'a arrow_array::StructArray),
+    Deletions(
+        &'a arrow_array::UInt64Array,
+        &'a arrow_array::UInt64Array,
+        &'a arrow_array::StructArray,
+    ),
     GcWork(gc_work::Columns<'a>),
     GcSource(gc_source::Columns<'a>),
     GcGraph(gc_graph::Columns<'a>),
@@ -64,6 +70,14 @@ impl<'a> Columns<'a> {
             });
         }
         let values = match binding.directory {
+            DirectoryKind::Files => {
+                LeafColumns::Files(values::Objects::new(nested(1)?)?, nested(2)?)
+            }
+            DirectoryKind::Deletions => LeafColumns::Deletions(
+                column(s, 1, true)?,
+                column(s, 2, true)?,
+                column(s, 3, false)?,
+            ),
             DirectoryKind::GcWork => LeafColumns::GcWork(gc_work::Columns::new(s)?),
             DirectoryKind::GcSource => LeafColumns::GcSource(gc_source::Columns::new(s)?),
             DirectoryKind::GcGraph => LeafColumns::GcGraph(gc_graph::Columns::new(s)?),
@@ -111,6 +125,19 @@ impl<'a> Columns<'a> {
             return Err(FormatError::Corruption("entry of an internal page"));
         };
         let value = match values {
+            LeafColumns::Files(objects, stats) => LeafValue::FileShard {
+                object: objects.get(r)?,
+                summary: values::read_stats(stats, r)?,
+            },
+            LeafColumns::Deletions(rows, deleted, objects) => LeafValue::Deletion {
+                rows: rows.value(r),
+                deleted: deleted.value(r),
+                object: if objects.is_null(r) {
+                    None
+                } else {
+                    Some(values::Objects::new(&(*objects).slice(r, 1))?.get(0)?)
+                },
+            },
             LeafColumns::GcWork(v) => LeafValue::GcWork(Arc::new(v.get(r)?)),
             LeafColumns::GcSource(v) => LeafValue::GcSource(Arc::new(v.get(r)?)),
             LeafColumns::GcGraph(v) => LeafValue::GcGraph(Arc::new(v.get(r)?)),

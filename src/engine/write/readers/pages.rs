@@ -55,6 +55,9 @@ impl<S: MetadataObjects> Reader<S> {
             directory: kind,
             level,
             comparator: match kind {
+                DirectoryKind::Files | DirectoryKind::Deletions => {
+                    crate::object_store::digest(b"kivodb.file-key/1")
+                }
                 DirectoryKind::Operation => digest(b"kivodb.operation-utf8/1"),
                 DirectoryKind::Revision => digest(b"kivodb.revision-u64/1"),
                 _ => return Err(corrupt("unexpected directory kind")),
@@ -114,7 +117,7 @@ impl<S: MetadataObjects> Reader<S> {
             reference,
             Bytes::from_owner(LeasedBytes(bytes, lease)),
             footer.binding.clone(),
-            self.schema.limits().max_key_bytes,
+            footer.binding.key_cap(self.schema.limits().max_key_bytes),
             limits.directory_page,
         )
         .map_err(format_error)

@@ -124,13 +124,14 @@ impl IndexSnapshot {
         let codec = KeyCodec::new(def.limits());
         let mut hide = |pos: &crate::format::zonemap::FilePosition, ordinal| {
             if let Some(&key) = masks.get(&(pos.shard, pos.row)) {
-                let root = files
-                    .roots
-                    .get(key.file_id())
-                    .ok_or_else(|| corrupt("cut deletion root"))?;
+                let rows = files.directory.shards[pos.shard]
+                    .shard
+                    .row_count(pos.row)
+                    .map_err(corrupt)?;
+                let root = files.root(key.file_id(), rows).map_err(corrupt)?;
                 self.overlay
                     .entry(key.clone())
-                    .or_insert_with(|| FileOverlay::empty(root))
+                    .or_insert_with(|| FileOverlay::empty(&root))
                     .insert(ordinal)?;
             }
             Ok::<_, EngineError>(())
@@ -169,7 +170,7 @@ impl IndexSnapshot {
                         .directory
                         .position(hit.file.file_id())
                         .ok_or_else(|| corrupt("cut file"))?;
-                    hide(pos, hit.ordinal)?;
+                    hide(&pos, hit.ordinal)?;
                 }
             }
         }

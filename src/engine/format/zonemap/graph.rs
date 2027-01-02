@@ -122,10 +122,22 @@ pub(crate) fn children(
         blooms,
     )
     .map_err(failure::corrupt)?;
+    if matches!(kind, "analytics-zonemap-index/2" | "analytics-deletions/2") {
+        let batch = codec::decode_authenticated(
+            Bytes::copy_from_slice(bytes),
+            layout.marker(kind == "analytics-zonemap-index/2"),
+            caps,
+            1,
+        )
+        .map_err(crate::format::format_error)?;
+        return super::roots::page(&batch)
+            .map_err(crate::format::format_error)?
+            .iter()
+            .map(|root| references::identity(root.pack().object()))
+            .collect();
+    }
     let expected = match kind {
-        "analytics-zonemap-index/1" => layout.index,
         "analytics-zonemap-shard/5" => layout.shard,
-        "analytics-deletions/1" => layout.deletions,
         "analytics-pk-index/1" => crate::format::exact::snapshot_schema(metadata.into()),
         _ => return Err(failure::corrupt("zonemap graph format")),
     };
@@ -135,7 +147,6 @@ pub(crate) fn children(
         caps,
         match kind {
             "analytics-pk-index/1" => crate::format::exact::MAX_PK_IPC_ROWS,
-            "analytics-deletions/1" => 1 << 24,
             _ => 65536,
         },
     )

@@ -191,11 +191,7 @@ pub(super) async fn verify(
         )
     };
     let limits = snapshot.format.limits();
-    let rows = files
-        .roots
-        .values()
-        .try_fold(0u64, |n, root| n.checked_add(root.domain().3))
-        .ok_or_else(|| corrupt("PK coverage count overflow"))?;
+    let rows = files.directory.physical_rows;
     let cap = table.service.config.write.index_handoff_bytes;
     let budget = (cap / 8).min(32 << 20).min(rows.div_ceil(8));
     let charge = reserve(budget)?;
@@ -217,10 +213,7 @@ pub(super) async fn verify(
                 .map_err(format_error)?
                 .file;
             let id = data.file_id();
-            let root = files
-                .roots
-                .get(id)
-                .ok_or_else(|| corrupt("missing deletion root"))?;
+            let root = files.root(id, data.row_count()).map_err(format_error)?;
             let rows = data.row_count();
             let (table_id, history, root_file, root_rows) = root.domain();
             if table_id != snapshot.identity.table_id
@@ -323,7 +316,7 @@ pub(super) async fn verify(
             if files
                 .roots
                 .get(location.file.file_id())
-                .is_none_or(|root| matches!(root.mode(), SelectionMode::All))
+                .is_some_and(|root| matches!(root.mode(), SelectionMode::All))
             {
                 return Err(corrupt("PK points to deleted file"));
             }

@@ -97,6 +97,10 @@ impl<S: crate::catalog::MetadataObjects + 'static> RecoverySource for RemoteRoot
             let (files, _) = zonemap::load(
                 self.0.objects.as_ref(),
                 zonemap::LoadRequest {
+                    pages: self.0.as_ref(),
+                    generation: request.generation,
+                    schema: *request.schema.fingerprint(),
+                    project: None,
                     index: serde_json::from_value(value["zonemap_index"].clone()).unwrap(),
                     deletions: serde_json::from_value(value["deletions"].clone()).unwrap(),
                     layout,
@@ -104,6 +108,7 @@ impl<S: crate::catalog::MetadataObjects + 'static> RecoverySource for RemoteRoot
                     budget: request.output_bytes,
                     retention: request.lease.clone(),
                 },
+                std::time::Duration::from_secs(30),
             )
             .await?;
             let snapshot = Arc::new(DirectorySnapshot {

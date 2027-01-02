@@ -25,6 +25,16 @@ pub struct PageSchema {
     pub history: String,
     pub comparator: [u8; 32],
 }
+impl PageSchema {
+    pub(crate) fn key_cap(&self, cap: usize) -> usize {
+        match self.directory {
+            DirectoryKind::Files | DirectoryKind::Deletions => cap
+                .saturating_mul(2)
+                .saturating_add(2 + crate::domain::layout::refs::IDENTITY_CAP),
+            _ => cap,
+        }
+    }
+}
 fn f(name: &str, ty: D, nullable: bool) -> Field {
     Field::new(name, ty, nullable)
 }
@@ -67,7 +77,24 @@ fn summary() -> D {
         f("cluster_max", D::Binary, true),
     ])
 }
+fn file_summary() -> D {
+    structure(vec![
+        u("files"),
+        u("rows"),
+        u("covered"),
+        u("deleted"),
+        u("empty"),
+        u("lower_prefix"),
+        u("upper_prefix"),
+    ])
+}
 fn page_ref() -> D {
+    reference(summary())
+}
+pub(super) fn file_page_ref() -> D {
+    reference(file_summary())
+}
+fn reference(stats: D) -> D {
     structure(vec![
         f("object", object(), false),
         u("footer_offset"),
@@ -79,7 +106,7 @@ fn page_ref() -> D {
         hash("schema"),
         u("decoded_bytes"),
         u("entry_count"),
-        f("summary", summary(), false),
+        f("summary", stats, false),
     ])
 }
 /// Number of fields in [`data_file`]. Zonemap shards flatten these fields first.
@@ -220,10 +247,21 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
         return Err(FormatError::Corruption("page schema binding"));
     }
     let fields = if binding.level != 0 {
-        vec![f("lower", D::Binary, true), f("child", page_ref(), false)]
+        let reference = match binding.directory {
+            DirectoryKind::Files | DirectoryKind::Deletions => file_page_ref(),
+            _ => page_ref(),
+        };
+        vec![f("lower", D::Binary, true), f("child", reference, false)]
     } else {
         let mut fields = vec![f("key", D::Binary, false)];
         fields.extend(match binding.directory {
+            DirectoryKind::Files => vec![
+                f("shard", object(), false),
+                f("summary", file_summary(), false),
+            ],
+            DirectoryKind::Deletions => {
+                vec![u("rows"), u("deleted"), f("selection", object(), true)]
+            }
             DirectoryKind::GcWork => gc_work_fields(),
             DirectoryKind::GcSource => gc_source_fields(),
             DirectoryKind::GcGraph => gc_graph_fields_inner(),

@@ -789,3 +789,106 @@ fn m9_zonemap_unsupported_version_rejected() {
         ));
     }
 }
+
+#[test]
+fn directory_counts_check_overflow_and_pruning() {
+    let shard = Shard::build(&layout(), &[entry(1, 1, 3), entry(2, 2, 4)]).unwrap();
+    let stats = shard.summary().unwrap();
+    assert_eq!((stats.files, stats.rows, stats.covered), (2, 20, 2));
+    assert!(stats.overlaps(&4u64.to_be_bytes(), &9u64.to_be_bytes()));
+    assert!(!stats.overlaps(&5u64.to_be_bytes(), &9u64.to_be_bytes()));
+    let mut impossible = stats;
+    impossible.rows = u64::MAX;
+    assert!(impossible.append(stats).is_err());
+    assert!(roots::Counts::new(stats, stats).is_err());
+}
+
+#[test]
+fn directory_transition_checks_unique_ownership_and_rebases_ordinals() {
+    let one = |id| {
+        stored(
+            Shard::build(&layout(), &[entry(id, id, id)]).unwrap(),
+            id as usize,
+        )
+    };
+    let old = Directory::new(vec![one(1), one(3)]).unwrap();
+    let last = &old.shards[1];
+    let keep = || StoredShard {
+        shard: last.shard.clone(),
+        object: last.object.clone(),
+    };
+    let key = last.shard.key(0).unwrap();
+    let next = old.transition(vec![keep()]).unwrap();
+    assert_eq!(next.recovery_ordinal(&key, 1).unwrap(), 1);
+    assert_eq!(old.recovery_ordinal(&key, 1).unwrap(), 11);
+    let mut file = entry(2, 2, 2);
+    file.file = Arc::new(
+        DataFileRef::new(
+            "2".into(),
+            object("data-3", ObjectKind::Data),
+            10,
+            [2; 32],
+            1,
+            [3; 32],
+            2u64.to_be_bytes().to_vec(),
+            2u64.to_be_bytes().to_vec(),
+            object("metadata-2", ObjectKind::FileMetadata),
+            64,
+        )
+        .unwrap(),
+    );
+    let duplicate = || {
+        stored(
+            Shard::build(&layout(), std::slice::from_ref(&file)).unwrap(),
+            2,
+        )
+    };
+    assert!(matches!(
+        Directory::new(vec![duplicate(), keep()]),
+        Err(FormatError::Corruption("duplicate physical file owner"))
+    ));
+    assert!(old.transition(vec![duplicate(), keep()]).is_err());
+    let patch = |id| {
+        let mut file = entry(id, id, id);
+        let pack = crate::format::PatchPack::new(
+            object("data-patch", ObjectKind::Data),
+            1,
+            false,
+            1,
+            1,
+            (1, 1),
+            vec![(0, 0, 1)],
+        );
+        file.patches = crate::format::FilePatches::default()
+            .bind(vec![pack], 10)
+            .unwrap();
+        stored(Shard::build(&layout(), &[file]).unwrap(), id as usize)
+    };
+    assert!(matches!(
+        Directory::new(vec![patch(1), patch(2)]),
+        Err(FormatError::Corruption("duplicate physical file owner"))
+    ));
+}
+
+#[test]
+fn incompatible_directory_markers_are_read_only() {
+    let layout = layout();
+    let directory = Directory::new(vec![]).unwrap();
+    for (index, bytes) in [
+        (true, directory.index(&layout, caps()).unwrap()),
+        (false, deletions(&layout, &[], caps()).unwrap()),
+    ] {
+        let digest = object_store::digest(&bytes);
+        assert!(matches!(
+            codec::decode(
+                Bytes::copy_from_slice(&bytes),
+                &digest,
+                layout.marker(index),
+                caps(),
+                1
+            ),
+            Err(FormatError::Unsupported(_))
+        ));
+        assert_eq!(object_store::digest(&bytes), digest);
+    }
+}

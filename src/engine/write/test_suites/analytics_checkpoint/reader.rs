@@ -123,6 +123,9 @@ impl<S: MetadataObjects> Reader<S> {
             | DirectoryKind::GcSweep => {
                 return Err(checkpoint::corrupt("GC directory in table fixture"));
             }
+            DirectoryKind::Files | DirectoryKind::Deletions => {
+                crate::object_store::digest(b"kivodb.file-key/1")
+            }
             DirectoryKind::Operation => digest(b"kivodb.operation-utf8/1"),
             DirectoryKind::Revision => digest(b"kivodb.revision-u64/1"),
         };
@@ -160,7 +163,8 @@ impl<S: MetadataObjects> Reader<S> {
                 &object.bytes.as_slice()[range.offset() as usize..range.end() as usize],
             ),
             self.binding(kind, &r)?,
-            self.definition.limits().max_key_bytes,
+            self.binding(kind, &r)?
+                .key_cap(self.definition.limits().max_key_bytes),
             self.format.limits().directory_page,
         )
         .map_err(checkpoint::corrupt)
@@ -532,6 +536,10 @@ impl<S: MetadataObjects> Reader<S> {
         let (snapshot, metrics) = crate::storage::analytics::zonemap::load(
             self.objects.as_ref(),
             crate::storage::analytics::zonemap::LoadRequest {
+                pages: self,
+                generation: source.directory.trees.generation,
+                schema: source.directory.trees.schema,
+                project: None,
                 index: source.index.clone(),
                 deletions: source.deletions.clone(),
                 layout: source.layout.clone(),
@@ -539,6 +547,7 @@ impl<S: MetadataObjects> Reader<S> {
                 budget,
                 retention,
             },
+            std::time::Duration::from_secs(30),
         )
         .await?;
         self.reads

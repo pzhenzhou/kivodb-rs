@@ -22,6 +22,15 @@ use crate::common::identity::CommitSeq;
 pub use crate::domain::layout::FileKey;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeafValue {
+    FileShard {
+        object: Arc<ObjectRef>,
+        summary: FileSummary,
+    },
+    Deletion {
+        rows: u64,
+        deleted: u64,
+        object: Option<Arc<ObjectRef>>,
+    },
     /// An unfinished GC task. Completed tasks are removed from the tree.
     GcWork(Arc<gc_work::WorkRecord>),
     GcSource(Arc<gc_source::SourceRecord>),
@@ -266,6 +275,18 @@ impl Page {
                 .map(|e| {
                     let mut row = vec![B(e.key.clone())];
                     row.extend(match &e.value {
+                        LeafValue::FileShard { object, summary } => {
+                            vec![values::object(object), values::file_stats(*summary)]
+                        }
+                        LeafValue::Deletion {
+                            rows,
+                            deleted,
+                            object,
+                        } => vec![
+                            U(*rows),
+                            U(*deleted),
+                            object.as_deref().map_or(Cell::Null, values::object),
+                        ],
                         LeafValue::GcWork(v) => v.cells(),
                         LeafValue::GcSource(v) => v.cells(),
                         LeafValue::GcGraph(v) => v.cells(),
@@ -564,6 +585,27 @@ pub(crate) fn check_entry(
 fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError> {
     let bad = || FormatError::Corruption("directory value binding");
     match (&binding.directory, &e.value) {
+        (DirectoryKind::Files, LeafValue::FileShard { object, summary })
+            if object.kind() == ObjectKind::FileMetadata =>
+        {
+            summary.validate(false)
+        }
+        (
+            DirectoryKind::Deletions,
+            LeafValue::Deletion {
+                rows,
+                deleted,
+                object,
+            },
+        ) if *deleted > 0
+            && deleted <= rows
+            && match object {
+                None => deleted == rows,
+                Some(v) => deleted < rows && v.kind() == ObjectKind::Selection,
+            } =>
+        {
+            Ok(())
+        }
         (DirectoryKind::GcWork, LeafValue::GcWork(v)) => v.validate(&e.key),
         (DirectoryKind::GcSource, LeafValue::GcSource(v)) => v.validate(&e.key),
         (DirectoryKind::GcGraph, LeafValue::GcGraph(v)) => v.validate(&e.key),
@@ -591,6 +633,18 @@ fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError
 /// The subtree summary that one leaf entry contributes.
 fn entry_summary(binding: &PageSchema, e: &LeafEntry) -> Result<SubtreeSummary, FormatError> {
     match (&binding.directory, &e.value) {
+        (DirectoryKind::Files, LeafValue::FileShard { summary, .. }) => {
+            Ok(SubtreeSummary::Files(*summary))
+        }
+        (DirectoryKind::Deletions, LeafValue::Deletion { rows, deleted, .. }) => {
+            Ok(SubtreeSummary::Files(FileSummary {
+                files: 1,
+                rows: *rows,
+                deleted: *deleted,
+                empty: u64::from(rows == deleted),
+                ..Default::default()
+            }))
+        }
         (DirectoryKind::GcWork, LeafValue::GcWork(_))
         | (DirectoryKind::GcSource, LeafValue::GcSource(_))
         | (DirectoryKind::GcGraph, LeafValue::GcGraph(_))
@@ -626,6 +680,8 @@ pub(crate) fn leaf_summary(
 /// Longest object string that a value encodes (see `PageShape::object_bytes`).
 fn value_object_bytes(e: &LeafEntry) -> usize {
     match &e.value {
+        LeafValue::FileShard { object, .. } => object.object_bytes(),
+        LeafValue::Deletion { object, .. } => object.as_deref().map_or(0, ObjectRef::object_bytes),
         LeafValue::GcWork(v) => v.object_bytes(),
         LeafValue::GcSource(v) => v.object_bytes(),
         LeafValue::GcGraph(v) => v.object_bytes(),
@@ -673,6 +729,9 @@ pub fn combine(
         .ok_or(FormatError::Corruption("empty summary"))?;
     for v in std::iter::once(&out.clone()).chain(iter.clone()) {
         match (kind, v) {
+            (DirectoryKind::Files | DirectoryKind::Deletions, SubtreeSummary::Files(s)) => {
+                s.validate(kind == DirectoryKind::Deletions)?
+            }
             (DirectoryKind::Revision, SubtreeSummary::Revisions(_)) => {}
             (
                 DirectoryKind::Operation
@@ -688,6 +747,9 @@ pub fn combine(
     }
     for v in iter {
         out = match (out, v) {
+            (SubtreeSummary::Files(a), SubtreeSummary::Files(b)) => {
+                SubtreeSummary::Files(a.append(*b)?)
+            }
             (SubtreeSummary::Count(a), SubtreeSummary::Count(b)) => {
                 SubtreeSummary::Count(super::checked_sum(a, *b)?)
             }

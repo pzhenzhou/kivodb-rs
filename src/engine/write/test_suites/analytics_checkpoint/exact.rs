@@ -264,18 +264,21 @@ pub(super) fn changed_files(
     }
     let mut roots = files.roots.clone();
     if delete_all {
-        for (file, root) in &mut roots {
-            let (table, history, _, rows) = root.domain();
-            *root = Arc::new(
-                SelectionRoot::new(
-                    table.into(),
-                    history.into(),
-                    file.clone(),
-                    rows,
-                    rows,
-                    SelectionMode::All,
-                )
-                .unwrap(),
+        for data in files.files().unwrap() {
+            let (table, history, file, rows) = data.deleted().domain();
+            roots.insert(
+                file.to_owned(),
+                Arc::new(
+                    SelectionRoot::new(
+                        table.into(),
+                        history.into(),
+                        file.to_owned(),
+                        rows,
+                        rows,
+                        SelectionMode::All,
+                    )
+                    .unwrap(),
+                ),
             );
         }
     }

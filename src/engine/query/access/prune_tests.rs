@@ -99,7 +99,7 @@ fn snapshot() -> zonemap::Snapshot {
         deletions: object("deletions", ObjectKind::FileMetadata),
         directory: Directory::new(shards).unwrap(),
         layout,
-        roots,
+        roots: roots.into_iter().collect(),
         retention: Retained::new(()),
     }
 }

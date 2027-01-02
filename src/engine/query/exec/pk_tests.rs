@@ -596,18 +596,21 @@ pub(crate) async fn fetch_fault(
         let mut directories = (**view.directories().unwrap()).clone();
         let files = directories.files.as_ref().unwrap();
         let mut roots = files.roots.clone();
-        for (file, root) in &mut roots {
-            let (table, history, _, rows) = root.domain();
-            *root = Arc::new(
-                SelectionRoot::new(
-                    table.into(),
-                    history.into(),
-                    file.clone(),
-                    rows,
-                    rows,
-                    SelectionMode::All,
-                )
-                .unwrap(),
+        for data in files.files().unwrap() {
+            let (table, history, file, rows) = data.deleted().domain();
+            roots.insert(
+                file.to_owned(),
+                Arc::new(
+                    SelectionRoot::new(
+                        table.into(),
+                        history.into(),
+                        file.to_owned(),
+                        rows,
+                        rows,
+                        SelectionMode::All,
+                    )
+                    .unwrap(),
+                ),
             );
         }
         directories.files = Some(Arc::new(zonemap::Snapshot {

@@ -88,7 +88,8 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
             .iter()
             .filter(|k| **k == ObjectKind::DirectoryPack)
             .count(),
-        2
+        // Operation, revision and file roots. No sparse overrides yet.
+        3
     );
     assert_eq!(
         reader

@@ -55,7 +55,7 @@ impl Tree {
     ) -> Result<Self, FormatError> {
         binding.level = 0;
         page_schema(&binding)?;
-        let key_cap = derive_schema_limits(&limits)?.max_key_bytes;
+        let key_cap = binding.key_cap(derive_schema_limits(&limits)?.max_key_bytes);
         let reference = ReferenceBound::CAP.for_directory(binding.directory);
         Ok(Self {
             binding,

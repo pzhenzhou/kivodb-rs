@@ -20,8 +20,32 @@ pub(crate) fn object(v: &ObjectRef) -> Cell {
         U(1),
     ])
 }
+pub(super) fn file_stats(s: FileSummary) -> Cell {
+    F(vec![
+        U(s.files),
+        U(s.rows),
+        U(s.covered),
+        U(s.deleted),
+        U(s.empty),
+        U(s.lower),
+        U(s.upper),
+    ])
+}
+pub(super) fn read_stats(a: &StructArray, row: usize) -> Result<FileSummary, FormatError> {
+    let field = |i| column::<UInt64Array>(a, i, true).map(|c| c.value(row));
+    Ok(FileSummary {
+        files: field(0)?,
+        rows: field(1)?,
+        covered: field(2)?,
+        deleted: field(3)?,
+        empty: field(4)?,
+        lower: field(5)?,
+        upper: field(6)?,
+    })
+}
 fn summary(v: &SubtreeSummary) -> Cell {
     match v {
+        SubtreeSummary::Files(s) => file_stats(*s),
         SubtreeSummary::Count(n) => F(vec![U(*n), Cell::Null, Cell::Null, Cell::Null]),
         SubtreeSummary::Revisions(c) => F(vec![
             U(c.fields()[2]),
@@ -31,7 +55,7 @@ fn summary(v: &SubtreeSummary) -> Cell {
         ]),
     }
 }
-pub(super) fn page(v: &PageRef) -> Cell {
+pub(crate) fn page(v: &PageRef) -> Cell {
     let p = v.pack();
     F(vec![
         object(p.object()),
@@ -136,7 +160,7 @@ impl<'a> Objects<'a> {
     }
 }
 /// Typed view of a `page_ref()` struct column.
-pub(super) struct PageRefs<'a> {
+pub(crate) struct PageRefs<'a> {
     object: Objects<'a>,
     footer_offset: &'a UInt64Array,
     footer_length: &'a UInt64Array,
@@ -147,13 +171,10 @@ pub(super) struct PageRefs<'a> {
     schema: &'a FixedSizeBinaryArray,
     decoded: &'a UInt64Array,
     entries: &'a UInt64Array,
-    count: &'a UInt64Array,
-    coverage: &'a StructArray,
-    cluster_min: &'a BinaryArray,
-    cluster_max: &'a BinaryArray,
+    stats: &'a StructArray,
 }
 impl<'a> PageRefs<'a> {
-    pub(super) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
+    pub(crate) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
         let summary = structure(a.columns().get(10).ok_or_else(bad)?.as_ref(), true)?;
         Ok(Self {
             object: Objects::new(structure(
@@ -169,33 +190,33 @@ impl<'a> PageRefs<'a> {
             schema: column(a, 7, true)?,
             decoded: column(a, 8, true)?,
             entries: column(a, 9, true)?,
-            count: column(summary, 0, true)?,
-            coverage: column(summary, 1, false)?,
-            cluster_min: column(summary, 2, false)?,
-            cluster_max: column(summary, 3, false)?,
+            stats: summary,
         })
     }
 
     fn summary(&self, row: usize) -> Result<SubtreeSummary, FormatError> {
-        let n = self.count.value(row);
-        if !self.coverage.is_null(row) {
-            let field = |i| column::<UInt64Array>(self.coverage, i, true).map(|c| c.value(row));
+        if self.stats.num_columns() == 7 {
+            return read_stats(self.stats, row).map(SubtreeSummary::Files);
+        }
+        let n = column::<UInt64Array>(self.stats, 0, true)?.value(row);
+        let coverage = column::<StructArray>(self.stats, 1, false)?;
+        let cluster_min = column::<BinaryArray>(self.stats, 2, false)?;
+        let cluster_max = column::<BinaryArray>(self.stats, 3, false)?;
+        if !coverage.is_null(row) {
+            let field = |i| column::<UInt64Array>(coverage, i, true).map(|c| c.value(row));
             let c = Coverage::new(field(0)?, field(1)?, field(2)?, field(3)?, field(4)?)?;
-            if n != c.fields()[2]
-                || !self.cluster_min.is_null(row)
-                || !self.cluster_max.is_null(row)
-            {
+            if n != c.fields()[2] || !cluster_min.is_null(row) || !cluster_max.is_null(row) {
                 return Err(FormatError::Corruption("coverage summary"));
             }
             Ok(SubtreeSummary::Revisions(c))
-        } else if self.cluster_min.is_null(row) && self.cluster_max.is_null(row) {
+        } else if cluster_min.is_null(row) && cluster_max.is_null(row) {
             Ok(SubtreeSummary::Count(n))
         } else {
             Err(bad())
         }
     }
 
-    pub(super) fn get(&self, row: usize) -> Result<Arc<PageRef>, FormatError> {
+    pub(crate) fn get(&self, row: usize) -> Result<Arc<PageRef>, FormatError> {
         let o = self.object.get(row)?;
         let length = o.length();
         let pack = Arc::new(PackRef::new(

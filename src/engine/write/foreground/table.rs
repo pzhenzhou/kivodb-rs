@@ -640,13 +640,7 @@ impl WriteTable {
                 // A small winning base cannot hide more rows than it owns.
                 // Stop at the admitted revision size even for a large base.
                 if let Some(files) = roots.directories().and_then(|d| d.files.as_ref()) {
-                    let mut rows = 0u64;
-                    for root in files.roots.values() {
-                        if rows >= fresh {
-                            break;
-                        }
-                        rows = rows.saturating_add(root.domain().3);
-                    }
+                    let rows = files.directory.physical_rows;
                     fresh = fresh.min(rows);
                 }
                 state =

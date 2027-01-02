@@ -706,10 +706,9 @@ impl UpdateSegment {
             let key = m.primary_key.as_slice();
             if let Some((key, location)) = prior.base_locations.get_key_value(key) {
                 let id = location.file.file_id();
-                if new
-                    .roots
-                    .get(id)
-                    .is_some_and(|r| Some(r) == old.roots.get(id))
+                if new.directory.position(id).is_some()
+                    && old.directory.position(id).is_some()
+                    && new.roots.get(id) == old.roots.get(id)
                 {
                     self.cache_location(key.clone(), location.clone());
                 }

@@ -599,6 +599,22 @@ impl CompactionSource for WrongStampSource {
     }
 }
 
+pub(super) fn virtual_object(
+    source: &crate::format::ObjectRef,
+    id: &str,
+) -> Arc<crate::format::ObjectRef> {
+    Arc::new(
+        crate::format::ObjectRef::new(
+            format!("{}/{}", source.key(), id),
+            source.version().into(),
+            source.length(),
+            *source.digest(),
+            source.kind(),
+        )
+        .unwrap(),
+    )
+}
+
 /// An unpersisted descriptor fixture. Its arrays, rather than a forged subtree
 /// count, define the file membership used by the policy tests.
 pub(super) fn virtual_files(
@@ -609,8 +625,9 @@ pub(super) fn virtual_files(
     use crate::storage::analytics::zonemap::{Directory, Shard, Snapshot, StoredShard};
     let shards = entries
         .chunks(4096)
-        .map(|entries| StoredShard {
-            object: source.index.clone(),
+        .enumerate()
+        .map(|(number, entries)| StoredShard {
+            object: virtual_object(&source.index, &number.to_string()),
             shard: Arc::new(Shard::build(&source.layout, entries).unwrap()),
         })
         .collect();
@@ -619,7 +636,7 @@ pub(super) fn virtual_files(
         deletions: source.deletions.clone(),
         directory: Directory::new(shards).unwrap(),
         layout: source.layout.clone(),
-        roots,
+        roots: roots.into_iter().collect(),
         retention: Retained::new(()),
     })
 }

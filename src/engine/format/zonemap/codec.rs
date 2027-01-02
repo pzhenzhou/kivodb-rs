@@ -111,6 +111,12 @@ pub(super) fn check_version(wire: arrow_ipc::Schema<'_>) -> Result<(), FormatErr
     if formats.next().is_some() {
         return Err(bad());
     }
+    if matches!(
+        format.value(),
+        Some("analytics-zonemap-index/1" | "analytics-deletions/1")
+    ) {
+        return Err(FormatError::Unsupported("legacy file directory"));
+    }
     if let Some(version) = format
         .value()
         .and_then(|s| s.strip_prefix("analytics-zonemap-shard/"))
@@ -154,11 +160,12 @@ pub(crate) fn stored_page(
         return Err(bad());
     }
     let wire = footer.schema().ok_or_else(bad)?;
-    if schema
-        .metadata()
-        .get("kivodb.format")
-        .is_some_and(|s| s == "analytics-zonemap-shard/5")
-    {
+    if schema.metadata().get("kivodb.format").is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "analytics-zonemap-shard/5" | "analytics-zonemap-index/2" | "analytics-deletions/2"
+        )
+    }) {
         check_version(wire)?;
     }
     ipc_schema::check_schema(wire, schema).map_err(|_| bad())?;
