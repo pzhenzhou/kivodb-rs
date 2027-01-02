@@ -333,6 +333,7 @@ fn format_error(error: FormatError) -> EngineError {
     match error {
         FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
         FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
+        e @ FormatError::ComponentFailed(_) => crate::format::format_error(e),
         FormatError::Conflict(reason) => EngineError::Conflict {
             reason: reason.into(),
         },

@@ -279,13 +279,22 @@ impl Directory {
 
     pub(crate) fn dynamic(&self, id: &str) -> Option<Bytes> {
         if let Some(p) = &self.shards.projected {
-            let row = p.record(id)?;
-            let data = p
-                .data
-                .slice(number(row, 6) as usize..number(row, 7) as usize);
-            return (!data.is_empty()).then_some(data);
+            return Self::dynamic_bytes(p, p.record(id)?);
         }
-        let pos = self.position(id)?;
+        self.dynamic_at(self.position(id)?)
+    }
+
+    fn dynamic_bytes(p: &super::projection::Index, row: &[u8]) -> Option<Bytes> {
+        let data = p
+            .data
+            .slice(number(row, 6) as usize..number(row, 7) as usize);
+        (!data.is_empty()).then_some(data)
+    }
+
+    pub(crate) fn dynamic_at(&self, pos: FilePosition) -> Option<Bytes> {
+        if let Some(p) = &self.shards.projected {
+            return Self::dynamic_bytes(p, p.at(pos).ok()?);
+        }
         let a = self.shards.resident[pos.shard]
             .shard
             .batch()

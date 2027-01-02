@@ -1,6 +1,6 @@
 //! A private, reconstructible projection of one authenticated file generation.
-//! Record offsets address immutable byte slices. Only one decoded Arrow
-//! header is cached. All indexes are built before publishing the snapshot.
+//! Each shard retains its verified IPC, row routes, ownership hashes and
+//! aggregates. Only the generation-wide sorted indexes need sealing again.
 use std::sync::Mutex;
 
 use super::*;
@@ -17,6 +17,7 @@ pub(crate) struct Builder {
     rows: Writer,
     ids: Writer,
     owners: Writer,
+    catalog: Writer,
     previous: Option<FileKey>,
     stats: FileSummary,
     maxima: HashMap<u64, u64>,
@@ -25,9 +26,66 @@ pub(crate) struct Builder {
     count: usize,
 }
 
-const SHARD: usize = 32;
-const ROW: usize = 72;
+// Object start, aligned IPC, IPC end, first row, data end, catalog
+// start, owners end, catalog end, old data start, old row base.
+const SHARD: usize = 80;
+// Nine u64 routes followed by the precomputed file identifier digest.
+const ROW: usize = 104;
 const ID: usize = 40;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Aggregate {
+    files: FileSummary,
+    maxima: BTreeMap<u64, u64>,
+    deletions: Overrides,
+    header: usize,
+}
+
+const CACHE_SLOTS: usize = 4;
+
+impl StoredShard {
+    // IPC buffers remain in the leased read-only mapping.
+    fn cache_bytes(&self) -> usize {
+        self.shard.header_bytes()
+            + size_of::<ObjectRef>()
+            + self.object.key().len()
+            + self.object.version().len()
+            + 4 * size_of::<usize>()
+    }
+}
+
+struct ShardCache {
+    slots: std::collections::VecDeque<(usize, StoredShard)>,
+    used: usize,
+    limit: usize,
+}
+
+impl ShardCache {
+    fn get(&self, index: usize) -> Option<StoredShard> {
+        self.slots
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, s)| s.clone())
+    }
+
+    fn admit(&mut self, index: usize, stored: StoredShard) -> StoredShard {
+        if let Some(hit) = self.get(index) {
+            return hit;
+        }
+        let bytes = stored.cache_bytes();
+        if bytes <= self.limit {
+            while self.slots.len() == CACHE_SLOTS || self.used > self.limit - bytes {
+                let Some((_, old)) = self.slots.pop_front() else {
+                    break;
+                };
+                self.used -= old.cache_bytes();
+            }
+            self.used += bytes;
+            self.slots.push_back((index, stored.clone()));
+        }
+        stored
+    }
+}
 
 pub(super) struct Index {
     pub(super) data: Bytes,
@@ -36,7 +94,9 @@ pub(super) struct Index {
     ids: Bytes,
     schema: SchemaRef,
     caps: ArtifactCaps,
-    cache: Mutex<Option<(usize, StoredShard)>>,
+    catalog: Bytes,
+    /// Serializes cache admission and tracks the total retained Arrow headers.
+    cache: Mutex<ShardCache>,
     #[cfg(test)]
     fixture: std::sync::OnceLock<Vec<StoredShard>>,
 }
@@ -65,6 +125,7 @@ impl Builder {
             rows: create()?,
             ids: create()?,
             owners: create()?,
+            catalog: create()?,
             previous: None,
             stats: Default::default(),
             maxima: Default::default(),
@@ -91,15 +152,21 @@ impl Builder {
         self.previous = Some(shard.key(shard.len() - 1).map_err(format_error)?);
         let summary = shard.summary().map_err(format_error)?;
         let mut offset = self.stats.rows;
-        let start = self.data.len;
+        let mut aggregate = Aggregate {
+            files: summary,
+            maxima: Default::default(),
+            deletions: Default::default(),
+            header: stored.cache_bytes(),
+        };
+        let catalog = self.catalog.len;
+        let start = self.align()?;
         self.data
             .push(&serde_json::to_vec(&stored.object).map_err(corrupt)?)?;
-        let ipc = self.data.len.next_multiple_of(64);
-        self.data.push(&[0; 64][..(ipc - self.data.len) as usize])?;
+        let ipc = self.align()?;
         self.data.push(raw)?;
         let end = self.data.len;
         let first_row = self.rows.len / ROW as u64;
-        fields(&mut self.shards, [start, ipc, end, first_row])?;
+
         let batch = shard.batch();
         for (field, a) in batch.schema_ref().fields().iter().zip(batch.columns()) {
             if let Some(id) = field.name().strip_prefix("max_bytes_") {
@@ -107,7 +174,10 @@ impl Builder {
                     .as_any()
                     .downcast_ref::<UInt64Array>()
                     .ok_or_else(|| corrupt("file maxima"))?;
-                let max = self.maxima.entry(id.parse().map_err(corrupt)?).or_default();
+                let max = aggregate
+                    .maxima
+                    .entry(id.parse().map_err(corrupt)?)
+                    .or_default();
                 *max = (*max).max(values.values().iter().copied().max().unwrap_or_default());
             }
         }
@@ -125,10 +195,11 @@ impl Builder {
                 .ok_or_else(|| corrupt("file data"))?;
             let patches = shard.patch_bindings(row, rows).map_err(format_error)?;
             for object in std::iter::once(&data).chain(patches.objects()) {
-                self.owners.push(&digest(object.key().as_bytes()))?;
+                let hash = digest(object.key().as_bytes());
+                self.owners.push(&hash)?;
+                self.catalog.push(&hash)?;
             }
-            self.ids.push(&digest(id.as_bytes()))?;
-            self.ids.push(&self.rows.len.to_le_bytes())?;
+
             let name = self.data.len;
             self.data.push(id.as_bytes())?;
             let cluster = self.data.len;
@@ -150,19 +221,12 @@ impl Builder {
                 {
                     return Err(corrupt("projection deletion domain"));
                 }
-                self.overrides
-                    .change(None, Some(&root))
-                    .map_err(format_error)?;
-                self.count += 1;
-                self.data.push(&root.cardinality().to_le_bytes())?;
-                if let SelectionMode::Flat(o) = root.mode() {
-                    self.data.push(&serde_json::to_vec(o).map_err(corrupt)?)?;
-                }
+                self.write_selection(&mut aggregate, &root)?;
             }
             fields(
                 &mut self.rows,
                 [
-                    self.shards.len / SHARD as u64 - 1,
+                    self.shards.len / SHARD as u64,
                     row as u64,
                     offset,
                     rows,
@@ -173,17 +237,189 @@ impl Builder {
                     self.data.len,
                 ],
             )?;
+            self.rows.push(&digest(id.as_bytes()))?;
             offset = offset
                 .checked_add(rows)
                 .ok_or_else(|| corrupt("projection rows"))?;
         }
-        self.stats = if self.stats.files == 0 {
-            summary
-        } else {
-            self.stats.append(summary).map_err(format_error)?
-        };
-        self.peak = self.peak.max(shard.header_bytes());
+        self.complete(
+            [
+                start,
+                ipc,
+                end,
+                first_row,
+                self.data.len,
+                catalog,
+                self.catalog.len,
+            ],
+            end,
+            self.stats.rows,
+            &aggregate,
+        )?;
         Ok(summary)
+    }
+
+    fn write_selection(
+        &mut self,
+        aggregate: &mut Aggregate,
+        root: &SelectionRoot,
+    ) -> Result<(), EngineError> {
+        aggregate
+            .deletions
+            .change(None, Some(root))
+            .map_err(format_error)?;
+        self.data.push(&root.cardinality().to_le_bytes())?;
+        if let SelectionMode::Flat(o) = root.mode() {
+            self.data.push(&serde_json::to_vec(o).map_err(corrupt)?)?;
+        }
+        Ok(())
+    }
+
+    fn align(&mut self) -> Result<u64, EngineError> {
+        let next = self.data.len.next_multiple_of(64);
+        self.data
+            .push(&[0; 64][..(next - self.data.len) as usize])?;
+        Ok(next)
+    }
+
+    fn complete(
+        &mut self,
+        route: [u64; 7],
+        old_start: u64,
+        old_base: u64,
+        aggregate: &Aggregate,
+    ) -> Result<(), EngineError> {
+        self.catalog
+            .push(&serde_json::to_vec(aggregate).map_err(corrupt)?)?;
+        fields(&mut self.shards, route)?;
+        fields(&mut self.shards, [self.catalog.len, old_start, old_base])?;
+        for (&id, &value) in &aggregate.maxima {
+            let max = self.maxima.entry(id).or_default();
+            *max = (*max).max(value);
+        }
+        self.peak = self.peak.max(aggregate.header);
+        self.stats = if self.stats.files == 0 {
+            aggregate.files
+        } else {
+            self.stats.append(aggregate.files).map_err(format_error)?
+        };
+        let changes = aggregate.deletions;
+        self.count += changes.summary.files as usize;
+        self.overrides.bytes = self
+            .overrides
+            .bytes
+            .checked_add(changes.bytes)
+            .ok_or_else(|| corrupt("projection override bytes"))?;
+        self.overrides.summary = self
+            .overrides
+            .summary
+            .append(changes.summary)
+            .map_err(format_error)?;
+        Ok(())
+    }
+
+    /// Only the private, sealed projection can supply reused slices. A
+    /// deletion edit is independent of the immutable file shard.
+    pub(crate) fn reuse(
+        &mut self,
+        directory: &Directory,
+        layout: &Layout,
+        index: usize,
+        edits: Option<&BTreeMap<usize, Option<Arc<SelectionRoot>>>>,
+    ) -> Result<(), EngineError> {
+        let old = directory
+            .shards
+            .projected
+            .as_ref()
+            .ok_or_else(|| corrupt("missing sealed projection"))?;
+        let s = old.shard(index).map_err(format_error)?;
+        let at = |i| number(s, i) as usize;
+        let mut aggregate: Aggregate =
+            serde_json::from_slice(&old.catalog[at(6)..at(7)]).map_err(corrupt)?;
+        let rows = &old.rows[at(3) * ROW..(at(3) + aggregate.files.files as usize) * ROW];
+        let key = |row: &[u8]| {
+            let (cluster, id) = old.key(row).map_err(format_error)?;
+            FileKey::new(cluster.to_vec(), id.to_owned()).map_err(format_error)
+        };
+        let first = key(rows)?;
+        if self.previous.as_ref().is_some_and(|k| k >= &first) {
+            return Err(corrupt("local projection key order"));
+        }
+        self.previous = Some(key(&rows[rows.len() - ROW..])?);
+        let catalog = self.catalog.len;
+        let owners = &old.catalog[at(5)..at(6)];
+        self.owners.push(owners)?;
+        self.catalog.push(owners)?;
+        let first_row = self.rows.len / ROW as u64;
+        let start = self.align()?;
+        self.data.push(&old.data[at(0)..at(1)])?;
+        // Retain the original IPC alignment even after prefix insertions.
+        let ipc = self.data.len;
+        let end = ipc + number(s, 2) - number(s, 1);
+        let old_start = number(s, 2);
+        let old_base = number(rows, 2);
+        if let Some(edits) = edits {
+            self.data.push(&old.data[at(1)..at(2)])?;
+            aggregate.deletions = Overrides::default();
+            for (i, row) in rows.chunks_exact(ROW).enumerate() {
+                let name = number(row, 4);
+                let selection = number(row, 7);
+                let field = |j| self.data.len + (number(row, j) - name);
+                let offsets = [field(4), field(5), field(6), field(7)];
+                self.data
+                    .push(&old.data[name as usize..selection as usize])?;
+                let id = old.key(row).map_err(format_error)?.1;
+                if let Some(edit) = edits.get(&i) {
+                    if let Some(root) = edit {
+                        let m = layout.shard.metadata();
+                        if root.domain()
+                            != (
+                                m["kivodb.table"].as_str(),
+                                m["kivodb.history"].as_str(),
+                                id,
+                                number(row, 3),
+                            )
+                        {
+                            return Err(corrupt("projection deletion domain"));
+                        }
+                        self.write_selection(&mut aggregate, root)?;
+                    }
+                } else if let Some(root) =
+                    old.projected_root(layout, row, id).map_err(format_error)?
+                {
+                    self.write_selection(&mut aggregate, &root)?;
+                }
+                fields(
+                    &mut self.rows,
+                    [
+                        number(row, 0),
+                        number(row, 1),
+                        number(row, 2),
+                        number(row, 3),
+                    ],
+                )?;
+                fields(&mut self.rows, offsets)?;
+                fields(&mut self.rows, [self.data.len])?;
+                self.rows.push(&row[72..])?;
+            }
+        } else {
+            self.data.push(&old.data[at(1)..at(4)])?;
+            self.rows.push(rows)?;
+        }
+        self.complete(
+            [
+                start,
+                ipc,
+                end,
+                first_row,
+                self.data.len,
+                catalog,
+                self.catalog.len,
+            ],
+            if edits.is_some() { end } else { old_start },
+            old_base,
+            &aggregate,
+        )
     }
 
     pub(crate) fn finish(
@@ -200,7 +436,37 @@ impl Builder {
             }
             Ok(())
         })?;
-        let ids = self.ids.seal(|data| {
+        let shards = self.shards.seal(|_| Ok(()))?;
+        let mut ids = self.ids;
+        let rows = self.rows.seal(|data| {
+            let mut offset = 0u64;
+            let mut routes = shards.chunks_exact(SHARD).enumerate().peekable();
+            let mut base = 0u64;
+            while let Some((i, s)) = routes.next() {
+                let start = number(s, 3) as usize * ROW;
+                let end = routes
+                    .peek()
+                    .map_or(data.len(), |(_, next)| number(next, 3) as usize * ROW);
+                let old_base = number(s, 9);
+                for row in data[start..end].chunks_exact_mut(ROW) {
+                    ids.push(&row[72..])?;
+                    ids.push(&offset.to_le_bytes())?;
+                    offset += ROW as u64;
+                    let put = |r: &mut [u8], i: usize, n: u64| {
+                        r[i * 8..i * 8 + 8].copy_from_slice(&n.to_le_bytes())
+                    };
+                    put(row, 0, i as u64);
+                    put(row, 2, base + (number(row, 2) - old_base));
+                    for j in 4..9 {
+                        put(row, j, number(s, 2) + (number(row, j) - number(s, 8)));
+                    }
+                }
+                let last = &data[end - ROW..end];
+                base = number(last, 2) + number(last, 3);
+            }
+            Ok(())
+        })?;
+        let ids = ids.seal(|data| {
             let ids = data.as_chunks_mut::<ID>().0;
             ids.sort_unstable();
             if ids.windows(2).any(|p| p[0][..32] == p[1][..32]) {
@@ -210,17 +476,25 @@ impl Builder {
         })?;
         let index = Index {
             data: self.data.seal(|_| Ok(()))?,
-            shards: self.shards.seal(|_| Ok(()))?,
-            rows: self.rows.seal(|_| Ok(()))?,
+            shards,
+            rows,
+            catalog: self.catalog.seal(|_| Ok(()))?,
             ids,
             schema: layout.shard.clone(),
             caps,
-            cache: Mutex::new(None),
+            cache: Mutex::new(ShardCache {
+                slots: Default::default(),
+                used: 0,
+                limit: self.peak * CACHE_SLOTS,
+            }),
             #[cfg(test)]
             fixture: Default::default(),
         };
         let directory = Directory {
-            route_bytes: self.peak + self.maxima.capacity() * 24 + std::mem::size_of::<Index>(),
+            route_bytes: self.peak * CACHE_SLOTS
+                + CACHE_SLOTS * size_of::<(usize, StoredShard)>()
+                + self.maxima.capacity() * 24
+                + std::mem::size_of::<Index>(),
             maxima: self.maxima,
             stats: self.stats,
             physical_rows: self.stats.rows,
@@ -238,6 +512,60 @@ impl Builder {
 }
 
 impl Index {
+    pub(super) fn projected_root(
+        &self,
+        layout: &Layout,
+        row: &[u8],
+        id: &str,
+    ) -> Result<Option<Arc<SelectionRoot>>, FormatError> {
+        let bytes = &self.data[number(row, 7) as usize..number(row, 8) as usize];
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let mode = if bytes.len() == 8 {
+            SelectionMode::All
+        } else {
+            SelectionMode::Flat(Arc::new(
+                serde_json::from_slice(&bytes[8..]).map_err(|_| bad())?,
+            ))
+        };
+        layout
+            .selection(id, number(row, 3), number(bytes, 0), mode)
+            .map(Some)
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_cache(&self) {
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _lock = self.cache.lock().unwrap();
+                        panic!("poison shard cache");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+    }
+
+    pub(super) fn key<'a>(&'a self, row: &[u8]) -> Result<(&'a [u8], &'a str), FormatError> {
+        let cluster = number(row, 5) as usize;
+        Ok((
+            &self.data[cluster..number(row, 6) as usize],
+            std::str::from_utf8(&self.data[number(row, 4) as usize..cluster]).map_err(|_| bad())?,
+        ))
+    }
+
+    pub(super) fn at(&self, position: FilePosition) -> Result<&[u8], FormatError> {
+        let n = number(self.shard(position.shard)?, 3) as usize + position.row;
+        let row = self.rows.as_chunks::<ROW>().0.get(n).ok_or_else(bad)?;
+        if number(row, 0) as usize != position.shard {
+            return Err(bad());
+        }
+        Ok(row)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.shards.len() / SHARD
     }
@@ -272,7 +600,7 @@ impl Index {
         ))
     }
 
-    fn raw(&self, index: usize) -> Result<Bytes, FormatError> {
+    pub(super) fn raw(&self, index: usize) -> Result<Bytes, FormatError> {
         let s = self.shard(index)?;
         Ok(self
             .data
@@ -280,14 +608,13 @@ impl Index {
     }
 
     fn stored(&self, index: usize) -> Result<StoredShard, FormatError> {
-        if let Some((_, stored)) = self
-            .cache
-            .lock()
-            .map_err(|_| bad())?
-            .as_ref()
-            .filter(|(i, _)| *i == index)
-        {
-            return Ok(stored.clone());
+        let lock = || {
+            self.cache
+                .lock()
+                .map_err(|_| FormatError::ComponentFailed("projection shard cache"))
+        };
+        if let Some(hit) = lock()?.get(index) {
+            return Ok(hit);
         }
         let s = self.shard(index)?;
         let mut reader = serde_json::Deserializer::from_slice(
@@ -305,8 +632,7 @@ impl Index {
             object: Arc::new(object),
             shard: Arc::new(Shard::checked(batch)?),
         };
-        *self.cache.lock().map_err(|_| bad())? = Some((index, stored.clone()));
-        Ok(stored)
+        Ok(lock()?.admit(index, stored))
     }
 }
 
@@ -335,10 +661,6 @@ impl Directory {
         }
     }
 
-    pub(crate) fn raw(&self, index: usize) -> Result<Bytes, FormatError> {
-        self.shards.projected.as_ref().ok_or_else(bad)?.raw(index)
-    }
-
     pub(super) fn row_id(&self, position: FilePosition) -> Result<&str, FormatError> {
         let Some(p) = &self.shards.projected else {
             return Ok(self.shards.resident[position.shard]
@@ -346,10 +668,8 @@ impl Directory {
                 .ids()?
                 .value(position.row));
         };
-        let n = number(p.shard(position.shard)?, 3) as usize + position.row;
-        let row = &p.rows.as_chunks::<ROW>().0[n];
-        std::str::from_utf8(&p.data[number(row, 4) as usize..number(row, 5) as usize])
-            .map_err(|_| bad())
+        let row = p.at(position)?;
+        Ok(p.key(row)?.1)
     }
 }
 
@@ -389,7 +709,7 @@ impl Directory {
 
 /// Reconcile the checked change set with the authenticated sparse tree.
 /// Keep resident byte accounting incremental as well.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Overrides {
     pub(super) summary: FileSummary,
     pub bytes: u64,

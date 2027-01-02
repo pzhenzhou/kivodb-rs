@@ -102,6 +102,13 @@ fn find_engine<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a EngineError> 
     None
 }
 
+pub(super) fn poisoned(component: &'static str) -> EngineError {
+    EngineError::ComponentFailed {
+        component,
+        reason: "lock poisoned".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

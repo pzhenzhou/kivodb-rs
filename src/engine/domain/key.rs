@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Int32Array, Int64Array,
-    RecordBatch, StringArray, StructArray, TimestampMicrosecondArray, UInt64Array,
+    RecordBatch, StringArray, StringViewArray, StructArray, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow_schema::{DataType, TimeUnit};
 use thiserror::Error;
@@ -691,6 +691,7 @@ enum Scalar<'a> {
     Int64(&'a Int64Array),
     Uint64(&'a UInt64Array),
     Utf8(&'a StringArray),
+    Utf8View(&'a StringViewArray),
     Binary(&'a BinaryArray),
     Timestamp(&'a TimestampMicrosecondArray),
     Decimal(&'a Decimal128Array, u8),
@@ -710,6 +711,7 @@ impl<'a> Scalar<'a> {
             (LogicalType::Int64, DataType::Int64) => bound!(Int64, Int64Array),
             (LogicalType::Uint64, DataType::UInt64) => bound!(Uint64, UInt64Array),
             (LogicalType::Utf8, DataType::Utf8) => bound!(Utf8, StringArray),
+            (LogicalType::Utf8, DataType::Utf8View) => bound!(Utf8View, StringViewArray),
             (LogicalType::Binary, DataType::Binary) => bound!(Binary, BinaryArray),
             (LogicalType::Timestamp, DataType::Timestamp(TimeUnit::Microsecond, Some(tz)))
                 if tz.as_ref() == "UTC" =>
@@ -762,6 +764,10 @@ impl<'a> Scalar<'a> {
                 out.write(&value!(a).to_be_bytes())
             }
             Self::Utf8(a) => {
+                out.write(&[5])?;
+                out.variable(value!(a).as_bytes())
+            }
+            Self::Utf8View(a) => {
                 out.write(&[5])?;
                 out.variable(value!(a).as_bytes())
             }

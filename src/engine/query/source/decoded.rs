@@ -40,7 +40,7 @@ mod materialize;
 mod narrow;
 mod resolved;
 mod selection;
-mod zones;
+pub(super) mod zones;
 #[derive(Clone)]
 struct FieldRead {
     expr: Expression,

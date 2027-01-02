@@ -352,7 +352,7 @@ async fn sparse_generation_crosses_flat_directory_limits_and_traces_every_pack()
             pages: store.as_ref(),
             generation,
             schema: [2; 32],
-            project: Some(&project),
+            project: &project,
             index: index.clone(),
             deletions: deletions.clone(),
             layout: layout.clone(),
@@ -608,7 +608,7 @@ async fn cold_snapshot(
             pages: store.as_ref(),
             generation: 1,
             schema: [2; 32],
-            project: Some(&|| resources.projection_writer(dir.path())),
+            project: &|| resources.projection_writer(dir.path()),
             index,
             deletions,
             layout,
@@ -642,4 +642,47 @@ pub(crate) async fn scan_fixture(
         .level;
     objects.extend(store.objects.lock().unwrap().drain());
     (loaded, level)
+}
+
+#[tokio::test]
+async fn m9_reuse_does_not_open_untouched_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = crate::directory::bbtree::ExactResources::new(Default::default()).unwrap();
+    let (snap, _, _, _, n) = cold_snapshot(10_000, 100, &resources, &dir).await;
+    let source = &snap.directory;
+    let first = source.stored(0).unwrap();
+    let second = source.stored(1).unwrap();
+    assert!(Arc::ptr_eq(&first.shard, &source.stored(0).unwrap().shard));
+    assert!(Arc::ptr_eq(&second.shard, &source.stored(1).unwrap().shard));
+    let last = source.stored(n - 1).unwrap();
+    let index = source.shards.projected.as_ref().unwrap();
+    let bytes = index.raw(n - 1).unwrap();
+    index.poison_cache();
+    assert!(matches!(
+        source.stored(0),
+        Err(FormatError::ComponentFailed(_))
+    ));
+    // Rebuild one shard from the original bytes. All others must be
+    // reusable even when opening an Arrow header is impossible.
+    let mut builder =
+        projection::Builder::new(&|| resources.projection_writer(dir.path())).unwrap();
+    for i in 0..n - 1 {
+        builder.reuse(source, &snap.layout, i, None).unwrap();
+    }
+    builder.append(&last, &bytes, |_| Ok(None)).unwrap();
+    let next = builder
+        .finish(source.trees.clone(), &snap.layout, caps())
+        .unwrap();
+    assert_eq!(next.len(), source.len());
+    for i in [0, 99, 100, 9899, 9900, 9999] {
+        let key =
+            crate::format::page::FileKey::new((i * 10u64).to_be_bytes().to_vec(), i.to_string())
+                .unwrap();
+        assert_eq!(next.recovery_ordinal(&key, 9).unwrap(), i * 10 + 9);
+        let pos = next.position(key.file_id()).unwrap();
+        assert_eq!(
+            next.stored(pos.shard).unwrap().shard.key(pos.row).unwrap(),
+            key
+        );
+    }
 }

@@ -533,13 +533,15 @@ impl<S: MetadataObjects> Reader<S> {
         budget: u64,
         retention: Retained,
     ) -> Result<Arc<crate::storage::analytics::zonemap::Snapshot>, EngineError> {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = crate::directory::bbtree::ExactResources::new(Default::default())?;
         let (snapshot, metrics) = crate::storage::analytics::zonemap::load(
             self.objects.as_ref(),
             crate::storage::analytics::zonemap::LoadRequest {
                 pages: self,
                 generation: source.directory.trees.generation,
                 schema: source.directory.trees.schema,
-                project: None,
+                project: &|| resources.projection_writer(dir.path()),
                 index: source.index.clone(),
                 deletions: source.deletions.clone(),
                 layout: source.layout.clone(),

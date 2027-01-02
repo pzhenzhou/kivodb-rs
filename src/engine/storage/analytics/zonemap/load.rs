@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::future::try_join_all;
 use tokio::time::Instant;
 
-use super::{Directory, DirectoryCursor, Layout, Roots, Shard, Snapshot, StoredShard};
+use super::{DirectoryCursor, Layout, Roots, Shard, Snapshot, StoredShard};
 use crate::common::config::ArtifactCaps;
 use crate::domain::error::EngineError;
 use crate::domain::failure::{bound, corrupt};
@@ -35,7 +35,8 @@ pub struct LoadRequest<'a> {
     pub pages: &'a dyn PageSource,
     pub generation: u64,
     pub schema: [u8; 32],
-    pub(crate) project: Option<&'a Projection<'a>>,
+    /// A recovered generation must support reuse on the next checkpoint.
+    pub(crate) project: &'a Projection<'a>,
     pub index: Arc<ObjectRef>,
     pub deletions: Arc<ObjectRef>,
     pub layout: Layout,
@@ -191,14 +192,7 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
         .next(request.pages, None, &scratch, &deadline, &progress)
         .await?;
     let mut roots = imbl::OrdMap::new();
-    let mut stats = super::Overrides::default();
-    let mut directory = Directory::default();
-    let mut projection = request
-        .project
-        .map(|create| super::projection::Builder::new(create))
-        .transpose()?;
-    let mut memory = 0u64;
-    let mut charges = Vec::new();
+    let mut projection = super::projection::Builder::new(request.project)?;
     metrics.dependency_layers = 1 + usize::from(trees.files.is_some()) * 2;
     while let Some(slice) = files
         .next(request.pages, None, &scratch, &deadline, &progress)
@@ -233,7 +227,6 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                     return Err(corrupt("file shard key or summary"));
                 }
                 let shard = Arc::new(shard);
-                let before = stats.bytes;
                 for i in 0..shard.len() {
                     let Some(slice) = overrides.as_mut() else {
                         break;
@@ -267,9 +260,6 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                         .layout
                         .selection(key.file_id(), *rows, *deleted, mode)
                         .map_err(format_error)?;
-                    if projection.is_none() {
-                        stats.change(None, Some(&root)).map_err(format_error)?;
-                    }
                     roots.insert(key.file_id().to_owned(), root);
                     slice.entries.next();
                     if slice.entries.len() == 0 {
@@ -278,36 +268,14 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                             .await?;
                     }
                 }
-                let actual = if let Some(builder) = &mut projection {
-                    let stored = StoredShard {
-                        object: object.clone(),
-                        shard,
-                    };
-                    let summary = builder.append(&stored, &raw, |id| Ok(roots.remove(id)))?;
-                    if !roots.is_empty() {
-                        return Err(corrupt("unmatched local deletion"));
-                    }
-                    summary
-                } else {
-                    let prior = directory.lookup_bytes();
-                    let bytes = shard.memory_bytes() as u64;
-                    let summary = directory
-                        .append(
-                            StoredShard {
-                                object: object.clone(),
-                                shard,
-                            },
-                            None,
-                        )
-                        .map_err(format_error)?;
-                    let cost = (stats.bytes - before)
-                        .saturating_add((directory.lookup_bytes() - prior) as u64)
-                        .saturating_add(bytes);
-                    memory = memory.saturating_add(cost);
-                    bound("file metadata memory", memory, request.budget)?;
-                    charges.push(charge(cost)?);
-                    summary
+                let stored = StoredShard {
+                    object: object.clone(),
+                    shard,
                 };
+                let actual = projection.append(&stored, &raw, |id| Ok(roots.remove(id)))?;
+                if !roots.is_empty() {
+                    return Err(corrupt("unmatched local deletion"));
+                }
                 if actual != *summary {
                     return Err(corrupt("file shard summary"));
                 }
@@ -319,16 +287,10 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
     if overrides.is_some() {
         return Err(corrupt("unused deletion overrides"));
     }
-    if let Some(builder) = projection {
-        directory = builder.finish(trees, &request.layout, request.caps)?;
-        let bytes = directory.lookup_bytes() as u64;
-        bound("file metadata memory", bytes, request.budget)?;
-        charges.push(charge(bytes)?);
-    } else {
-        directory.trees = trees;
-        directory.overrides = stats;
-        directory.verify(roots.len()).map_err(format_error)?;
-    }
+    let directory = projection.finish(trees, &request.layout, request.caps)?;
+    let bytes = directory.lookup_bytes() as u64;
+    bound("file metadata memory", bytes, request.budget)?;
+    let retained = charge(bytes)?;
     Ok((
         Arc::new(Snapshot {
             index: request.index,
@@ -336,7 +298,7 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
             directory,
             layout: request.layout,
             roots,
-            retention: Retained::new((charges, request.retention)),
+            retention: Retained::new((retained, request.retention)),
         }),
         metrics,
     ))

@@ -74,7 +74,7 @@ pub(in crate::query) enum ScanTask {
 pub(in crate::query) struct ScanExec {
     context: Arc<ScanContext>,
     description: ScanDescription,
-    state: Arc<ScanState>,
+    state: OnceLock<Result<Arc<ScanState>, EngineError>>,
     projection: FileProjection,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -96,7 +96,7 @@ impl ScanExec {
         let pushdown = Arc::new(description.pushdown(context.snapshot.view().schema()));
         let tail_filter = description.filter();
         let limit = description.limit;
-        let state = ScanState::new(context.clone(), &description, limit).map_err(to_datafusion)?;
+        let state = OnceLock::new();
         Ok(Self {
             context,
             description,
@@ -288,15 +288,20 @@ impl ExecutionPlan for ScanExec {
         _partition: usize,
         task_context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let partition = self.state.attach();
+        let state = self
+            .state
+            .get_or_init(|| ScanState::new(self.context.clone(), &self.description, self.limit))
+            .clone()
+            .map_err(to_datafusion)?;
+        let partition = state.attach().map_err(to_datafusion)?;
         let context = self.context.clone();
         let projection = self.projection.clone();
         let output = self.schema.clone();
         let pushdown = self.pushdown.clone();
         let tail_filter = self.tail_filter.clone();
         let limit = self.limit;
-        let fetch_state = self.state.clone();
-        let completed = self.state.clone();
+        let fetch_state = state.clone();
+        let completed = state.clone();
         let reads = context.base.reads.registration.clone();
         let registration = reads.clone();
         let mut service = PartitionService {

@@ -402,24 +402,6 @@ impl KivoTable {
         };
         #[cfg(test)]
         self.selected();
-        if !description.filtered() {
-            let files = context
-                .snapshot
-                .view()
-                .directories()
-                .and_then(|dirs| dirs.files.as_ref());
-            let count = files
-                .map(|s| s.counts())
-                .transpose()
-                .map_err(crate::format::format_error)
-                .map_err(to_datafusion)?
-                .unwrap_or_default();
-            context
-                .base
-                .reads
-                .registration
-                .record_selected(count.nonempty_files as usize);
-        }
         Ok(Arc::new(ScanExec::new(
             context.clone(),
             description,

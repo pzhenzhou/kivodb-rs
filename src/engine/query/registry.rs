@@ -613,6 +613,17 @@ impl Drop for Registration {
             if poisoned {
                 Some(ErrorClass::Other)
             } else {
+                // Cancellation can terminate the producer before forward
+                // records a failure. Reconcile the first terminal reason once.
+                if progress.error.is_none() {
+                    progress.error = self
+                        .entry
+                        .cancel
+                        .watch
+                        .borrow()
+                        .as_ref()
+                        .map(ErrorClass::of);
+                }
                 progress.error
             }
         };
@@ -666,4 +677,17 @@ async fn compaction_load_counts_running_once_and_releases_on_finish_error_or_dro
         assert!(futures_util::poll!(&mut wait).is_ready());
         assert_eq!(registry.active_queries(), 0);
     }
+}
+
+#[tokio::test]
+async fn m9_terminal_cancellation_before_forward_failure() {
+    let registration = crate::query::tests::registration();
+    let metrics = registration.metrics.clone();
+    registration.start_running().unwrap();
+    registration.cancel();
+    registration.set_state(QueryState::Finishing);
+    drop(registration);
+    let sample = metrics.sample();
+    assert_eq!(sample.queries_total, 1);
+    assert_eq!(sample.query_errors.cancelled, 1);
 }

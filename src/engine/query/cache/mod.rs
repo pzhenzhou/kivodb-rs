@@ -859,6 +859,7 @@ impl FileDeletions {
                         FormatError::Unsupported(operation) => {
                             EngineError::Unsupported { operation }
                         }
+                        e @ FormatError::ComponentFailed(_) => crate::format::format_error(e),
                         FormatError::Conflict(reason) => EngineError::Conflict {
                             reason: reason.into(),
                         },
@@ -1022,6 +1023,7 @@ fn decode_selection_authenticated(
     .map_err(|error| match error {
         FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
         FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
+        e @ FormatError::ComponentFailed(_) => crate::format::format_error(e),
         FormatError::Conflict(reason) => EngineError::Conflict {
             reason: reason.into(),
         },

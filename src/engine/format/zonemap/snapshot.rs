@@ -114,6 +114,22 @@ impl Snapshot {
         self.scan_file(row, &self.directory.stored(row.position.shard)?.shard)
     }
 
+    pub(crate) fn scan_root(&self, row: FileRow<'_>) -> Result<Arc<SelectionRoot>, FormatError> {
+        let Some(index) = &self.directory.shards.projected else {
+            return self.root(row.id, row.rows);
+        };
+        let record = index.at(row.position)?;
+        if number(record, 3) != row.rows {
+            return Err(bad());
+        }
+        match index.projected_root(&self.layout, record, row.id)? {
+            Some(root) => Ok(root),
+            None => self
+                .layout
+                .selection(row.id, row.rows, 0, SelectionMode::None),
+        }
+    }
+
     pub(crate) fn scan_file(
         &self,
         row: FileRow<'_>,
@@ -121,10 +137,10 @@ impl Snapshot {
     ) -> Result<FileState, FormatError> {
         #[cfg(test)]
         self.directory.record_materialized();
-        let entry = shard.entry(&self.layout, row.position.row, usize::MAX)?;
-        let root = self.root(row.id, row.rows)?;
-        FileState::new(root.domain().0, root.domain().1, entry.file, root.clone())
-            .map(|file| file.with_patches(entry.patches))
+        let (file, patches) = shard.descriptor(&self.layout, row.position.row, usize::MAX)?;
+        let root = self.scan_root(row)?;
+        FileState::new(root.domain().0, root.domain().1, file, root.clone())
+            .map(|f| f.with_patches(patches))
     }
 
     pub fn files(&self) -> Result<Vec<FileState>, FormatError> {
@@ -161,20 +177,7 @@ impl Snapshot {
         let Some(row) = p.record(id) else {
             return Ok(None);
         };
-        let bytes = &p.data[number(row, 7) as usize..number(row, 8) as usize];
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let mode = if bytes.len() == 8 {
-            SelectionMode::All
-        } else {
-            SelectionMode::Flat(Arc::new(
-                serde_json::from_slice(&bytes[8..]).map_err(|_| bad())?,
-            ))
-        };
-        self.layout
-            .selection(id, number(row, 3), number(bytes, 0), mode)
-            .map(Some)
+        p.projected_root(&self.layout, row, id)
     }
 
     pub(crate) fn domain_root(&self, key: &FileKey) -> Result<Arc<SelectionRoot>, FormatError> {
@@ -225,8 +228,8 @@ impl Directory {
     }
 
     pub(crate) fn scan_shard_bytes(&self, index: usize) -> Result<usize, FormatError> {
-        if self.shards.projected.is_some() {
-            return Ok(self.raw(index)?.len());
+        if let Some(p) = &self.shards.projected {
+            return Ok(p.raw(index)?.len());
         }
         Ok(self.stored(index)?.shard.memory_bytes())
     }

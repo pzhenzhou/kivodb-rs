@@ -145,6 +145,16 @@ impl VirtualDynamicColumn {
         )
     }
 
+    /// Before opening a footer, only a complete typed path can be sized
+    /// independently of the document. The decoder still checks the layout.
+    pub(in crate::query) fn typed_leaf(&self, evidence: Option<&[u8]>) -> bool {
+        !self.json_root()
+            && (self.declared_path
+                || self.stats_path().is_some_and(|path| {
+                    path.complete(evidence) || path.narrower_integer(evidence).is_some()
+                }))
+    }
+
     pub(super) fn stats_path(&self) -> Option<StatsPath> {
         let key = self.stats_key.clone()?;
         let kind = self.stats_tag?;

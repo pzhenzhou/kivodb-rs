@@ -94,13 +94,15 @@ impl<S: crate::catalog::MetadataObjects + 'static> RecoverySource for RemoteRoot
                 self.0.format.layout().bloom_keys().to_vec(),
             )
             .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let resources = crate::directory::bbtree::ExactResources::new(Default::default())?;
             let (files, _) = zonemap::load(
                 self.0.objects.as_ref(),
                 zonemap::LoadRequest {
                     pages: self.0.as_ref(),
                     generation: request.generation,
                     schema: *request.schema.fingerprint(),
-                    project: None,
+                    project: &|| resources.projection_writer(dir.path()),
                     index: serde_json::from_value(value["zonemap_index"].clone()).unwrap(),
                     deletions: serde_json::from_value(value["deletions"].clone()).unwrap(),
                     layout,

@@ -146,7 +146,7 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                     pages: self.reader.as_ref(),
                     generation: r.generation,
                     schema: *r.schema.fingerprint(),
-                    project: Some(&|| self.resources.projection_writer(&self.directory)),
+                    project: &|| self.resources.projection_writer(&self.directory),
                     index: Arc::new(
                         ObjectRef::deserialize(&value["zonemap_index"]).map_err(corrupt)?,
                     ),

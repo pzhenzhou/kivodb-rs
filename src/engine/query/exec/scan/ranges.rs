@@ -23,6 +23,7 @@ pub(super) struct ScanState {
     context: Arc<ScanContext>,
     candidates: Arc<Candidates>,
     filtered: bool,
+    nonempty: usize,
     limit: Option<usize>,
     emitted: AtomicU64,
     target: usize,
@@ -113,6 +114,20 @@ impl ScanState {
             }
             _ => usize::MAX,
         };
+        let nonempty = if description.filtered() {
+            0
+        } else {
+            context
+                .snapshot
+                .view()
+                .directories()
+                .and_then(|d| d.files.as_ref())
+                .map(|s| s.counts())
+                .transpose()
+                .map_err(crate::format::format_error)?
+                .unwrap_or_default()
+                .nonempty_files as usize
+        };
         let progress = Progress {
             exhausted,
             ..Default::default()
@@ -124,6 +139,7 @@ impl ScanState {
             #[cfg(test)]
             share_ranges: false,
             filtered: description.filtered(),
+            nonempty,
             tail,
             charge,
             limit,
@@ -132,13 +148,16 @@ impl ScanState {
         }))
     }
 
-    pub(super) fn attach(self: &Arc<Self>) -> Partition {
-        self.progress.lock().expect("scan progress").streams += 1;
-        Partition {
+    pub(super) fn attach(self: &Arc<Self>) -> Result<Partition, EngineError> {
+        self.progress
+            .lock()
+            .map_err(|_| error::poisoned("scan progress"))?
+            .streams += 1;
+        Ok(Partition {
             state: self.clone(),
             active: None,
             limit_owner: false,
-        }
+        })
     }
 
     pub(super) fn remaining(&self) -> Option<usize> {
@@ -165,7 +184,7 @@ impl ScanState {
             reads: context.base.reads.clone(),
             partitions: context.partitions,
         };
-        let mut next = (*position).clone();
+        let mut next = position.try_clone()?;
         let candidates = state.candidates.clone();
         drop(state);
         let result = next.refill(&context.snapshot, &blooms, &candidates).await;
@@ -193,7 +212,10 @@ impl ScanState {
                     .reads
                     .registration
                     .fail("query -> directory refill", &error);
-                let mut progress = state.progress.lock().expect("scan progress");
+                let mut progress = state
+                    .progress
+                    .lock()
+                    .map_err(|_| error::poisoned("scan progress"))?;
                 progress.generation += 1;
                 let old = progress.pending_refill.take();
                 drop(progress);
@@ -207,7 +229,10 @@ impl ScanState {
             Arc::default()
         };
         let count = batch.as_ref().map_or(0, |b| b.len());
-        let mut progress = state.progress.lock().expect("scan progress");
+        let mut progress = state
+            .progress
+            .lock()
+            .map_err(|_| error::poisoned("scan progress"))?;
         if progress.generation != generation {
             return Ok(());
         }
@@ -231,7 +256,14 @@ impl ScanState {
 
 impl Drop for ScanState {
     fn drop(&mut self) {
-        let progress = self.progress.get_mut().expect("scan progress");
+        let Ok(progress) = self.progress.get_mut() else {
+            self.context
+                .base
+                .reads
+                .registration
+                .fail("scan drop", &error::poisoned("scan progress"));
+            return;
+        };
         if self.filtered && progress.started && !progress.exhausted {
             self.context.base.reads.registration.incomplete_selection();
         }
@@ -239,28 +271,41 @@ impl Drop for ScanState {
 }
 
 impl Partition {
-    fn claim(&mut self) -> Claim {
+    fn claim(&mut self) -> Result<Claim, EngineError> {
         let state = &self.state;
-        let mut progress = state.progress.lock().expect("scan progress");
-        progress.started = true;
+        let mut progress = state
+            .progress
+            .lock()
+            .map_err(|_| error::poisoned("scan progress"))?;
+        if !progress.started {
+            if !state.filtered {
+                state
+                    .context
+                    .base
+                    .reads
+                    .registration
+                    .record_selected(state.nonempty);
+            }
+            progress.started = true;
+        }
         if state.limit.is_some() || (progress.exhausted && progress.resumed.is_empty()) {
             if let Some(group) = state.tail.get(progress.next_tail) {
                 progress.next_tail += 1;
-                return Claim::Tail(group.clone());
+                return Ok(Claim::Tail(group.clone()));
             }
             if progress.exhausted && progress.resumed.is_empty() {
-                return Claim::Done;
+                return Ok(Claim::Done);
             }
         }
         if state.remaining().is_some_and(|n| n <= SELECTION_PAGE_ROWS) && !self.limit_owner {
             if progress.limit_owner {
-                return Claim::Done;
+                return Ok(Claim::Done);
             }
             self.limit_owner = true;
             progress.limit_owner = true;
         }
         if let Some(active) = progress.resumed.pop() {
-            return Claim::Resume(active);
+            return Ok(Claim::Resume(active));
         }
         if let Some(batch) = progress.batch.clone() {
             let index = progress.next_candidate;
@@ -268,7 +313,7 @@ impl Partition {
             if progress.next_candidate == batch.len() {
                 progress.batch = None
             }
-            return Claim::File(batch, index);
+            return Ok(Claim::File(batch, index));
         }
         if progress.pending_refill.is_none() {
             progress.pending_refill = Some(
@@ -282,13 +327,13 @@ impl Partition {
                 .shared(),
             );
         }
-        Claim::Wait(
+        Ok(Claim::Wait(
             progress
                 .pending_refill
                 .as_ref()
                 .expect("installed refill")
                 .clone(),
-        )
+        ))
     }
 
     pub(super) async fn next(
@@ -307,7 +352,7 @@ impl Partition {
             let mut active = if let Some(active) = self.active.take() {
                 active
             } else {
-                match self.claim() {
+                match self.claim()? {
                     Claim::Done => return Ok(None),
                     Claim::Tail(pages) => return Ok(Some(ScanTask::Tail(pages))),
                     Claim::Resume(active) => active,
@@ -364,7 +409,7 @@ impl Partition {
                     self.state
                         .progress
                         .lock()
-                        .expect("scan progress")
+                        .map_err(|_| error::poisoned("scan progress"))?
                         .resumed
                         .push(active);
                     return Ok(Some(task));
@@ -378,7 +423,15 @@ impl Partition {
 
 impl Drop for Partition {
     fn drop(&mut self) {
-        let mut progress = self.state.progress.lock().expect("scan progress");
+        let Ok(mut progress) = self.state.progress.lock() else {
+            self.state
+                .context
+                .base
+                .reads
+                .registration
+                .fail("partition drop", &error::poisoned("scan progress"));
+            return;
+        };
         progress.streams -= 1;
         if self.limit_owner {
             progress.limit_owner = false;
@@ -413,7 +466,7 @@ pub(in crate::query) async fn scan_window(
     let filter = desc.filter();
     let state = ScanState::new(context.clone(), &desc, None).unwrap();
     let mut partitions = (0..context.partitions)
-        .map(|_| state.attach())
+        .map(|_| state.attach().unwrap())
         .collect::<Vec<_>>();
     let mut peak = 0;
     let mut bytes = 0;
@@ -463,7 +516,7 @@ pub(in crate::query) async fn check_split_claims(context: Arc<ScanContext>) {
     for share in [false, true] {
         let mut state = ScanState::new(context.clone(), &desc, None).unwrap();
         Arc::get_mut(&mut state).unwrap().share_ranges = share;
-        let mut owner = state.attach();
+        let mut owner = state.attach().unwrap();
         let Some(ScanTask::Base { file, rows }) = owner.next(&fields, &filter).await.unwrap()
         else {
             panic!("first range")
@@ -472,7 +525,7 @@ pub(in crate::query) async fn check_split_claims(context: Arc<ScanContext>) {
         // C releases the unclaimed suffix on detach. D permits the second
         // claim while the first range and its owner are both live.
         let retained = share.then_some(owner);
-        let mut second = state.attach();
+        let mut second = state.attach().unwrap();
         let Some(ScanTask::Base { file: other, rows }) =
             second.next(&fields, &filter).await.unwrap()
         else {
@@ -483,4 +536,30 @@ pub(in crate::query) async fn check_split_claims(context: Arc<ScanContext>) {
         assert!(second.next(&fields, &filter).await.unwrap().is_none());
         drop(retained);
     }
+    let state = ScanState::new(context, &desc, None).unwrap();
+    let mut partition = state.attach().unwrap();
+    std::thread::scope(|scope| {
+        assert!(
+            scope
+                .spawn(|| {
+                    let _held = state.progress.lock().unwrap();
+                    panic!("poison progress");
+                })
+                .join()
+                .is_err()
+        );
+    });
+    assert!(matches!(
+        partition.claim(),
+        Err(EngineError::ComponentFailed { .. })
+    ));
+    assert!(matches!(
+        state.attach(),
+        Err(EngineError::ComponentFailed { .. })
+    ));
+    drop(partition);
+    assert!(matches!(
+        state.context.base.reads.registration.stop_reason(),
+        EngineError::ComponentFailed { .. }
+    ));
 }

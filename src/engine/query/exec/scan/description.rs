@@ -83,7 +83,14 @@ impl ScanDescription {
                     .collect::<Vec<_>>(),
             )),
         };
-        Candidates::new(snapshot, predicate, &self.relation, self.dynamic.as_deref())
+        let strict = predicate.as_ref().is_some_and(predicate::strict_variant);
+        Candidates::new(
+            snapshot,
+            predicate,
+            strict,
+            &self.relation,
+            self.dynamic.as_deref(),
+        )
     }
 
     pub(super) fn output(&self) -> Result<SchemaRef> {

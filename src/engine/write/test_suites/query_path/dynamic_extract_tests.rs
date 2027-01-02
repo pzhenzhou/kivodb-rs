@@ -1294,3 +1294,69 @@ async fn m9_json_virtual_predicates() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_shredded_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.checkpoint.rows_per_file = 32_768;
+    config.checkpoint.max_rows = 32_768;
+    config.checkpoint.memory_bytes = 256 << 20;
+    config.write.maintenance_bytes += 256 << 20;
+    config.write.index_retained_bytes = 64 << 30;
+    config.write.index_retained_global_bytes = 128 << 30;
+    config.write.index_handoff_bytes = (64 << 30) + (64 << 10);
+    config.write.index_handoff_pool_bytes = 256 << 30;
+    config.analytics_write.shred_max_fields = 8;
+    config.query.cache.disk_bytes = 0;
+
+    let db = Database::initialize(objects.clone(), config, "zero_ser".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+
+    for start in (0..32_768i64).step_by(256) {
+        let ids: Vec<i64> = (start..start + 256).collect();
+        let values: Vec<Option<Value>> = ids
+            .iter()
+            .map(|id| {
+                let os_ver = if id % 2 == 0 { "iOS 17" } else { "Android 14" };
+                let ab_group = if id % 4 == 0 { "treatment" } else { "control" };
+                let payload =
+                    format!("{:016x}", (*id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).repeat(2);
+                Some(json!({
+                    "os_ver": os_ver,
+                    "ab_group": ab_group,
+                    "battery": id % 100,
+                    "lat_ms": ((50 + (*id % 1950)) as f64) / 10.0,
+                    "payload": payload,
+                }))
+            })
+            .collect();
+        let rev = put(&table, ids, encoded_json(&values)).await;
+        table.await_indexed(rev).await.unwrap();
+    }
+    checkpoint(&table).await;
+
+    let sample = table.checkpoint_sample();
+    assert_eq!(sample.shredded_data_files, 1);
+    assert_eq!(sample.data_files, 1);
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let before = table.read_sample();
+    let batches = run(
+        &table,
+        "SELECT try_variant_get(value,'$.battery','BIGINT') FROM telemetry",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        32768
+    );
+    assert_eq!(trace.unshred_calls(), 0);
+    assert_eq!(table.read_sample().scan_tasks - before.scan_tasks, 1);
+    db.close().await.unwrap();
+}

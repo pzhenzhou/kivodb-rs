@@ -209,6 +209,7 @@ pub struct Entry {
 }
 
 pub struct Shard {
+    memory_bytes: usize,
     batch: RecordBatch,
     // The persistent owner installs a charge before sharing this shard. Cloning
     // its Arc retains that one charge across manifest generations.
@@ -236,7 +237,7 @@ impl Shard {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        crate::resources::arrow_memory::retained_bytes(self.batch.columns())
+        self.memory_bytes
     }
 
     pub fn batch(&self) -> &RecordBatch {
@@ -304,6 +305,7 @@ impl Shard {
 
     fn checked(batch: RecordBatch) -> Result<Self, FormatError> {
         let shard = Self {
+            memory_bytes: crate::resources::arrow_memory::retained_bytes(batch.columns()),
             batch,
             retention: None,
         };
@@ -462,7 +464,12 @@ impl Shard {
         patches::touches(&self.batch, row, field)
     }
 
-    pub fn entry(&self, layout: &Layout, row: usize, key_cap: usize) -> Result<Entry, FormatError> {
+    pub(crate) fn descriptor(
+        &self,
+        layout: &Layout,
+        row: usize,
+        key_cap: usize,
+    ) -> Result<(Arc<DataFileRef>, super::FilePatches), FormatError> {
         if row >= self.len() || self.batch.schema() != layout.shard {
             return Err(bad());
         }
@@ -483,6 +490,13 @@ impl Shard {
         {
             return Err(FormatError::Corruption("file schema identity"));
         }
+        let patches = self.patch_bindings(row, file.row_count())?;
+        layout.check_patches(&patches)?;
+        Ok((file, patches))
+    }
+
+    pub fn entry(&self, layout: &Layout, row: usize, key_cap: usize) -> Result<Entry, FormatError> {
+        let (file, patches) = self.descriptor(layout, row, key_cap)?;
         let sparse = self.object(row, SPARSE)?.ok_or_else(bad)?;
         if sparse.kind() != super::ObjectKind::Sparse {
             return Err(bad());
@@ -523,8 +537,6 @@ impl Shard {
                 return Err(bad());
             }
         }
-        let patches = self.patch_bindings(row, file.row_count())?;
-        layout.check_patches(&patches)?;
         Ok(Entry {
             patches,
             file,

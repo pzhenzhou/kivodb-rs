@@ -15,6 +15,10 @@ pub use crate::domain::layout::{Coverage, FormatError};
 pub(crate) fn format_error(error: FormatError) -> crate::domain::error::EngineError {
     use crate::domain::error::EngineError;
     match error {
+        FormatError::ComponentFailed(component) => EngineError::ComponentFailed {
+            component,
+            reason: "lock poisoned".into(),
+        },
         FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
         FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
         FormatError::Conflict(reason) => EngineError::Conflict {

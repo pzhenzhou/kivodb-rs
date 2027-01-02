@@ -60,8 +60,14 @@ pub(crate) async fn assert_range_tasks(service: &QueryService, snapshot: QuerySn
         .to_string();
     assert!(text.contains("lazy ranges, partitions=1"), "{text}");
     let sample = registration.metrics_sample();
-    assert_eq!(sample.scan_selected_files, count as u64);
+    assert_eq!(sample.scan_selected_files, 0);
     assert_eq!(sample.scan_tasks, 0);
+    let mut stream = plan.execute(0, state.task_ctx()).unwrap();
+    stream.try_next().await.unwrap().unwrap();
+    assert_eq!(
+        registration.metrics_sample().scan_selected_files,
+        count as u64
+    );
 }
 
 async fn injected(

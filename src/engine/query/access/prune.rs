@@ -84,7 +84,8 @@ impl ZonemapStatistics<'_> {
             let member = path.member();
             for (keep, file) in keep.iter_mut().zip(self.files) {
                 if !*keep {
-                    *keep = !path.complete(self.snapshot.directory.dynamic(file.id).as_deref())
+                    *keep = !path
+                        .complete(self.snapshot.directory.dynamic_at(file.position).as_deref())
                         || self.affected(file, member.as_ref());
                 }
             }
@@ -99,8 +100,11 @@ impl ZonemapStatistics<'_> {
                 if self.affected(f, member.as_ref()) {
                     return unknown.clone();
                 }
-                path.value(self.snapshot.directory.dynamic(f.id).as_deref(), kind)
-                    .unwrap_or_else(|| unknown.clone())
+                path.value(
+                    self.snapshot.directory.dynamic_at(f.position).as_deref(),
+                    kind,
+                )
+                .unwrap_or_else(|| unknown.clone())
             }))
             .ok();
         }
@@ -196,7 +200,7 @@ impl PruningStatistics for ZonemapStatistics<'_> {
         let hashes: Option<Vec<_>> = values
             .iter()
             .map(|value| {
-                if value.data_type() != *expected {
+                if !compatible(&value.data_type(), expected) {
                     return None;
                 }
                 let array = value.to_array_of_size(1).ok()?;
@@ -567,3 +571,12 @@ pub(super) fn rewrite(
 #[cfg(test)]
 #[path = "prune_tests.rs"]
 mod tests;
+
+/// Arrow views and offsets have the same canonical UTF-8 key encoding.
+pub(super) fn compatible(actual: &DataType, expected: &DataType) -> bool {
+    actual == expected
+        || matches!(
+            (actual, expected),
+            (DataType::Utf8View, DataType::Utf8) | (DataType::Utf8, DataType::Utf8View)
+        )
+}

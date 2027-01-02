@@ -552,7 +552,25 @@ async fn m9_plan_and_unpolled_stream_do_not_visit_base() {
         .await
         .unwrap();
     let _display = format!("{plan:?}");
+    assert_eq!(
+        context
+            .base
+            .reads
+            .registration
+            .metrics_sample()
+            .scan_selected_files,
+        0
+    );
     let stream = plan.execute(0, session.task_ctx()).unwrap();
+    assert_eq!(
+        context
+            .base
+            .reads
+            .registration
+            .metrics_sample()
+            .scan_selected_files,
+        0
+    );
     assert_eq!(
         directory.materialized_count() - before,
         0,
@@ -601,6 +619,18 @@ async fn m9_one_owner_aligned_ranges_and_resume() {
     fixture.append(65537, true).await;
     let context = fixture.context(2).await;
     crate::query::exec::scan::check_split_claims(context.clone()).await;
+    context.base.cache.close().await;
+    drop(context);
+    // The last range is one row. Its zone must still be checked against
+    // the original file layout, just like the preceding seven cold blocks.
+    let context = fixture.context(1).await;
+    let selected = sql(context.clone(), "SELECT id FROM scan_model WHERE id < 1").await;
+    assert_eq!(ids(&selected), [0]);
+    assert_eq!(context.base.cache.sample().work.skipped_blocks, 8);
+    assert_eq!(
+        context.base.reads.registration.metrics_sample().scan_tasks,
+        2
+    );
     context.base.cache.close().await;
     drop(context);
     for p in [1, 2, 4] {

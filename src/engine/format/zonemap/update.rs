@@ -37,8 +37,12 @@ impl Directory {
             let (mut low, mut high) = (0, self.shard_count());
             while low < high {
                 let mid = low + (high - low) / 2;
-                let stored = self.stored(mid)?;
-                let start = (stored.shard.lower()?.value(0), stored.shard.ids()?.value(0));
+                let start = if let Some(index) = &self.shards.projected {
+                    index.key(index.at(FilePosition { shard: mid, row: 0 })?)?
+                } else {
+                    let shard = &self.shards.resident[mid].shard;
+                    (shard.lower()?.value(0), shard.ids()?.value(0))
+                };
                 if start <= key {
                     low = mid + 1;
                 } else {

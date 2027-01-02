@@ -5,6 +5,8 @@ pub use coverage::Coverage;
 use refs::{DataFileRef, IDENTITY_CAP};
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
+    #[error("failed analytics component: {0}")]
+    ComponentFailed(&'static str),
     #[error("analytics authority conflict: {0}")]
     Conflict(&'static str),
     #[error("unsupported analytics format: {0}")]

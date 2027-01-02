@@ -25,12 +25,16 @@ pub(in crate::query) struct ScanPages {
     last: Mutex<Option<Arc<Footer>>>,
 }
 
-impl Clone for ScanPages {
-    fn clone(&self) -> Self {
-        let last = self.last.lock().expect("scan footer").clone();
-        Self {
+impl ScanPages {
+    pub(super) fn try_clone(&self) -> Result<Self, EngineError> {
+        let last = self
+            .last
+            .lock()
+            .map_err(|_| error::poisoned("scan footer"))?
+            .clone();
+        Ok(Self {
             last: Mutex::new(last),
-        }
+        })
     }
 }
 
@@ -52,7 +56,7 @@ impl PageReader<'_> {
             .pages
             .last
             .lock()
-            .expect("scan footer")
+            .map_err(|_| error::poisoned("scan footer"))?
             .as_ref()
             .filter(|f| f.pack == *pack)
             .cloned()
@@ -90,7 +94,7 @@ impl PageReader<'_> {
             .pages
             .last
             .lock()
-            .expect("scan footer")
+            .map_err(|_| error::poisoned("scan footer"))?
             .replace(footer.clone());
         drop(old);
         Ok(footer)
@@ -154,4 +158,24 @@ impl PageSource for PageReader<'_> {
             Ok(result)
         })
     }
+}
+
+#[test]
+fn m9_poisoned_footer_fails() {
+    let pages = ScanPages::default();
+    std::thread::scope(|scope| {
+        assert!(
+            scope
+                .spawn(|| {
+                    let _lock = pages.last.lock().unwrap();
+                    panic!("poison");
+                })
+                .join()
+                .is_err()
+        );
+    });
+    assert!(matches!(
+        pages.try_clone(),
+        Err(EngineError::ComponentFailed { .. })
+    ));
 }

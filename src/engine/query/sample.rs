@@ -247,7 +247,7 @@ pub struct ReadSample {
     pub scan_poll_max_ns: u64,
     /// Filtered scan executions dropped before candidate selection reached the end.
     pub scan_selection_incomplete: u64,
-    /// Nonempty Base files at planning for unfiltered scans. Filtered scans
+    /// Nonempty Base files on first poll of each unfiltered scan. Filtered scans
     /// count confirmed candidates as they advance. Early termination can
     /// leave a prefix. Exact lookups count their selected file groups.
     pub scan_selected_files: u64,

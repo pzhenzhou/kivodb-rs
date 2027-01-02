@@ -1105,7 +1105,7 @@ mod domain_tests {
 
 /// File trees count physical rows and PK-covered files. Sparse deletion
 /// trees count affected domains, removed rows and completely deleted files.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileSummary {
     pub files: u64,
     pub rows: u64,

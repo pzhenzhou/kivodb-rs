@@ -32,7 +32,7 @@ pub(in crate::query) struct Candidates {
     interval: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(in crate::query) struct Position {
     cursor: Option<Arc<DirectoryCursor>>,
     pages: ScanPages,
@@ -91,6 +91,7 @@ impl Candidates {
     pub(in crate::query) fn new(
         snapshot: &QuerySnapshot,
         predicate: Option<Arc<dyn PhysicalExpr>>,
+        strict: bool,
         schema: &SchemaRef,
         dynamic: Option<&DynamicPlan>,
     ) -> Result<Self, EngineError> {
@@ -100,7 +101,11 @@ impl Candidates {
                 interval: None,
             });
         };
-        let interval = interval(snapshot, &predicate);
+        let interval = if strict {
+            None
+        } else {
+            interval(snapshot, &predicate)
+        };
         let (predicate, columns) =
             prune::rewrite(predicate, snapshot.view().schema(), schema, dynamic)?;
         let proof = PruningPredicateBuilder::new()
@@ -113,6 +118,17 @@ impl Candidates {
 }
 
 impl Position {
+    pub(in crate::query) fn try_clone(&self) -> Result<Self, EngineError> {
+        Ok(Self {
+            cursor: self.cursor.clone(),
+            pages: self.pages.try_clone()?,
+            leaf: self.leaf.clone(),
+            entry: self.entry,
+            shard: self.shard.clone(),
+            next_row: self.next_row,
+        })
+    }
+
     /// Work on a private continuation. Publish it only with the survivor rows.
     pub(in crate::query) async fn refill(
         &mut self,
@@ -120,6 +136,13 @@ impl Position {
         blooms: &BloomReader,
         candidates: &Candidates,
     ) -> Result<Option<Survivors>, EngineError> {
+        if candidates
+            .interval
+            .as_ref()
+            .is_some_and(|(low, high)| low > high)
+        {
+            return Ok(None);
+        }
         let Some(files) = directory(snapshot) else {
             return Ok(None);
         };
@@ -231,12 +254,7 @@ impl Position {
             }
             let mut surviving = Vec::with_capacity(rows.len());
             for row in rows {
-                if files
-                    .root(row.id, row.rows)
-                    .map_err(format_error)?
-                    .cardinality()
-                    < row.rows
-                {
+                if files.scan_root(row).map_err(format_error)?.cardinality() < row.rows {
                     surviving.push(row.position.row);
                 }
             }
@@ -378,45 +396,66 @@ fn interval(
     }
     let table = view.schema();
     let (field, _) = table.resolve(key).ok()?;
-    let mut low = vec![0; 8];
-    let mut high = vec![255; 8];
-    let mut bounded = false;
+    let expected = crate::storage::relation::arrow_type(&field.logical_type);
+    let mut lower: Option<Vec<u8>> = None;
+    let mut upper: Option<Vec<u8>> = None;
     for part in utils::split_conjunction(predicate) {
-        let expr = part.downcast_ref::<BinaryExpr>()?;
-        let col = expr.left().downcast_ref::<Column>()?;
-        if col.name() != field.name {
-            return None;
-        }
-        let value = expr.right().downcast_ref::<Literal>()?.value();
-        if value.is_null()
-            || value.data_type() != crate::storage::relation::arrow_type(&field.logical_type)
+        let Some(expr) = part.downcast_ref::<BinaryExpr>() else {
+            continue;
+        };
+        let Some((column, op, value)) = comparison(expr) else {
+            continue;
+        };
+        if column.name() != field.name
+            || value.is_null()
+            || !prune::compatible(&value.data_type(), &expected)
         {
-            return None;
+            continue;
         }
         let array = value.to_array_of_size(1).ok()?;
         let encoded = KeyCodec::new(table.limits())
             .field_tuple(array.as_ref(), &field.logical_type, 0)
             .ok()?;
-        let mut prefix = encoded
-            .as_bytes()
-            .iter()
-            .take(8)
-            .copied()
-            .collect::<Vec<_>>();
-        match expr.op() {
-            Operator::Eq | Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {}
-            _ => return None,
+        let bytes = encoded.as_bytes();
+        if matches!(op, Operator::Eq | Operator::Gt | Operator::GtEq)
+            && lower.as_deref().is_none_or(|v| v < bytes)
+        {
+            lower = Some(bytes.to_vec());
         }
-        if matches!(expr.op(), Operator::Eq | Operator::Gt | Operator::GtEq) {
-            let mut min = prefix.clone();
-            min.resize(8, 0);
-            low = low.max(min);
+        if matches!(op, Operator::Eq | Operator::Lt | Operator::LtEq)
+            && upper.as_deref().is_none_or(|v| v > bytes)
+        {
+            upper = Some(bytes.to_vec());
         }
-        if matches!(expr.op(), Operator::Eq | Operator::Lt | Operator::LtEq) {
-            prefix.resize(8, 255);
-            high = high.min(prefix);
-        }
-        bounded = true;
     }
-    (bounded && low <= high).then_some((low, high))
+    if lower.is_none() && upper.is_none() {
+        return None;
+    }
+    // Check full keys first. Contradictory bounds may have identical prefixes.
+    if let (Some(low), Some(high)) = (&lower, &upper)
+        && low > high
+    {
+        return Some((low.clone(), high.clone()));
+    }
+    let mut low = lower.unwrap_or_default();
+    let mut high = upper.unwrap_or_default();
+    low.resize(8, 0);
+    high.resize(8, 255);
+    Some((low, high))
+}
+
+fn comparison(expr: &BinaryExpr) -> Option<(&Column, Operator, &datafusion::common::ScalarValue)> {
+    if let Some(col) = expr.left().downcast_ref::<Column>() {
+        Some((
+            col,
+            *expr.op(),
+            expr.right().downcast_ref::<Literal>()?.value(),
+        ))
+    } else {
+        Some((
+            expr.right().downcast_ref::<Column>()?,
+            expr.op().swap()?,
+            expr.left().downcast_ref::<Literal>()?.value(),
+        ))
+    }
 }

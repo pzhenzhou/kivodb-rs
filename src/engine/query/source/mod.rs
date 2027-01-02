@@ -176,6 +176,7 @@ struct PatchInput {
 
 #[derive(Default)]
 struct FileFooters {
+    zones: OnceLock<Option<decoded::zones::Zones>>,
     executed: OnceLock<()>,
     packs: std::sync::OnceLock<Box<[PatchInput]>>,
     base: ObjectInput,
@@ -244,15 +245,21 @@ impl FileScan {
             .slots_or_all(fields.len());
         let mut bytes = filter.mask_bytes(rows) + rows / 2 + 512;
         for slot in slots {
-            let (index, ty) = match slot {
-                ProjectionSlot::Virtual(v) => (v.source_index, v.target_type),
+            let (index, ty, typed) = match slot {
+                ProjectionSlot::Virtual(v) => {
+                    let typed = v.typed_leaf(self.visibility.dynamic.as_deref());
+                    (v.source_index, v.target_type, typed)
+                }
                 ProjectionSlot::Real(i) => (
                     i,
                     crate::storage::relation::arrow_type(&fields[i].logical_type),
+                    false,
                 ),
             };
+            let patched = self.visibility.field_patched(fields[index].id);
             if self.visibility.file().data().row_count() > 2 * PATCH_ROWS
                 && fields[index].logical_type == crate::common::schema::LogicalType::Dynamic
+                && (!typed || patched)
             {
                 return PATCH_ROWS;
             }
@@ -262,7 +269,7 @@ impl FileScan {
             bytes = bytes
                 .saturating_add(space)
                 .saturating_add(sizing::metadata_space(&ty, rows));
-            if self.visibility.field_patched(fields[index].id) {
+            if patched {
                 bytes = bytes.saturating_add(rows * size_of::<u64>())
             }
         }

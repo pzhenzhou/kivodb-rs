@@ -142,6 +142,15 @@ impl<S: DataObjects + 'static> Ready<S> {
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        let mut edits = BTreeMap::new();
+        for (&id, root) in &modified {
+            if let Some(pos) = directory.position(id) {
+                edits
+                    .entry(pos.shard)
+                    .or_insert_with(BTreeMap::new)
+                    .insert(pos.row, root.clone());
+            }
+        }
         let selection = |id: &str| {
             if let Some(next) = modified.get(id) {
                 return Ok(next.clone());
@@ -162,9 +171,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             let index = completed + issued.len();
             match update {
                 zonemap::Change::Reuse(i) => {
-                    let stored = directory.stored(i).map_err(format_error)?;
-                    let raw = directory.raw(i).map_err(format_error)?;
-                    projection.append(&stored, &raw, selection)?;
+                    projection.reuse(directory, &layout, i, edits.get(&i))?;
                     completed += 1;
                 }
                 zonemap::Change::Build(shard) => {
@@ -286,8 +293,21 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .ok_or_else(|| corrupt("checkpoint generation"))?,
             schema: *self.view.schema().fingerprint(),
         };
-        let directory =
-            projection.finish(trees.clone(), &layout, previous.format.limits().zonemap)?;
+        let permit = self
+            .exact_work
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| EngineError::Closed)?;
+        let roots = trees.clone();
+        let schema = layout.clone();
+        let limits = previous.format.limits().zonemap;
+        let directory = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            projection.finish(roots, &schema, limits)
+        })
+        .await
+        .map_err(crate::checkpoint::worker_error)??;
         for change in changes {
             if let Some(file) = &change.value {
                 directory
