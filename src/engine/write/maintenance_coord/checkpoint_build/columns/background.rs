@@ -84,7 +84,10 @@ pub(in crate::write::checkpoint_build) async fn maintain<S: DataObjects>(
             .directory
             .position(input.key.file_id())
             .ok_or(EngineError::CompactionNoBenefit)?;
-        let entry = files.directory.shards[pos.shard]
+        let entry = files
+            .directory
+            .stored(pos.shard)
+            .map_err(format_error)?
             .shard
             .entry(&files.layout, pos.row, usize::MAX)
             .map_err(format_error)?;

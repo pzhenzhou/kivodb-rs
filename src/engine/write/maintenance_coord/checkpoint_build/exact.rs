@@ -30,35 +30,12 @@ impl<S: DataObjects + 'static> Ready<S> {
         let table = self.table()?;
         let limits = table.service.config.exact_limits();
         let caps = limits.write_ipc;
-        // Sample the file roots without materializing Base descriptors. The
-        // rollover planner also observes the complete remote PK history.
-        let (files, object_bytes) = previous.files.as_ref().map_or((0, 0), |files| {
-            (
-                files.directory.len(),
-                files
-                    .index
-                    .object_bytes()
-                    .max(files.deletions.object_bytes()),
-            )
-        });
-        let retained = files
-            .checked_sub(self.removed.len())
-            .ok_or_else(|| checkpoint::corrupt("removed Base file count"))?;
-        let index = crate::directory::bbtree::persist::IndexBudget {
-            caps: table.service.config.gc.graph_write_caps(caps),
-            object_bytes: object_bytes.max(
-                self.key(&format!("pk-shard-{}", usize::MAX))?
-                    .as_str()
-                    .len(),
-            ),
-            live_files: retained + state.data.files.len(),
-        };
+        let page_caps = table.service.config.gc.graph_write_caps(caps);
         let build = crate::directory::checkpoint::Build::capture_run(
             previous,
             changes,
             self.exact_directory.clone(),
             self.exact_resources.clone(),
-            index,
         )?;
         let generation = Generation(previous.generation + 1);
         let prepare_timer = ElapsedMicros::start(&table.checkpoint_timings.exact_prepare_us);
@@ -217,27 +194,47 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .await?
             };
             directory.bind_shards(objects)?;
-            let snapshot = directory.clone();
-            let permit = self
-                .exact_work
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| EngineError::Closed)?;
-            let bytes = snapshot.snapshot_bytes(checkpoint, index.caps);
-            drop(permit);
-            let bytes = bytes?;
-            let encoded = encoded_caps(bytes.len());
-            let index = self
-                .object(state, "pk-index", ObjectKind::PkIndex, bytes, encoded)
-                .await?;
-            self.output.confirmed(
-                references::identity(&index)?,
-                directory
-                    .snapshot_children()
-                    .map(|object| references::identity(object))
-                    .collect::<Result<_, _>>()?,
-            )?;
+            let mut tree = directory.index_pages(checkpoint, page_caps);
+            let index = loop {
+                let permit = self
+                    .exact_work
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| EngineError::Closed)?;
+                let page = tree.next_page()?;
+                drop(permit);
+                let encoded = encoded_caps(page.bytes.len());
+                let object = self
+                    .object(state, &page.name, ObjectKind::PkIndex, page.bytes, encoded)
+                    .await?;
+                self.output.confirmed(
+                    references::identity(&object)?,
+                    page.children
+                        .iter()
+                        .map(|o| references::identity(o))
+                        .collect::<Result<_, _>>()?,
+                )?;
+                if page.root {
+                    break object;
+                }
+                tree.accept(page.digest, object)?;
+            };
+            // Only replaced ancestors need an edge proof. A reused subtree
+            // remains protected by the authenticated reference to its root.
+            let pages = tree.finish()?;
+            for prior in candidate.metadata().pages.iter() {
+                let (digest, prior) = prior?;
+                if !pages.contains_key(&digest) {
+                    let identity = references::identity(&prior)?;
+                    let bytes = self
+                        .writer
+                        .read_metadata_before(identity.clone(), caps.encoded as usize, deadline)
+                        .await?;
+                    self.output.borrowed_metadata(identity, &bytes, caps)?;
+                }
+            }
+            directory.set_pages(pages);
             directory.snapshot_uploaded(index, delta);
         } else {
             directory.delta_uploaded(delta);

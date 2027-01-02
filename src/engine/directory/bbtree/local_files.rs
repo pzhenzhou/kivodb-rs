@@ -245,6 +245,10 @@ pub(super) struct OwnedFile {
     owner: Arc<LocalFiles>,
 }
 impl OwnedFile {
+    pub fn projection_lease(&self) -> Result<Arc<Lease>, EngineError> {
+        self.lease.clone().ok_or_else(failed)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

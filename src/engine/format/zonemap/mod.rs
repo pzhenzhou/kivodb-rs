@@ -21,12 +21,13 @@ pub(crate) mod codec;
 pub(crate) mod graph;
 mod patches;
 
+pub(crate) mod projection;
 pub(crate) mod roots;
 mod routing;
 pub mod selection;
 mod snapshot;
+pub(crate) use projection::Overrides;
 pub use roots::{Counts, Roots};
-pub(crate) use routing::Overrides;
 pub(crate) use snapshot::FileRow;
 pub use snapshot::Snapshot;
 
@@ -535,6 +536,7 @@ impl Shard {
     }
 }
 
+#[derive(Clone)]
 pub struct StoredShard {
     pub object: Arc<ObjectRef>,
     pub shard: Arc<Shard>,
@@ -545,18 +547,34 @@ pub struct FilePosition {
     pub row: usize,
 }
 #[derive(Default)]
+pub struct Shards {
+    resident: Vec<StoredShard>,
+    projected: Option<projection::Index>,
+}
+impl Shards {
+    pub fn len(&self) -> usize {
+        self.projected
+            .as_ref()
+            .map_or(self.resident.len(), |p| p.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+#[derive(Default)]
 pub struct Directory {
     route_bytes: usize,
     pub trees: Roots,
     pub physical_rows: u64,
     #[cfg(test)]
     materialized: std::sync::atomic::AtomicUsize,
-    pub shards: Vec<StoredShard>,
+    pub shards: Shards,
     maxima: HashMap<u64, u64>,
     routing: routing::Routing,
     routes: HashMap<String, routing::Route>,
     stats: crate::format::FileSummary,
-    pub(crate) overrides: routing::Overrides,
+    pub(crate) overrides: Overrides,
 }
 impl Directory {
     #[cfg(test)]
@@ -580,7 +598,10 @@ impl Directory {
         let Some(pos) = self.position(file) else {
             return u64::MAX;
         };
-        self.shards[pos.shard]
+        let Ok(stored) = self.stored(pos.shard) else {
+            return u64::MAX;
+        };
+        stored
             .shard
             .batch()
             .column_by_name(&format!("max_bytes_{id}"))
@@ -590,7 +611,8 @@ impl Directory {
 
     pub fn range(&self, lower: &[u8], upper: &[u8]) -> Result<Vec<FilePosition>, FormatError> {
         let mut positions = Vec::new();
-        for (index, shard) in self.shards.iter().enumerate() {
+        for index in 0..self.shard_count() {
+            let shard = self.stored(index)?;
             let (start, end) = shard.shard.envelope()?;
             if start <= upper && end >= lower {
                 positions.extend(
@@ -609,11 +631,13 @@ impl Directory {
     pub fn index(&self, layout: &Layout, caps: ArtifactCaps) -> Result<Vec<u8>, FormatError> {
         let objects = self
             .shards
+            .resident
             .iter()
             .map(|shard| values::object(&shard.object))
             .collect::<Vec<_>>();
         let envelopes = self
             .shards
+            .resident
             .iter()
             .map(|shard| shard.shard.envelope())
             .collect::<Result<Vec<_>, _>>()?;
@@ -628,7 +652,10 @@ impl Directory {
                     envelopes.iter().map(|value| value.1),
                 )),
                 Arc::new(UInt64Array::from_iter_values(
-                    self.shards.iter().map(|shard| shard.shard.len() as u64),
+                    self.shards
+                        .resident
+                        .iter()
+                        .map(|shard| shard.shard.len() as u64),
                 )),
             ],
         )

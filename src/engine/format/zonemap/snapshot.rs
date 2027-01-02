@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use arrow_array::UInt64Array;
 
-use super::{Directory, FilePosition, Layout};
+use super::projection::number;
+use super::{Directory, FilePosition, Layout, bad};
 use crate::format::page::FileKey;
-use crate::format::{FileState, FormatError, ObjectRef, SelectionRoot};
+use crate::format::{FileState, FormatError, ObjectRef, SelectionMode, SelectionRoot};
 use crate::resources::Retained;
 
 /// Borrowed directory columns used by pruning before descriptor decoding.
@@ -27,38 +28,42 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub(crate) fn root(&self, id: &str, rows: u64) -> Result<Arc<SelectionRoot>, FormatError> {
-        let position = self.directory.position(id).ok_or_else(super::bad)?;
-        if self.directory.shards[position.shard]
-            .shard
-            .row_count(position.row)?
-            != rows
-        {
+        let actual = if let Some(index) = &self.directory.shards.projected {
+            super::projection::number(index.record(id).ok_or_else(super::bad)?, 3)
+        } else {
+            let pos = self.directory.position(id).ok_or_else(super::bad)?;
+            self.directory.shards.resident[pos.shard]
+                .shard
+                .row_count(pos.row)?
+        };
+        if actual != rows {
             return Err(super::bad());
         }
-        if let Some(root) = self.roots.get(id) {
+        if let Some(root) = self.override_root(id)? {
             if root.domain().3 != rows {
                 return Err(super::bad());
             }
-            return Ok(root.clone());
+            return Ok(root);
         }
         self.layout
             .selection(id, rows, 0, crate::format::SelectionMode::None)
     }
 
     pub fn counts(&self) -> Result<super::Counts, FormatError> {
-        self.directory.trees.counts()
+        self.directory.counts(&self.roots)
     }
 
     /// Missing exact-directory coverage requires reading the file's PK columns.
     pub fn has_uncovered_files(&self) -> Result<bool, FormatError> {
-        Ok(self.directory.stats.covered != self.directory.stats.files)
+        let counts = self.counts()?;
+        Ok(counts.covered_files != counts.files)
     }
 
     pub fn file(&self, key: &FileKey) -> Result<Option<FileState>, FormatError> {
         let Some(position) = self.directory.position(key.file_id()) else {
             return Ok(None);
         };
-        let entry = self.directory.shards[position.shard].shard.entry(
+        let entry = self.directory.stored(position.shard)?.shard.entry(
             &self.layout,
             position.row,
             usize::MAX,
@@ -74,8 +79,8 @@ impl Snapshot {
 
     pub(crate) fn rows(&self) -> Result<Vec<FileRow<'_>>, FormatError> {
         let mut rows = Vec::with_capacity(self.directory.len());
-        for (shard, stored) in self.directory.shards.iter().enumerate() {
-            let ids = stored.shard.ids()?;
+        for shard in 0..self.directory.shard_count() {
+            let stored = self.directory.stored(shard)?;
             let counts = stored
                 .shard
                 .batch()
@@ -84,7 +89,7 @@ impl Snapshot {
                 .ok_or_else(super::bad)?;
             for row in 0..stored.shard.len() {
                 rows.push(FileRow {
-                    id: ids.value(row),
+                    id: self.directory.row_id(FilePosition { shard, row })?,
                     rows: counts.value(row),
                     position: FilePosition { shard, row },
                 });
@@ -96,7 +101,7 @@ impl Snapshot {
     pub(crate) fn materialize(&self, row: FileRow<'_>) -> Result<FileState, FormatError> {
         #[cfg(test)]
         self.directory.record_materialized();
-        let entry = self.directory.shards[row.position.shard].shard.entry(
+        let entry = self.directory.stored(row.position.shard)?.shard.entry(
             &self.layout,
             row.position.row,
             usize::MAX,
@@ -126,5 +131,76 @@ impl fmt::Debug for Snapshot {
             .field("index", &self.index)
             .field("deletions", &self.deletions)
             .finish()
+    }
+}
+
+impl Snapshot {
+    pub(crate) fn override_root(
+        &self,
+        id: &str,
+    ) -> Result<Option<Arc<SelectionRoot>>, FormatError> {
+        let Some(p) = &self.directory.shards.projected else {
+            return Ok(self.roots.get(id).cloned());
+        };
+        let Some(row) = p.record(id) else {
+            return Ok(None);
+        };
+        let bytes = &p.data[number(row, 7) as usize..number(row, 8) as usize];
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let mode = if bytes.len() == 8 {
+            SelectionMode::All
+        } else {
+            SelectionMode::Flat(Arc::new(
+                serde_json::from_slice(&bytes[8..]).map_err(|_| bad())?,
+            ))
+        };
+        self.layout
+            .selection(id, number(row, 3), number(bytes, 0), mode)
+            .map(Some)
+    }
+
+    pub(crate) fn domain_root(&self, key: &FileKey) -> Result<Arc<SelectionRoot>, FormatError> {
+        let id = key.file_id();
+        if let Some(p) = &self.directory.shards.projected {
+            let record = p.record(id).ok_or_else(bad)?;
+            if &p.data[number(record, 5) as usize..number(record, 6) as usize] != key.cluster_min()
+            {
+                return Err(bad());
+            }
+            return self.root(id, number(record, 3));
+        }
+        self.file(key)?
+            .map(|state| state.deleted().clone())
+            .ok_or_else(bad)
+    }
+}
+
+#[cfg(test)]
+impl Snapshot {
+    pub(crate) fn test_roots(&self) -> imbl::OrdMap<String, Arc<SelectionRoot>> {
+        self.files()
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.deleted().cardinality() > 0)
+            .map(|file| (file.data().file_id().to_owned(), file.deleted().clone()))
+            .collect()
+    }
+}
+
+impl Directory {
+    fn counts(
+        &self,
+        roots: &imbl::OrdMap<String, Arc<SelectionRoot>>,
+    ) -> Result<super::Counts, FormatError> {
+        if self.trees.generation == 0 {
+            let mut stats = super::Overrides::default();
+            for root in roots.values() {
+                stats.change(None, Some(root))?;
+            }
+            return super::Counts::new(self.stats, stats.summary);
+        }
+        self.trees.counts()
     }
 }

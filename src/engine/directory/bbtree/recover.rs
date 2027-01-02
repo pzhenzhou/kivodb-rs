@@ -67,7 +67,10 @@ impl Request {
         Ok(())
     }
 
-    pub(crate) async fn load(self, source: &dyn Source) -> Result<BbtreeDirectory, EngineError> {
+    pub(crate) async fn load(
+        mut self,
+        source: &dyn Source,
+    ) -> Result<BbtreeDirectory, EngineError> {
         self.validate_coverage()?;
         let mut keys = HashSet::new();
         for (object, kind) in self
@@ -93,43 +96,95 @@ impl Request {
             self.remote.replay_bytes(),
             self.resources.replay_limit(),
         )?;
-        let directory = self.directory.clone();
-        let identity = self.identity.clone();
-        let generation = self.generation;
-        let resources = self.resources.clone();
-        let installed = self
-            .blocking(move || Installed::load(&directory, &identity, generation, &resources))
-            .await?;
         let (files, restored_shards) = if let Some(object) = &self.remote.snapshot {
-            let bytes = source.read(object.clone()).await?;
-            let identity = self.identity.clone();
-            let generation = self.remote.snapshot_generation;
-            let checkpoint = self.checkpoint;
-            let caps = self.caps;
-            let snapshot = {
+            let mut stack = vec![(object.clone(), None)];
+            let mut specs: Vec<decode::ShardSpec> = Vec::new();
+            let mut dictionary = None;
+            let mut pages = None;
+            while let Some((object, expected)) = stack.pop() {
+                let (generation, checkpoint) = if expected.is_some() {
+                    (0, 0)
+                } else {
+                    (self.remote.snapshot_generation, self.checkpoint)
+                };
+                let bytes = source.read(object.clone()).await?;
                 let _permit = self
                     .work
                     .clone()
                     .acquire_owned()
                     .await
                     .map_err(|_| EngineError::Closed)?;
-                decode::snapshot(bytes, &identity, generation, checkpoint, caps, |bytes| {
-                    source.reserve(bytes)
-                })?
-            };
+                let page = decode::snapshot(
+                    bytes,
+                    &self.identity,
+                    generation,
+                    checkpoint,
+                    self.caps,
+                    |bytes| source.reserve(bytes),
+                )?;
+                if let Some(level) = expected {
+                    if page.level != level {
+                        return Err(failure::corrupt("misplaced PK index page"));
+                    }
+                    if pages.is_none() {
+                        pages = Some(super::page_index::PageWriter::new(|| {
+                            self.resources.projection_writer(&self.directory)
+                        })?);
+                    }
+                    pages
+                        .as_mut()
+                        .expect("initialized page index")
+                        .push(page.digest, &object)?;
+                }
+                for child in page.children.into_iter().rev() {
+                    references::identity(&child)?;
+                    if references::role(child.key())? != ObjectKind::PkIndex
+                        || keys.contains(child.key())
+                    {
+                        return Err(failure::corrupt("PK index page identity"));
+                    }
+                    stack.push((child, Some(page.level - 1)));
+                }
+                for spec in page.shards {
+                    if dictionary.is_some()
+                        || specs.last().is_some_and(|prev| prev.lower >= spec.lower)
+                    {
+                        return Err(failure::corrupt("PK index shard order"));
+                    }
+                    specs.push(spec);
+                }
+                for (number, file) in page.files {
+                    if dictionary.is_none() {
+                        dictionary = Some(super::value::Builder::new(|| {
+                            self.resources.projection_writer(&self.directory)
+                        })?);
+                    }
+                    dictionary
+                        .as_mut()
+                        .expect("initialized dictionary")
+                        .push(number, &file)?;
+                }
+            }
+            self.remote.pages = pages
+                .map(super::page_index::PageWriter::finish)
+                .transpose()?
+                .unwrap_or_default();
+            let files = dictionary
+                .map(super::value::Builder::finish)
+                .transpose()?
+                .unwrap_or_default();
             // Reject overflowing object lengths even when the shard is already local.
-            snapshot
-                .shards
+            specs
                 .iter()
                 .try_fold(self.remote.recovery_bytes(), |bytes, shard| {
                     bytes
                         .checked_add(shard.object.length())
                         .ok_or_else(|| failure::corrupt("PK recovery bytes overflow"))
                 })?;
-            let files = snapshot.files;
+            let installed = self.installation().await?;
             let mut objects = Vec::new();
             let mut shards = Vec::new();
-            for spec in snapshot.shards {
+            for spec in specs {
                 if !keys.insert(spec.object.key().to_owned()) {
                     return Err(failure::corrupt("duplicate PK shard"));
                 }
@@ -195,6 +250,7 @@ impl Request {
             }
             (files, shards.into_iter().zip(objects).collect())
         } else {
+            self.installation().await?;
             (super::value::Files::default(), Vec::new())
         };
         let mut view = BbtreeDirectory::restored(
@@ -236,6 +292,15 @@ impl Request {
             view = view.updated(Generation(generation), &entries)?;
         }
         Ok(view)
+    }
+
+    async fn installation(&self) -> Result<Option<Installed>, EngineError> {
+        let directory = self.directory.clone();
+        let identity = self.identity.clone();
+        let generation = self.generation;
+        let resources = self.resources.clone();
+        self.blocking(move || Installed::load(&directory, &identity, generation, &resources))
+            .await
     }
 
     async fn blocking<T: Send + 'static>(

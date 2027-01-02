@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use super::budget::{ExactResources, LayerKind, Reservation};
 use super::layer::Layer;
-use super::persist::{self, Remote, StoredShard};
+use super::persist::{Remote, StoredShard};
 #[cfg(test)]
 use super::rewrite::Merge;
 use super::rewrite::{RewriteCounts, rewrite_shards};
 use super::shard::{KeyLayout, Shard, Value};
 use super::value::Files;
-use crate::common::config::{ArtifactCaps, EXACT_L0_LAYERS};
+use crate::common::config::EXACT_L0_LAYERS;
 use crate::common::identity::TableHistory;
 use crate::directory::{ExactDirectory, ExactEntries, ExactLocation, ExactMutation, Generation};
 use crate::domain::error::EngineError;
@@ -95,7 +95,6 @@ impl BbtreeDirectory {
             &[],
             &view.directory,
             &view.resources,
-            None,
             || {
                 let mut files = view.files.clone();
                 Ok(entries
@@ -434,7 +433,6 @@ impl BbtreeDirectory {
             &self.shards,
             &self.directory,
             &self.resources,
-            None,
             || Ok(self.merged_layers().map(|(k, v)| Ok((Cow::Borrowed(k), v)))),
             before_write,
         )?;
@@ -483,7 +481,6 @@ impl BbtreeDirectory {
             &self.shards,
             &self.directory,
             &self.resources,
-            None,
             || {
                 let mut merged = Merge::new(
                     self.merged_layers().map(|(k, v)| (Cow::Borrowed(k), v)),
@@ -515,7 +512,6 @@ impl BbtreeDirectory {
         &self,
         generation: Generation,
         mutations: &crate::directory::change_run::PkChangeRun,
-        mut index: persist::IndexBudget,
     ) -> Result<LocalRewrite, EngineError> {
         if self.generation.0.checked_add(1) != Some(generation.0) {
             return Err(EngineError::Conflict {
@@ -527,15 +523,11 @@ impl BbtreeDirectory {
             let mutation = item?;
             let _ = files.encode(mutation.value.as_ref())?;
         }
-        for object in self.remote.references() {
-            index.object_bytes = index.object_bytes.max(object.object_bytes());
-        }
         let source = files.clone();
         let (shards, counts) = rewrite_shards(
             &self.shards,
             &self.directory,
             &self.resources,
-            Some((&mut files, index)),
             || {
                 let mut encoder = source.clone();
                 let mut stream = mutations.iter()?;
@@ -609,21 +601,6 @@ impl BbtreeDirectory {
         })
     }
 
-    pub(crate) fn snapshot_bytes(
-        &self,
-        checkpoint: u64,
-        caps: ArtifactCaps,
-    ) -> Result<Vec<u8>, EngineError> {
-        persist::snapshot_bytes(
-            &self.identity,
-            self.generation,
-            checkpoint,
-            &self.remote.shards,
-            &self.files,
-            caps,
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn shard_payload(&self, index: usize) -> &[u8] {
         self.shards[index].bytes()
@@ -695,10 +672,6 @@ impl BbtreeDirectory {
         self.resources.replay_limit()
     }
 
-    pub(in crate::directory) fn snapshot_children(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
-        self.remote.shards.iter().map(|shard| &shard.object)
-    }
-
     pub(in crate::directory) fn carried(&self) -> Result<Self, EngineError> {
         let parent = self.generation.0;
         let generation = parent
@@ -712,6 +685,10 @@ impl BbtreeDirectory {
             _ => ranges.push((generation, generation)),
         }
         Ok(next)
+    }
+
+    pub(in crate::directory) fn set_pages(&mut self, pages: super::page_index::Pages) {
+        self.remote.pages = pages;
     }
 
     pub(in crate::directory) fn snapshot_uploaded(
@@ -732,7 +709,7 @@ impl BbtreeDirectory {
     }
 
     pub(in crate::directory) fn remote_references(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
-        self.remote.references()
+        self.remote.roots()
     }
 
     pub(in crate::directory) fn remote_snapshot(&self) -> Option<Arc<ObjectRef>> {

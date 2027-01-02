@@ -21,6 +21,8 @@ mod rewrite_tests;
 
 pub use rewrite::RewriteCounts;
 
+pub(crate) mod page_index;
+pub(crate) mod pages;
 pub(crate) mod persist;
 
 pub(crate) mod local;

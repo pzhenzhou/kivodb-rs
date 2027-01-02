@@ -79,7 +79,7 @@ pub(crate) struct Memory {
     pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
     pub(crate) objects: Mutex<HashMap<ObjectKey, Object>>,
-    pub(super) reads: Mutex<Vec<ObjectKey>>,
+    pub(crate) reads: Mutex<Vec<ObjectKey>>,
     pub(crate) ranges: Mutex<RangeReads>,
     pub(super) mode: std::sync::atomic::AtomicU8,
     pub(super) hide_publication: AtomicBool,

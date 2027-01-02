@@ -138,7 +138,9 @@ pub(crate) fn children(
     }
     let expected = match kind {
         "analytics-zonemap-shard/5" => layout.shard,
-        "analytics-pk-index/1" => crate::format::exact::snapshot_schema(metadata.into()),
+        crate::format::exact::INDEX_FORMAT => {
+            crate::format::exact::snapshot_schema(metadata.into())
+        }
         _ => return Err(failure::corrupt("zonemap graph format")),
     };
     let batch = codec::decode_authenticated(
@@ -146,7 +148,7 @@ pub(crate) fn children(
         expected,
         caps,
         match kind {
-            "analytics-pk-index/1" => crate::format::exact::MAX_PK_IPC_ROWS,
+            crate::format::exact::INDEX_FORMAT => crate::format::exact::INDEX_PAGE_ROWS,
             _ => 65536,
         },
     )

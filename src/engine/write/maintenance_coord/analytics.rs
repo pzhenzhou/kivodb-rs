@@ -334,7 +334,6 @@ impl WriteTable {
             .clone();
         Ok(Arc::new(Recovery {
             resources: self.inner.service.exact_resources.clone(),
-            work: self.inner.service.exact_work.clone(),
             directory: crate::directory::bbtree::local::directory(
                 std::path::Path::new(&self.inner.service.config.checkpoint.directory),
                 self.identity(),

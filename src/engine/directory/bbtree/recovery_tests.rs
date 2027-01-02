@@ -74,133 +74,103 @@ fn request(
 
 pub(crate) const REPLAY_LIMIT: u64 = 8 << 10;
 
-#[test]
-fn p2_pk_index_graph_and_recovery_share_the_row_limit() {
-    use super::value::Files;
+#[tokio::test]
+async fn paged_pk_snapshot_exceeds_gc_object_budget_and_reuses_pages() {
     use crate::format::page::FileKey;
     use crate::object_store::{ObjectBytes, VerifiedBytes};
-    let files = Files::restore(
-        (0..65_537)
-            .map(|i| FileKey::new(vec![1], i.to_string()).unwrap())
-            .collect(),
-    )
-    .unwrap();
-    let mut config = crate::common::config::KivoConfig::default();
-    config.gc.enabled = true;
-    config.gc.scan_bytes = 512 << 20;
-    config.gc.completion_bytes = config.gc.scan_bytes / 4;
-    config.gc.validate().unwrap();
-    let caps = config.gc.graph_write_caps(config.exact_limits().write_ipc);
-    let bytes = persist::snapshot_bytes(&history(0), Generation(2), 2, &[], &files, caps).unwrap();
-    let snapshot = super::decode::snapshot(
-        Bytes::copy_from_slice(&bytes),
-        &history(0),
-        2,
-        2,
-        config.exact_limits().read_ipc,
-        |_| Ok(crate::resources::Retained::new(())),
-    )
-    .unwrap();
-    assert_eq!(snapshot.files.snapshot_columns(0).0, 65_537);
-    let verified = VerifiedBytes::hash(ObjectBytes::new(bytes, usize::MAX).unwrap());
-    for reader in [config.exact_limits().write_ipc, config.gc.graph_ipc()] {
-        assert!(
-            crate::format::zonemap::graph::children(&verified, reader)
-                .unwrap()
-                .is_empty()
-        );
-    }
-}
-
-#[test]
-fn p2_rollover_reuses_shards_until_dead_file_ids_justify_renumbering() {
-    use crate::directory::change_run::PkChangeWriter;
-    use crate::format::{IpcBounds, PageShape};
-
-    const LIVE: usize = 900;
-    const WIDE: usize = 2400;
     let temp = tempfile::tempdir().unwrap();
-    let mut base = BbtreeDirectory::test_multi_shard(temp.path(), 3);
-    // The original file remains live. All new keys precede the second shard.
-    let mut writer = PkChangeWriter::new(temp.path().into(), 1 << 20, 1 << 20);
-    for n in 1..LIVE as u64 {
-        writer
-            .push(key(n, 10).as_bytes().to_vec(), Some(location(n, 0)))
-            .unwrap();
+    let mut objects = Objects::default();
+    let mut config = crate::common::config::KivoConfig::default();
+    config.resources.memory_limit = Some(512 << 20);
+    config.resources.local_disk_space = Some(8 << 30);
+    config.gc.enabled = true;
+    config.resolve_resources().unwrap();
+    let caps = config.gc.graph_write_caps(config.exact_limits().write_ipc);
+    assert_eq!(caps.encoded, 4 << 20);
+    let entries = (0..65537)
+        .map(|i| {
+            let mut value = location(1, 0);
+            value.file = FileKey::new(vec![1; 80], i.to_string()).unwrap();
+            ExactMutation {
+                key: key(i, 16),
+                value: Some(value),
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut base = BbtreeDirectory::from_entries(
+        history(0),
+        Generation(2),
+        temp.path().into(),
+        ExactResources::new(config.exact.clone()).unwrap(),
+        &entries,
+    )
+    .unwrap();
+    drop(entries);
+    let shards = (0..base.shards.len())
+        .map(|i| {
+            objects.add(
+                &format!("pk-shard-{i}"),
+                ObjectKind::PkShard,
+                base.shard_payload(i).to_vec(),
+            )
+        })
+        .collect();
+    base.bind_shards(shards).unwrap();
+    let mut tree = base.index_pages(2, caps);
+    let mut total = 0;
+    let mut edges = 0;
+    let root = loop {
+        let page = tree.next_page().unwrap();
+        total += page.bytes.len();
+        assert!(page.bytes.len() <= caps.encoded as usize);
+        let verified =
+            VerifiedBytes::hash(ObjectBytes::new(page.bytes.clone(), usize::MAX).unwrap());
+        let children = crate::format::zonemap::graph::children(&verified, caps).unwrap();
+        let expected = page
+            .children
+            .iter()
+            .map(|o| crate::format::references::identity(o).unwrap())
+            .collect::<Vec<_>>();
+        let expected = crate::format::references::unique(expected).unwrap();
+        assert_eq!(children, expected);
+        edges += children.len();
+        let object = objects.add(&page.name, ObjectKind::PkIndex, page.bytes);
+        if page.root {
+            break object;
+        }
+        tree.accept(page.digest, object).unwrap();
+    };
+    assert!(total > 4 << 20);
+    assert_eq!(edges, objects.bytes.len() - 1);
+    let remote = persist::Remote {
+        snapshot: Some(root),
+        snapshot_generation: 2,
+        ..Default::default()
+    };
+    assert!(serde_json::to_vec(&remote).unwrap().len() < 4096);
+    let mut cold = request(&temp.path().join("cold"), remote, 2, base.resources.clone());
+    cold.caps = caps;
+    let view = cold.load(&objects).await.unwrap();
+    assert_eq!(view.files.len(), 65537);
+    assert_eq!(view.files.pending(), 0);
+    for i in [0, 32768, 65536] {
+        let found = view.lookup_batch(&[key(i, 16)], 1 << 20).unwrap();
+        assert_eq!(found[0].as_ref().unwrap().file.file_id(), i.to_string());
     }
-    let changes = writer.finish().unwrap();
-    let rewrite = |base: &BbtreeDirectory, caps, version_bytes| {
-        let mut base = base.clone();
-        let delta = ObjectRef::new(
-            "rust-analytics-1/checkpoint/test/pk-delta-1".into(),
-            "v".repeat(version_bytes),
-            1,
-            [0; 32],
-            ObjectKind::PkDelta,
-        )
-        .unwrap();
-        base.remote.deltas.push(Arc::new(delta));
-        let budget = persist::IndexBudget {
-            caps,
-            object_bytes: 96,
-            live_files: LIVE,
-        };
-        let result = base
-            .rewrite_updated_stream(Generation(2), &changes, budget)
-            .unwrap();
-        (result.counts.reused_shards, result.directory.files.len())
-    };
-    let shards = base.shards.len();
-    let projected = |files: usize| {
-        IpcBounds::for_schema(
-            &persist::snapshot_schema(HashMap::new()),
-            PageShape {
-                rows: (files + shards) as u64,
-                key_bytes: 10,
-                object_bytes: WIDE as u64,
-                file_keys: 0,
-                selection_items: 0,
-            },
-        )
-        .unwrap()
-    };
-    let bound = projected(LIVE);
-    let caps = crate::common::config::KivoConfig::default().gc.graph_ipc();
-    assert!(bound.fits(caps.encoded, caps.decoded));
-    assert!(!bound.fits(caps.encoded / 4 * 3, caps.decoded / 4 * 3));
-    let all_live = rewrite(&base, caps, WIDE);
-
-    base.files.encode(Some(&location(1000, 0))).unwrap();
-    let one_dead = rewrite(&base, caps, WIDE);
-    let hard_limit = rewrite(
-        &base,
-        ArtifactCaps {
-            decoded: bound.decoded,
-            ..caps
-        },
-        WIDE,
+    assert_eq!(view.files.entry(65536).1, &[1u8; 80]);
+    eprintln!(
+        "PK files={} pages={} bytes={} pending={}",
+        view.files.len(),
+        view.remote.pages.len(),
+        total,
+        view.files.pending()
     );
-
-    for n in 1001..1300 {
-        base.files.encode(Some(&location(n, 0))).unwrap();
-    }
-    let caps = ArtifactCaps {
-        decoded: 22 << 20,
-        ..caps
-    };
-    let bound = projected(1200);
-    assert!(bound.fits(caps.encoded, caps.decoded));
-    assert!(!bound.fits(caps.encoded / 4 * 3, caps.decoded / 4 * 3));
-    let quarter_dead = rewrite(&base, caps, WIDE);
-    let short_versions = rewrite(&base, caps, 32);
-    assert_eq!(
-        [all_live, one_dead, hard_limit, quarter_dead, short_versions],
-        [(2, LIVE), (2, LIVE + 1), (0, LIVE), (0, LIVE), (2, 1200)],
-    );
+    let next = view.carried().unwrap();
+    assert!(next.index_pages(3, caps).next_page().unwrap().root);
 }
 
 #[tokio::test]
-async fn p2_rewrite_compacts_dead_file_numbers_and_recovers_live_rows() {
+async fn rollover_preserves_file_numbers_and_untouched_shards() {
     use crate::directory::change_run::PkChangeWriter;
     let temp = tempfile::tempdir().unwrap();
     let mut base = BbtreeDirectory::test_multi_shard(temp.path(), 3);
@@ -217,7 +187,7 @@ async fn p2_rewrite_compacts_dead_file_numbers_and_recovers_live_rows() {
     };
     let pinned = scan(&base);
     let mut expected = pinned.clone();
-    expected[0].1 = location(2, 0);
+    expected[0].1 = location(900, 0);
     let mut writer = PkChangeWriter::new(temp.path().into(), 64 << 10, 1 << 20);
     writer
         .push(
@@ -230,33 +200,25 @@ async fn p2_rewrite_compacts_dead_file_numbers_and_recovers_live_rows() {
         decoded: 192 << 10,
     };
     let changes = writer.finish().unwrap();
-    let ordinary = base
-        .rewrite_updated_stream(
-            Generation(2),
-            &changes,
-            persist::IndexBudget {
-                caps: CAPS,
-                object_bytes: 64,
-                live_files: 2,
-            },
-        )
-        .unwrap();
-    assert_eq!(ordinary.counts.reused_shards, 2);
-    assert_eq!(scan(&ordinary.directory), expected);
     let rewrite = base
-        .rewrite_updated_stream(
-            Generation(2),
-            &changes,
-            persist::IndexBudget {
-                caps,
-                object_bytes: 64,
-                live_files: 2,
-            },
+        .rewrite_updated_stream(Generation(2), &changes)
+        .unwrap();
+    assert_eq!(rewrite.counts.reused_shards, 2);
+    let mut next = rewrite.directory;
+    for i in 1..3 {
+        assert!(Arc::ptr_eq(&next.shards[i], &base.shards[i]));
+    }
+    let bytes = next.files.encode(Some(&expected[0].1)).unwrap();
+    next.files
+        .freeze(
+            || base.resources.projection_writer(temp.path()),
+            base.files.len(),
+            |key| key == &expected[1].1.file,
         )
         .unwrap();
-    assert_eq!(rewrite.counts.reused_shards, 0);
-    let mut next = rewrite.directory;
-    assert_eq!(next.files.snapshot_columns(0).0, 2);
+    assert_eq!(next.files.len(), 2);
+    assert_eq!(next.files.encode(Some(&expected[0].1)).unwrap(), bytes);
+    assert_eq!(scan(&next), expected);
     assert_eq!(scan(&base), pinned);
     let mut objects = Objects::default();
     let shards = (0..next.shards.len())
@@ -269,12 +231,17 @@ async fn p2_rewrite_compacts_dead_file_numbers_and_recovers_live_rows() {
         })
         .collect();
     next.bind_shards(shards).unwrap();
+    let mut pages = next.index_pages(2, caps);
+    let snapshot = loop {
+        let page = pages.next_page().unwrap();
+        let object = objects.add(&page.name, ObjectKind::PkIndex, page.bytes);
+        if page.root {
+            break object;
+        }
+        pages.accept(page.digest, object).unwrap();
+    };
     let remote = persist::Remote {
-        snapshot: Some(objects.add(
-            "pk-index",
-            ObjectKind::PkIndex,
-            next.snapshot_bytes(2, caps).unwrap(),
-        )),
+        snapshot: Some(snapshot),
         snapshot_generation: 2,
         ..Default::default()
     };
@@ -951,4 +918,37 @@ async fn m9_carried_warm_shards_zero_redownload() {
         128
     );
     assert_eq!(*objects.reads.lock().unwrap(), vec![ObjectKind::PkIndex]);
+}
+
+#[tokio::test]
+async fn legacy_pk_snapshot_is_unsupported_before_local_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let mut objects = Objects::default();
+    let resources = ExactResources::new(ExactConfig::default()).unwrap();
+    let base = BbtreeDirectory::empty(
+        history(0),
+        Generation(2),
+        root.path().into(),
+        resources.clone(),
+    );
+    let mut bytes = base.snapshot_bytes(2, CAPS).unwrap();
+    let current = crate::format::exact::INDEX_FORMAT.as_bytes();
+    while let Some(pos) = bytes.windows(current.len()).position(|s| s == current) {
+        bytes[pos + current.len() - 1] = b'1';
+    }
+    let index = objects.add("pk-index", ObjectKind::PkIndex, bytes);
+    let remote = persist::Remote {
+        snapshot: Some(index),
+        snapshot_generation: 2,
+        ..Default::default()
+    };
+    let sentinel = root.path().join("untouched.bbtree");
+    std::fs::write(&sentinel, b"existing").unwrap();
+    assert!(matches!(
+        request(root.path(), remote, 2, resources)
+            .load(&objects)
+            .await,
+        Err(EngineError::Unsupported { .. })
+    ));
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"existing");
 }

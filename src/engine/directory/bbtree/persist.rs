@@ -3,64 +3,26 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{BinaryBuilder, BooleanBuilder, StringBuilder, UInt64Builder};
-use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt64Array};
+use arrow_array::{ArrayRef, RecordBatch};
+#[cfg(test)]
+use arrow_array::{BinaryArray, UInt64Array};
 #[cfg(test)]
 use arrow_array::{BooleanArray, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::shard::Shard;
-use super::value::Files;
 use crate::common::config::ArtifactCaps;
 use crate::common::identity::TableHistory;
 use crate::directory::{ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::format::page::{arrays, values};
 use crate::format::zonemap::codec;
 use crate::format::{FormatError, ObjectRef};
 
 /// Bound the active delta chain between snapshots, independent of snapshot size.
 pub(in crate::directory) const MAX_REPLAY_BYTES: u64 = 775_926_618;
 
-/// Estimate the next index from observed identities. Encoding checks actual sizes.
-#[derive(Clone, Copy)]
-pub(crate) struct IndexBudget {
-    pub caps: ArtifactCaps,
-    pub object_bytes: usize,
-    /// Upper bound on distinct Base files addressed by surviving PKs.
-    pub live_files: usize,
-}
-
-impl IndexBudget {
-    pub(super) fn needs_compaction(
-        self,
-        files: &Files,
-        shards: usize,
-        lower_bytes: usize,
-    ) -> Result<bool, EngineError> {
-        use crate::format::{IpcBounds, PageShape};
-
-        let count = files.len();
-        let dead = count.saturating_sub(self.live_files);
-        if dead == 0 {
-            return Ok(false);
-        }
-        let shape = PageShape {
-            rows: (count + shards) as u64,
-            key_bytes: files.max_cluster_min_bytes().max(lower_bytes) as u64,
-            object_bytes: self.object_bytes as u64,
-            file_keys: 0,
-            selection_items: 0,
-        };
-        let schema = snapshot_schema(HashMap::new());
-        let bound = IpcBounds::for_schema(&schema, shape).map_err(ipc_error)?;
-        // Spend the headroom on renumbering only for substantial reclamation.
-        // At the hard limit even a single retired ID can make the index fit.
-        let caps = self.caps;
-        Ok(!bound.fits(caps.encoded, caps.decoded)
-            || (dead >= count / 4 && !bound.fits(caps.encoded / 4 * 3, caps.decoded / 4 * 3)))
-    }
-}
+use super::page_index::Pages;
 
 /// Only object descriptors occur in the JSON manifest. Keys and locations are IPC.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -75,6 +37,8 @@ pub(crate) struct Remote {
     pub covered_delta: Option<Arc<ObjectRef>>,
     #[serde(skip)]
     pub shards: Vec<StoredShard>,
+    #[serde(skip)]
+    pub pages: Pages,
 }
 #[derive(Clone)]
 pub(crate) struct StoredShard {
@@ -82,12 +46,40 @@ pub(crate) struct StoredShard {
     pub object: Arc<ObjectRef>,
 }
 impl Remote {
-    pub(crate) fn references(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
+    // Keep prompt retirement for small shard replacements. The periodic
+    // namespace sweep discovers the rest, independent of manifest size.
+    pub(in crate::directory) fn replaced_shards<'a>(
+        &'a self,
+        next: &'a Self,
+    ) -> impl Iterator<Item = &'a Arc<ObjectRef>> {
+        let mut current = next.shards.iter().peekable();
+        self.shards
+            .iter()
+            .filter(move |old| {
+                while current
+                    .next_if(|s| s.local.lower < old.local.lower)
+                    .is_some()
+                {}
+                current.peek().is_none_or(|s| s.object != old.object)
+            })
+            .take(8)
+            .map(|s| &s.object)
+    }
+
+    // Direct edges in the bounded manifest.
+    pub(in crate::directory) fn roots(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
         self.snapshot
             .iter()
             .chain(&self.deltas)
             .chain(&self.covered_delta)
-            .chain(self.shards.iter().map(|shard| &shard.object))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn references(&self) -> impl Iterator<Item = Arc<ObjectRef>> + '_ {
+        self.roots()
+            .cloned()
+            .chain(self.pages.iter().map(|result| result.unwrap().1))
+            .chain(self.shards.iter().map(|shard| shard.object.clone()))
     }
 
     /// A snapshot already incorporates its covered delta.
@@ -103,11 +95,13 @@ impl Remote {
             .iter()
             .chain(&self.deltas)
             .chain(self.shards.iter().map(|shard| &shard.object))
-            .fold(0u64, |bytes, object| bytes.saturating_add(object.length()))
+            .fold(self.pages.bytes(), |bytes, object| {
+                bytes.saturating_add(object.length())
+            })
     }
 }
 
-fn metadata(
+pub(super) fn metadata(
     identity: &TableHistory,
     format: &str,
     generation: Generation,
@@ -249,56 +243,6 @@ pub(crate) fn delta_stream(
         Arc::new(row_ordinals.finish()),
     ];
     let batch = RecordBatch::try_new(delta_schema(metadata), columns).map_err(failure::corrupt)?;
-    codec::encode(&batch, caps).map_err(ipc_error)
-}
-
-pub(crate) use crate::format::exact::snapshot_schema;
-
-pub(super) fn snapshot_bytes(
-    identity: &TableHistory,
-    generation: Generation,
-    checkpoint: u64,
-    shards: &[StoredShard],
-    files: &Files,
-    caps: ArtifactCaps,
-) -> Result<Vec<u8>, EngineError> {
-    let schema = snapshot_schema(metadata(
-        identity,
-        "analytics-pk-index/1",
-        generation,
-        checkpoint,
-    ));
-    let (file_count, numbers, cluster_mins, file_ids) = files.snapshot_columns(shards.len());
-    let objects = shards
-        .iter()
-        .map(|shard| values::object(&shard.object))
-        .chain((0..file_count).map(|_| arrays::Cell::Null))
-        .collect::<Vec<_>>();
-    let columns: Vec<ArrayRef> = vec![
-        arrays::array(schema.field(0), &objects).map_err(failure::corrupt)?,
-        Arc::new(BinaryArray::from_iter(
-            shards
-                .iter()
-                .map(|shard| Some(shard.local.lower.as_slice()))
-                .chain((0..file_count).map(|_| None)),
-        )),
-        Arc::new(UInt64Array::from_iter(
-            shards
-                .iter()
-                .map(|shard| {
-                    Some(match shard.local.layout {
-                        super::shard::ShardLayout::Fixed16 => 1,
-                        super::shard::ShardLayout::Variable => 2,
-                        super::shard::ShardLayout::Inline15 => 3,
-                    })
-                })
-                .chain((0..file_count).map(|_| None)),
-        )),
-        numbers,
-        cluster_mins,
-        file_ids,
-    ];
-    let batch = RecordBatch::try_new(schema, columns).map_err(failure::corrupt)?;
     codec::encode(&batch, caps).map_err(ipc_error)
 }
 

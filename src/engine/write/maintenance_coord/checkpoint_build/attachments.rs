@@ -85,7 +85,10 @@ impl<S: DataObjects + 'static> Ready<S> {
             .directory
             .position(file.data().file_id())
             .ok_or_else(|| corrupt("retirement file"))?;
-        let current = snapshot.directory.shards[pos.shard]
+        let current = snapshot
+            .directory
+            .stored(pos.shard)
+            .map_err(format_error)?
             .shard
             .entry(&snapshot.layout, pos.row, usize::MAX)
             .map_err(format_error)?;

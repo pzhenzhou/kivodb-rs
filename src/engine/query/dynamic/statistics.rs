@@ -1,5 +1,4 @@
 //! Bind a typed SQL extraction to its file-local path statistics.
-use arrow_array::{Array, BinaryArray};
 use arrow_schema::{DataType, Field};
 use datafusion::common::ScalarValue;
 use datafusion::physical_expr::ScalarFunctionExpr;
@@ -7,7 +6,7 @@ use datafusion::physical_expr::expressions::{Column, Literal};
 use parquet_variant::VariantPathElement;
 
 use crate::common::schema::{LogicalType, TableDef};
-use crate::format::zonemap::{Snapshot, Statistic};
+use crate::format::zonemap::Statistic;
 use crate::storage::shredding::statistics::{self, Bounds};
 
 #[derive(PartialEq)]
@@ -62,12 +61,12 @@ impl Path {
         crate::domain::path::CanonicalPath::new(keys, 64).ok()
     }
 
-    pub(in crate::query) fn complete(&self, snapshot: &Snapshot, file: &str) -> bool {
-        bounds(snapshot, file, &self.key, self.kind).is_some()
+    pub(in crate::query) fn complete(&self, evidence: Option<&[u8]>) -> bool {
+        bounds(evidence, &self.key, self.kind).is_some()
     }
 
     /// A wider SQL integer can read a complete, narrower signed leaf.
-    pub(super) fn narrower_integer(&self, snapshot: &Snapshot, file: &str) -> Option<DataType> {
+    pub(super) fn narrower_integer(&self, evidence: Option<&[u8]>) -> Option<DataType> {
         let candidates: &[DataType] = match self.target {
             DataType::Int64 => &[DataType::Int32, DataType::Int16, DataType::Int8],
             DataType::Int32 => &[DataType::Int16, DataType::Int8],
@@ -75,7 +74,7 @@ impl Path {
         };
         candidates.iter().find_map(|ty| {
             let tag = statistics::physical_tag(ty)?;
-            bounds(snapshot, file, &self.key, tag).map(|_| ty.clone())
+            bounds(evidence, &self.key, tag).map(|_| ty.clone())
         })
     }
 
@@ -99,11 +98,10 @@ impl Path {
 
     pub(in crate::query) fn value(
         &self,
-        snapshot: &Snapshot,
-        file: &str,
+        evidence: Option<&[u8]>,
         statistic: Statistic,
     ) -> Option<ScalarValue> {
-        let bounds = bounds(snapshot, file, &self.key, self.kind)?;
+        let bounds = bounds(evidence, &self.key, self.kind)?;
         let bytes = match statistic {
             Statistic::Nulls => return Some(ScalarValue::UInt64(Some(bounds.nulls))),
             Statistic::Min => bounds.values?.0,
@@ -133,20 +131,6 @@ impl Path {
     }
 }
 
-pub(super) fn bounds<'a>(
-    snapshot: &'a Snapshot,
-    file: &str,
-    key: &[u8],
-    tag: u8,
-) -> Option<Bounds<'a>> {
-    let position = snapshot.directory.position(file)?;
-    let batch = snapshot.directory.shards.get(position.shard)?.shard.batch();
-    let array = batch
-        .column_by_name(statistics::COLUMN)?
-        .as_any()
-        .downcast_ref::<BinaryArray>()?;
-    if array.is_null(position.row) {
-        return None;
-    }
-    statistics::lookup(array.value(position.row), key, tag)
+pub(super) fn bounds<'a>(evidence: Option<&'a [u8]>, key: &[u8], tag: u8) -> Option<Bounds<'a>> {
+    statistics::lookup(evidence?, key, tag)
 }

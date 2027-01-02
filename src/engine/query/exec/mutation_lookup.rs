@@ -732,7 +732,10 @@ fn path_bound(
                         .ok_or_else(|| corrupt("Base location"))?;
                     let location = (pos.shard, pos.row);
                     if !matches!(&cached,Some((prev,_)) if *prev==location) {
-                        let proof = files.directory.shards[pos.shard]
+                        let proof = files
+                            .directory
+                            .stored(pos.shard)
+                            .map_err(corrupt)?
                             .shard
                             .path_proof(pos.row)
                             .map_err(corrupt)?;

@@ -760,13 +760,8 @@ pub(in crate::query) fn classify_for_file(
     }
     let physical = normalize_physical(typed_field.data_type());
     if supports_lossless_direct_cast(&physical, &spec.target_type)
-        && let Some(directory) = visibility
-            .directories
-            .as_ref()
-            .and_then(|dirs| dirs.files.as_ref())
         && let (Some(key), Some(tag)) = (&spec.stats_key, statistics::physical_tag(&physical))
-        && path_statistics::bounds(directory, visibility.file().data().file_id(), key, tag)
-            .is_some()
+        && path_statistics::bounds(visibility.dynamic.as_deref(), key, tag).is_some()
     {
         return ColumnExtraction::CompleteShredded { physical };
     }

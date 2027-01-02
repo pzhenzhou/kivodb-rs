@@ -408,8 +408,8 @@ impl Hits {
             .ok_or_else(|| corrupt("missing cut files"))?;
         let entry = files
             .directory
-            .shards
-            .get(pos.shard)
+            .stored(pos.shard)
+            .ok()
             .filter(|s| pos.row < s.shard.len())
             .ok_or_else(|| corrupt("cut file index"))?
             .shard

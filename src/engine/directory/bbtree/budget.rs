@@ -89,6 +89,11 @@ pub struct ExactResources {
 impl ExactResources {
     const TARGET_BYTES: u64 = 24 << 20;
 
+    #[cfg(test)]
+    pub(crate) fn available_disk(&self) -> u64 {
+        self.config.local_bytes - self.disk.used("exact local shards")
+    }
+
     pub(in crate::directory) fn replay_limit(&self) -> u64 {
         #[cfg(test)]
         if let Some(&limit) = self.replay_limit.get() {

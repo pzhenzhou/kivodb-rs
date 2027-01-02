@@ -79,7 +79,7 @@ fn live(view: &ReadView, store: &Memory, covered: bool) -> Vec<ObjectIdentity> {
             .any(|file| file.patches().packs().next().is_some())
     );
     let objects = store.objects.lock().unwrap();
-    assert!(snapshot.directory.shards.iter().any(|shard| {
+    assert!(snapshot.directory.test_shards().iter().any(|shard| {
         let key = ObjectKey::new(shard.object.key()).unwrap();
         objects[&key]
             .bytes
@@ -89,12 +89,12 @@ fn live(view: &ReadView, store: &Memory, covered: bool) -> Vec<ObjectIdentity> {
     }));
     remote
         .references()
-        .chain(
-            files.iter().flat_map(|file| {
-                std::iter::once(file.data().data()).chain(file.patches().objects())
-            }),
-        )
-        .map(|r| crate::format::references::identity(r).unwrap())
+        .chain(files.iter().flat_map(|file| {
+            std::iter::once(file.data().data())
+                .chain(file.patches().objects())
+                .cloned()
+        }))
+        .map(|r| crate::format::references::identity(&r).unwrap())
         .collect()
 }
 

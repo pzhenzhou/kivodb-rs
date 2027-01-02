@@ -24,7 +24,7 @@ pub(crate) fn role(key: &str) -> Result<ObjectKind, EngineError> {
         .ok_or_else(|| failure::corrupt("graph artifact name"))?;
     let kind = if name == "manifest.json" {
         ObjectKind::Manifest
-    } else if name == "pk-index" {
+    } else if name == "pk-index" || name.starts_with("pk-index-") {
         ObjectKind::PkIndex
     } else if name.starts_with("pk-delta-") {
         ObjectKind::PkDelta

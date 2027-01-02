@@ -180,7 +180,7 @@ async fn pk_generations_unknown_and_empty_rewrite_preserve_objects() {
     let mut reader = FileReader::try_new(Cursor::new(bytes.as_slice()), None).unwrap();
     assert_eq!(
         reader.schema().metadata()["kivodb.format"],
-        "analytics-pk-index/1"
+        "analytics-pk-index/2"
     );
     assert_eq!(reader.next().unwrap().unwrap().num_rows(), 2);
     drop(reader);
@@ -261,7 +261,7 @@ async fn pk_generations_unknown_and_empty_rewrite_preserve_objects() {
 async fn pk_disk_exhaustion_keeps_confirmed_view_and_checkpoint() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
-    config.exact.local_bytes = 1;
+    config.exact.local_bytes = 1 << 20;
     let (service, table, objects, _) = fixtures::setup(&config).await;
     let first = table.put(tests::batch(vec![1])).await.unwrap();
     table.await_indexed(first.commit_point()).await.unwrap();
@@ -270,6 +270,13 @@ async fn pk_disk_exhaustion_keeps_confirmed_view_and_checkpoint() {
     table.discard_local_checkpoint().await.unwrap();
     let generation = table.read_view().unwrap().directories().unwrap().generation;
     let attempts = objects.attempts.lock().unwrap().len();
+    // The first publication now also owns a local visibility projection.
+    // Leave one byte for the rewrite after that generation is installed.
+    let free = service.exact_resources.available_disk();
+    let _occupied = service
+        .exact_resources
+        .coverage_file(directory.path(), free - 1)
+        .unwrap();
     table.request_exact_rewrite(table.identity()).unwrap();
     tests::until(|| table.checkpoint_sample().failure.is_some()).await;
     assert!(matches!(

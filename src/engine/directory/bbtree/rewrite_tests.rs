@@ -360,7 +360,6 @@ fn physical_boundaries_and_entry_ceiling() {
                 &[],
                 tmp.path(),
                 &res,
-                None,
                 || Ok(std::iter::once(Ok((k.as_bytes(), [0; 32])))),
                 |_| Ok(()),
             );
@@ -532,7 +531,7 @@ fn shard_keys_and_scan_bounds_follow_byte_order() {
         for (probe, hit) in probes.iter().zip(hits) {
             let expected = keys.binary_search(probe).ok();
             assert_eq!(
-                hit.map(|v| u64::from_le_bytes(v[20..28].try_into().unwrap()) as usize),
+                hit.map(|v| u64::from_le_bytes(v[24..32].try_into().unwrap()) as usize),
                 expected
             );
         }

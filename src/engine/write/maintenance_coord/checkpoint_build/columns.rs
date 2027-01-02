@@ -89,7 +89,10 @@ pub(super) struct Replacement {
 #[cfg(test)]
 pub(super) fn ordinal_fixture(view: &ReadView) -> Changes {
     let files = view.directories().unwrap().files.as_ref().unwrap();
-    let entry = files.directory.shards[0]
+    let entry = files
+        .directory
+        .stored(0)
+        .unwrap()
         .shard
         .entry(&files.layout, 0, usize::MAX)
         .unwrap();
@@ -228,7 +231,10 @@ pub(super) async fn prepare<S: DataObjects>(
             .directory
             .position(id)
             .ok_or_else(|| corrupt("assignment file absent"))?;
-        let entry = files.directory.shards[pos.shard]
+        let entry = files
+            .directory
+            .stored(pos.shard)
+            .map_err(format_error)?
             .shard
             .entry(&files.layout, pos.row, usize::MAX)
             .map_err(format_error)?;
@@ -858,7 +864,10 @@ impl<S: DataObjects> Ready<S> {
             .directory
             .position(key.file_id())
             .ok_or_else(|| corrupt("sparse file"))?;
-        let mut entry = dirs.directory.shards[pos.shard]
+        let mut entry = dirs
+            .directory
+            .stored(pos.shard)
+            .map_err(format_error)?
             .shard
             .entry(&dirs.layout, pos.row, usize::MAX)
             .map_err(format_error)?;
@@ -1030,7 +1039,10 @@ impl<S: DataObjects> Ready<S> {
                 .directory
                 .position(id)
                 .ok_or_else(|| corrupt("override head file"))?;
-            let mut entry = files.directory.shards[pos.shard]
+            let mut entry = files
+                .directory
+                .stored(pos.shard)
+                .map_err(format_error)?
                 .shard
                 .entry(&files.layout, pos.row, usize::MAX)
                 .map_err(format_error)?;

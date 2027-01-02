@@ -155,13 +155,6 @@ impl Paths {
             if matches!(typed.data_type(), DataType::Struct(_)) {
                 return false;
             }
-            let Some(directory) = visibility
-                .directories
-                .as_ref()
-                .and_then(|dirs| dirs.files.as_ref())
-            else {
-                return false;
-            };
             let physical = match typed.data_type() {
                 DataType::Utf8View => &DataType::Utf8,
                 DataType::BinaryView => &DataType::Binary,
@@ -173,9 +166,7 @@ impl Paths {
             let Some(key) = statistics::key(names.iter().map(String::as_str)) else {
                 return false;
             };
-            if super::statistics::bounds(directory, visibility.file().data().file_id(), &key, tag)
-                .is_none()
-            {
+            if super::statistics::bounds(visibility.dynamic.as_deref(), &key, tag).is_none() {
                 return false;
             }
         }

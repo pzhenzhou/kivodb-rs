@@ -595,7 +595,7 @@ pub(crate) async fn fetch_fault(
         let mut view = (**snapshot.view()).clone();
         let mut directories = (**view.directories().unwrap()).clone();
         let files = directories.files.as_ref().unwrap();
-        let mut roots = files.roots.clone();
+        let mut roots = files.test_roots();
         for data in files.files().unwrap() {
             let (table, history, file, rows) = data.deleted().domain();
             roots.insert(
@@ -619,7 +619,7 @@ pub(crate) async fn fetch_fault(
             directory: zonemap::Directory::new(
                 files
                     .directory
-                    .shards
+                    .test_shards()
                     .iter()
                     .map(|stored| zonemap::StoredShard {
                         object: stored.object.clone(),

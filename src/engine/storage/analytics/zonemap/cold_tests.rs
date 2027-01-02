@@ -228,7 +228,10 @@ impl Store {
 }
 #[tokio::test(start_paused = true)]
 async fn cold_paged_file_metadata_has_bounded_waves() {
-    for count in [100, 10000] {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = crate::directory::bbtree::ExactResources::new(Default::default()).unwrap();
+    let mut prior = None;
+    for count in [100, 10000, 16384, 32768] {
         let store = Arc::new(Store::default());
         let layout = layout();
         let entries = (0..count)
@@ -252,7 +255,7 @@ async fn cold_paged_file_metadata_has_bounded_waves() {
             .publish(
                 DirectoryKind::Files,
                 directory
-                    .shards
+                    .test_shards()
                     .iter()
                     .map(|s| Mutation {
                         key: s.shard.key(0).unwrap().directory_key(),
@@ -278,7 +281,7 @@ async fn cold_paged_file_metadata_has_bounded_waves() {
             trees.encode_index(&layout, &deletions, caps()).unwrap(),
         );
         let expected = directory
-            .shards
+            .test_shards()
             .iter()
             .map(|shard| shard.object.length())
             .sum::<u64>()
@@ -293,7 +296,7 @@ async fn cold_paged_file_metadata_has_bounded_waves() {
                 pages: store.as_ref(),
                 generation: 1,
                 schema: [2; 32],
-                project: None,
+                project: Some(&|| resources.projection_writer(dir.path())),
                 index,
                 deletions,
                 layout,
@@ -306,6 +309,12 @@ async fn cold_paged_file_metadata_has_bounded_waves() {
         .await
         .unwrap();
         assert_eq!(loaded.directory.len(), count as usize);
+        assert_eq!(loaded.directory.resident_shards(), 0);
+        let retained = loaded.directory.lookup_bytes();
+        eprintln!("files={count} retained_lookup_bytes={retained}");
+        if count >= 16384 {
+            assert_eq!(*prior.get_or_insert(retained), retained);
+        }
         assert_eq!(metrics.dependency_layers, 3);
         assert_eq!(metrics.gets, 2 + shard_count);
         assert_eq!(metrics.bytes, expected);
@@ -338,8 +347,7 @@ async fn sparse_generation_crosses_flat_directory_limits_and_traces_every_pack()
     assert_eq!(gc.encoded, 4 << 20);
     let dir = tempfile::tempdir().unwrap();
     let resources = crate::directory::bbtree::ExactResources::new(config.exact.clone()).unwrap();
-    let work = Arc::new(tokio::sync::Semaphore::new(2));
-    let project = |bytes, lease| resources.project(dir.path(), &work, bytes, lease);
+    let project = || resources.projection_writer(dir.path());
     let store = Arc::new(Store::default());
     let layout = layout();
     let mut shards = Vec::new();
@@ -436,7 +444,29 @@ async fn sparse_generation_crosses_flat_directory_limits_and_traces_every_pack()
         let empty = u64::from(count > 1) + u64::from(generation == 4);
         assert_eq!(counts.nonempty_files, FILES - empty);
         assert_eq!(counts.deleted_rows, count + 9 * empty);
-        assert_eq!(loaded.roots.len() as u64, count);
+        assert!(loaded.roots.is_empty());
+        assert_eq!(loaded.directory.resident_shards(), 0);
+        assert_eq!(loaded.directory.shard_count(), shards.len());
+        assert!(loaded.directory.lookup_bytes() < 1 << 20);
+        eprintln!(
+            "files={FILES} overrides={count} shards={} retained_lookup_bytes={}",
+            loaded.directory.shard_count(),
+            loaded.directory.lookup_bytes()
+        );
+        let before = store.reads.lock().unwrap().len();
+        assert!(!loaded.has_uncovered_files().unwrap());
+        for i in [0, FILES / 2, FILES - 1] {
+            let key =
+                crate::format::page::FileKey::new(i.to_be_bytes().to_vec(), i.to_string()).unwrap();
+            let state = loaded.file(&key).unwrap().unwrap();
+            assert_eq!(state.data().row_count(), 10);
+            assert_eq!(loaded.domain_root(&key).unwrap(), *state.deleted());
+            assert_eq!(
+                loaded.directory.recovery_ordinal(&key, 9).unwrap(),
+                i * 10 + 9
+            );
+        }
+        assert_eq!(store.reads.lock().unwrap().len(), before);
         assert_eq!(
             loaded.root("0", 10).unwrap().cardinality(),
             if generation == 4 {

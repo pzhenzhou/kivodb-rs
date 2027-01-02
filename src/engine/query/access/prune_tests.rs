@@ -562,7 +562,11 @@ async fn strict_dynamic_mask_tracks_visible_patches() {
             let (_, columns) =
                 super::rewrite(Arc::new(expr), view.schema(), &schema, None).unwrap();
             let path = columns.dynamic.values().next().unwrap();
-            assert!(files.iter().all(|file| path.complete(zonemap, file.id)));
+            assert!(
+                files
+                    .iter()
+                    .all(|file| path.complete(zonemap.directory.dynamic(file.id).as_deref()))
+            );
             let mut keep = [false; 2];
             let updates = view.roots().updates();
             let containers = updates.base_files().collect();
@@ -621,13 +625,10 @@ async fn strict_dynamic_mask_tracks_visible_patches() {
     cfg.compaction.enabled = false;
     cfg.analytics_write.shred_max_fields = 4;
     cfg.analytics_write.shred_min_percent = 1;
-    let db = crate::database::Database::initialize(
-        Arc::new(Memory::default()),
-        cfg.clone(),
-        "db".into(),
-    )
-    .await
-    .unwrap();
+    let objects = Arc::new(Memory::default());
+    let db = crate::database::Database::initialize(objects.clone(), cfg.clone(), "db".into())
+        .await
+        .unwrap();
     let spec:TableSpec=serde_json::from_value(serde_json::json!({"name":"docs","columns":{"id":{"type":"int64"},"rank":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk"})).unwrap();
     let id = db
         .catalog()
@@ -705,6 +706,7 @@ async fn strict_dynamic_mask_tracks_visible_patches() {
     publish().await;
     assert_eq!(masks(&capture(Visibility::Indexed).await), [0; 4]);
     w.hold_index_builds();
+    objects.reads.lock().unwrap().clear();
     let point = change(0, "rank").await.commit_point();
     assert!(
         w.capture(Visibility::RealTime)
@@ -715,10 +717,19 @@ async fn strict_dynamic_mask_tracks_visible_patches() {
     let pending = capture(Visibility::RealTime).await;
     assert!(pending.view().indexed_csn() > pending.view().checkpoint_csn());
     let a = masks(&pending);
+    assert!(
+        objects.reads.lock().unwrap().is_empty(),
+        "UpdatePaths, RealTime resolution and Dynamic bounds must use local metadata"
+    );
     let x = sql(&w).await;
+    objects.reads.lock().unwrap().clear();
     w.release_index_builds();
     w.await_indexed(point).await.unwrap();
     let b = masks(&capture(Visibility::Indexed).await);
+    assert!(
+        objects.reads.lock().unwrap().is_empty(),
+        "indexing and Indexed Dynamic bounds must use local metadata"
+    );
     let y = sql(&w).await;
     publish().await;
     let c = masks(&capture(Visibility::Indexed).await);

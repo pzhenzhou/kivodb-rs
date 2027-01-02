@@ -542,13 +542,13 @@ mod routing_tests {
         use crate::index::exact_tests::MemoryExact;
         let mut snap = snapshot.clone();
         let files = snap.files.as_ref().unwrap();
-        let (id, _) = files
-            .roots
+        let roots = files.test_roots();
+        let (id, _) = roots
             .iter()
             .find(|(_, r)| matches!(r.mode(), SelectionMode::Flat(_)))
             .unwrap();
         let pos = files.directory.position(id).unwrap();
-        let stored = &files.directory.shards[pos.shard];
+        let stored = &files.directory.stored(pos.shard).unwrap();
         let mut entry = stored
             .shard
             .entry(&files.layout, pos.row, usize::MAX)
@@ -593,7 +593,7 @@ mod routing_tests {
             deletions: files.deletions.clone(),
             directory: zonemap::Directory::new(vec![shard]).unwrap(),
             layout: files.layout.clone(),
-            roots: files.roots.clone(),
+            roots: files.test_roots(),
             retention: files.retention.clone(),
         }));
         let key = crate::index::EncodedKey::from_record(&vec![1; max]).unwrap();

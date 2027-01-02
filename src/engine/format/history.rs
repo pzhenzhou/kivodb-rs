@@ -170,7 +170,7 @@ impl HistoryFormat {
         };
         let envelope = Envelope {
             format: "kivodb.analytics-control".into(),
-            version: "2".into(),
+            version: "3".into(),
             kind: "history_format".into(),
             table_id: table.identity().table_id.clone(),
             history: table.identity().history_id.clone(),
@@ -233,7 +233,7 @@ impl HistoryFormat {
         let probe: Probe =
             decode_json(bytes, &limits).map_err(|_| FormatError::Corruption("history envelope"))?;
         if probe.format != "kivodb.analytics-control"
-            || probe.version != "2"
+            || probe.version != "3"
             || probe.kind != "history_format"
         {
             return Err(FormatError::Unsupported("history control format"));
@@ -475,7 +475,7 @@ mod tests {
             .is_err()
         );
         let mut changed = value;
-        changed["version"] = "1".into();
+        changed["version"] = "2".into();
         changed["payload"] = "not a supported payload".into();
         assert!(matches!(
             HistoryFormat::decode(
@@ -523,8 +523,8 @@ mod tests {
         ));
         let text = String::from_utf8(bytes.clone()).unwrap();
         let duplicate = text.replacen(
-            "\"version\":\"2\"",
-            "\"version\":\"2\",\"version\":\"2\"",
+            "\"version\":\"3\"",
+            "\"version\":\"3\",\"version\":\"3\"",
             1,
         );
         assert!(HistoryFormat::decode(duplicate.as_bytes(), &table, format.limits()).is_err());

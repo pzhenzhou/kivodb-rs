@@ -91,13 +91,13 @@ impl Shard {
         (layout, shard)
     }
 }
-fn freeze(changes: Vec<Change>, sequence: usize) -> Directory {
+fn freeze(previous: &Directory, changes: Vec<Change>, sequence: usize) -> Directory {
     Directory::new(
         changes
             .into_iter()
             .enumerate()
             .map(|(index, change)| match change {
-                Change::Reuse(shard) => shard,
+                Change::Reuse(index) => previous.stored(index).unwrap(),
                 Change::Build(shard) => stored(shard, sequence + index),
             })
             .collect(),
@@ -156,10 +156,15 @@ fn shard_reuse_splits_merges_and_ranges_match_ordered_model() {
     let inputs = (0..100)
         .map(|id| entry(id, id * 10, id * 10 + if id % 7 == 0 { 500 } else { 5 }))
         .collect::<Vec<_>>();
-    let directory = freeze(empty.update(&layout, inputs, &[], 16, 64).unwrap(), 0);
+    let directory = freeze(
+        &empty,
+        empty.update(&layout, inputs, &[], 16, 64).unwrap(),
+        0,
+    );
     assert_eq!(directory.len(), 100);
     let before = directory
         .shards
+        .resident
         .iter()
         .map(|shard| shard.object.clone())
         .collect::<Vec<_>>();
@@ -175,16 +180,17 @@ fn shard_reuse_splits_merges_and_ranges_match_ordered_model() {
             .count(),
         1
     );
-    let next = freeze(changes, 1000);
+    let next = freeze(&directory, changes, 1000);
     assert_eq!(
         next.shards
+            .resident
             .iter()
             .filter(|shard| before.contains(&shard.object))
             .count(),
         before.len() - 1
     );
     assert!(
-        directory.shards[directory.position("50").unwrap().shard]
+        directory.shards.resident[directory.position("50").unwrap().shard]
             .shard
             .entry(&layout, directory.position("50").unwrap().row, 64)
             .unwrap()
@@ -192,6 +198,7 @@ fn shard_reuse_splits_merges_and_ranges_match_ordered_model() {
     );
     let removed = (30..60).map(|id| id.to_string()).collect::<Vec<_>>();
     let final_directory = freeze(
+        &next,
         next.update(&layout, vec![], &removed, 16, 64).unwrap(),
         2000,
     );
@@ -217,7 +224,7 @@ fn shard_reuse_splits_merges_and_ranges_match_ordered_model() {
             .unwrap()
             .iter()
             .map(|position| {
-                final_directory.shards[position.shard]
+                final_directory.shards.resident[position.shard]
                     .shard
                     .ids()
                     .unwrap()
@@ -382,6 +389,7 @@ fn single_file_selection_round_trip_rejects_wrong_domain_and_preserves_shards() 
     assert!(selection::decode(bytes.into(), &object, &wrong, page_caps, caps()).is_err());
     let layout = layout();
     let directory = freeze(
+        &Directory::default(),
         vec![Change::Build(
             Shard::build(&layout, &[entry(1, 0, 10)]).unwrap(),
         )],
@@ -393,8 +401,11 @@ fn single_file_selection_round_trip_rejects_wrong_domain_and_preserves_shards() 
         .filter(|change| matches!(change, Change::Build(_)))
         .count();
     assert_eq!(shard_uploads, 0);
-    let next = freeze(changes, 10);
-    assert_eq!(next.shards[0].object, directory.shards[0].object);
+    let next = freeze(&directory, changes, 10);
+    assert_eq!(
+        next.shards.resident[0].object,
+        directory.shards.resident[0].object
+    );
     let root = Arc::new(
         SelectionRoot::new(
             "t".into(),
@@ -812,7 +823,7 @@ fn directory_transition_checks_unique_ownership_and_rebases_ordinals() {
         )
     };
     let old = Directory::new(vec![one(1), one(3)]).unwrap();
-    let last = &old.shards[1];
+    let last = &old.shards.resident[1];
     let keep = || StoredShard {
         shard: last.shard.clone(),
         object: last.object.clone(),

@@ -1,9 +1,10 @@
 //! Local routing for synchronous readers. Row positions and object ownership
 //! survive shard splits elsewhere in the directory. Only the shard rank and
 //! physical prefix are generation-relative.
+use super::projection::number;
 use super::*;
+use crate::format::FileSummary;
 use crate::format::page::FileKey;
-use crate::format::{FileSummary, SubtreeSummary};
 
 #[derive(Clone, Default)]
 pub(super) struct Routing {
@@ -89,6 +90,7 @@ impl Directory {
         Self::assemble(shards, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn transition(&self, shards: Vec<StoredShard>) -> Result<Self, FormatError> {
         Self::assemble(shards, Some(self))
     }
@@ -98,7 +100,10 @@ impl Directory {
             routing: old.map(|d| d.routing.clone()).unwrap_or_default(),
             overrides: old.map(|d| d.overrides).unwrap_or_default(),
             routes: HashMap::with_capacity(shards.len()),
-            shards: Vec::with_capacity(shards.len()),
+            shards: Shards {
+                resident: Vec::with_capacity(shards.len()),
+                projected: None,
+            },
             ..Self::default()
         };
         if let Some(old) = old {
@@ -106,7 +111,7 @@ impl Directory {
                 .iter()
                 .map(|s| s.object.key())
                 .collect::<HashSet<_>>();
-            for shard in &old.shards {
+            for shard in &old.shards.resident {
                 if !retained.contains(shard.object.key()) {
                     directory.routing.update(shard, false)?;
                 }
@@ -127,7 +132,7 @@ impl Directory {
         let shard = &stored.shard;
         let key = stored.object.key();
         let stats = if let Some((old, route)) = old.and_then(|d| Some((d, d.routes.get(key)?))) {
-            let prior = &old.shards[route.index];
+            let prior = &old.shards.resident[route.index];
             if prior.object != stored.object || !Arc::ptr_eq(&prior.shard, shard) {
                 return Err(bad());
             }
@@ -154,7 +159,7 @@ impl Directory {
             let max = self.maxima.entry(id).or_default();
             *max = (*max).max(value);
         }
-        if let Some(prev) = self.shards.last()
+        if let Some(prev) = self.shards.resident.last()
             && prev.shard.key(prev.shard.len() - 1)? >= shard.key(0)?
         {
             return Err(bad());
@@ -181,16 +186,16 @@ impl Directory {
             return Err(bad());
         }
         self.physical_rows = self.stats.rows;
-        self.shards.push(stored);
+        self.shards.resident.push(stored);
         Ok(summary)
     }
 
     pub fn len(&self) -> usize {
-        self.routing.rows.len()
+        self.stats.files as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.routing.rows.is_empty()
+        self.stats.files == 0
     }
 
     pub fn lookup_bytes(&self) -> usize {
@@ -203,11 +208,10 @@ impl Directory {
             + self.route_bytes
     }
 
-    pub(crate) fn uncovered_key(&self, file: &str) -> Option<&FileKey> {
-        self.routing.uncovered.get(file)
-    }
-
     fn locate(&self, file: &str) -> Option<(FilePosition, u64)> {
+        if let Some(p) = &self.shards.projected {
+            return p.locate(file);
+        }
         let slot = self.routing.rows.get(file)?;
         let route = self.routes.get(slot.shard.as_ref())?;
         Some((
@@ -228,66 +232,24 @@ impl Directory {
         file: &FileKey,
         ordinal: u64,
     ) -> Result<u64, FormatError> {
+        if let Some(index) = &self.shards.projected {
+            let record = index.record(file.file_id()).ok_or_else(bad)?;
+            if &index.data[number(record, 5) as usize..number(record, 6) as usize]
+                != file.cluster_min()
+                || ordinal >= number(record, 3)
+            {
+                return Err(bad());
+            }
+            return number(record, 2).checked_add(ordinal).ok_or_else(bad);
+        }
         let (position, offset) = self.locate(file.file_id()).ok_or_else(bad)?;
-        let shard = &self.shards[position.shard].shard;
+        let shard = &self.stored(position.shard)?.shard;
         if shard.lower()?.value(position.row) != file.cluster_min()
             || ordinal >= shard.row_count(position.row)?
         {
             return Err(bad());
         }
         offset.checked_add(ordinal).ok_or_else(bad)
-    }
-}
-
-/// Reconcile the checked change set with the authenticated sparse tree.
-/// Keep resident byte accounting incremental as well.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Overrides {
-    summary: FileSummary,
-    pub bytes: u64,
-}
-impl Overrides {
-    fn cost(root: &SelectionRoot) -> u64 {
-        let (table, history, id, _) = root.domain();
-        let extra = match root.mode() {
-            SelectionMode::Flat(o) => o.key().len() + o.version().len() + 128,
-            _ => 0,
-        };
-        (384 + table.len() + history.len() + id.len() * 2 + extra) as u64
-    }
-
-    pub(crate) fn change(
-        &mut self,
-        prior: Option<&SelectionRoot>,
-        next: Option<&SelectionRoot>,
-    ) -> Result<(), FormatError> {
-        let s = &mut self.summary;
-        if let Some(root) = prior {
-            let rows = root.domain().3;
-            s.files = s.files.checked_sub(1).ok_or_else(bad)?;
-            s.rows = s.rows.checked_sub(rows).ok_or_else(bad)?;
-            s.deleted = s.deleted.checked_sub(root.cardinality()).ok_or_else(bad)?;
-            s.empty = s
-                .empty
-                .checked_sub(u64::from(root.cardinality() == rows))
-                .ok_or_else(bad)?;
-            self.bytes = self.bytes.checked_sub(Self::cost(root)).ok_or_else(bad)?;
-        }
-        if let Some(root) = next {
-            let rows = root.domain().3;
-            if root.cardinality() == 0 {
-                return Err(bad());
-            }
-            *s = s.append(FileSummary {
-                files: 1,
-                rows,
-                deleted: root.cardinality(),
-                empty: u64::from(rows == root.cardinality()),
-                ..Default::default()
-            })?;
-            self.bytes = self.bytes.checked_add(Self::cost(root)).ok_or_else(bad)?;
-        }
-        Ok(())
     }
 }
 
@@ -300,7 +262,7 @@ impl Directory {
     ) -> Result<(), FormatError> {
         let meta = layout.shard.metadata();
         let pos = self.position(key.file_id()).ok_or_else(bad)?;
-        let shard = &self.shards[pos.shard].shard;
+        let shard = &self.stored(pos.shard)?.shard;
         if key != &shard.key(pos.row)?
             || root.domain()
                 != (
@@ -315,22 +277,22 @@ impl Directory {
         Ok(())
     }
 
-    pub(crate) fn verify(&self, overrides: usize) -> Result<(), FormatError> {
-        let removed = self.overrides.summary;
-        if removed.files != overrides as u64 {
-            return Err(bad());
+    pub(crate) fn dynamic(&self, id: &str) -> Option<Bytes> {
+        if let Some(p) = &self.shards.projected {
+            let row = p.record(id)?;
+            let data = p
+                .data
+                .slice(number(row, 6) as usize..number(row, 7) as usize);
+            return (!data.is_empty()).then_some(data);
         }
-        for (expected, tree) in [
-            (self.stats, &self.trees.files),
-            (removed, &self.trees.deletions),
-        ] {
-            match tree {
-                Some(page) if page.summary() == &SubtreeSummary::Files(expected) => {}
-                None if expected == FileSummary::default() => {}
-                _ => return Err(FormatError::Corruption("directory aggregate counts")),
-            }
-        }
-        self.trees.counts()?;
-        Ok(())
+        let pos = self.position(id)?;
+        let a = self.shards.resident[pos.shard]
+            .shard
+            .batch()
+            .column_by_name("dynamic_paths")?
+            .as_any()
+            .downcast_ref::<BinaryArray>()?;
+        a.is_valid(pos.row)
+            .then(|| Bytes::copy_from_slice(a.value(pos.row)))
     }
 }

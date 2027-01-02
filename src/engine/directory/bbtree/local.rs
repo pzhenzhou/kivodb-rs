@@ -71,6 +71,20 @@ pub(crate) struct Installation {
 }
 
 impl BbtreeDirectory {
+    pub(in crate::directory) fn freeze_dictionary(
+        &mut self,
+        base: &Self,
+        previous: Option<&crate::format::zonemap::Snapshot>,
+    ) -> Result<(), EngineError> {
+        self.files.freeze(
+            || self.resources.projection_writer(&self.directory),
+            base.files.len(),
+            |key| {
+                previous.is_none_or(|snapshot| snapshot.directory.position(key.file_id()).is_some())
+            },
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn install_local(&self) -> Result<(), EngineError> {
         self.stage_local()?.install()
@@ -139,7 +153,7 @@ impl BbtreeDirectory {
             routes
         };
         let marker = serde_json::to_vec(&Marker {
-            version: 2,
+            version: 3,
             identity: self.identity.clone(),
             generation: self.generation.0,
             routes,
@@ -229,7 +243,7 @@ impl Installed {
                     || serde_json::from_slice::<Header>(&bytes)
                         .map_err(failure::corrupt)?
                         .version
-                        != Some(2)
+                        != Some(3)
                 {
                     return Err(unsupported);
                 }
@@ -305,59 +319,23 @@ pub(crate) struct Scratch {
     _owner: local_files::OwnedFile,
 }
 
-/// The last Arrow buffer releases the private local file and its disk charge.
-struct Projection {
-    mapping: memmap2::Mmap,
-    _owner: local_files::OwnedFile,
-}
-impl AsRef<[u8]> for Projection {
-    fn as_ref(&self) -> &[u8] {
-        &self.mapping
-    }
-}
-
 impl super::ExactResources {
-    pub(crate) fn project(
-        self: &Arc<Self>,
-        directory: &Path,
-        work: &Arc<tokio::sync::Semaphore>,
-        bytes: bytes::Bytes,
-        lease: crate::resources::Retained,
-    ) -> futures_util::future::BoxFuture<'static, Result<bytes::Bytes, EngineError>> {
-        let resources = self.clone();
-        let directory = directory.to_owned();
-        let work = work.clone();
-        Box::pin(async move {
-            let permit = work
-                .acquire_owned()
-                .await
-                .map_err(|_| EngineError::Cancelled)?;
-            tokio::task::spawn_blocking(move || {
-                let _keep = (permit, lease);
-                fs::create_dir_all(&directory).map_err(io)?;
-                let mut scratch = resources.coverage_file(&directory, bytes.len() as u64)?;
-                scratch.file.write_all(&bytes).map_err(io)?;
-                // SAFETY: create_new gives this projection a unique private file.
-                // No writes or truncation follow. Drop the only file handle before
-                // exposing the read-only map. The owner only unlinks on retirement.
-                let mapping = unsafe { memmap2::Mmap::map(&scratch.file) }.map_err(io)?;
-                drop(scratch.file);
-                if mapping[..] != bytes[..] {
-                    return Err(failure::corrupt("local metadata copy"));
-                }
-                Ok(bytes::Bytes::from_owner(Projection {
-                    mapping,
-                    _owner: scratch._owner,
-                }))
-            })
-            .await
-            .map_err(failure::corrupt)?
-        })
-    }
-
     fn restore_routes(&self, path: &Path, bytes: u64) -> Result<(), EngineError> {
         drop(self.local_files.restore(path, bytes, &[])?);
         Ok(())
+    }
+
+    pub(crate) fn projection_writer(
+        &self,
+        directory: &Path,
+    ) -> Result<crate::resources::projection::Writer, EngineError> {
+        fs::create_dir_all(directory).map_err(io)?;
+        let scratch = self.coverage_file(directory, 1)?;
+        Ok(crate::resources::projection::Writer::new(
+            scratch.file,
+            scratch._owner.projection_lease()?,
+            crate::resources::Retained::new(scratch._owner),
+        ))
     }
 
     pub(crate) fn coverage_file(
@@ -435,7 +413,7 @@ mod tests {
         routes.digest = hash.finalize().into();
         assert!(legacy > 16 << 20);
         let marker = Marker {
-            version: 2,
+            version: 3,
             identity: identity.clone(),
             generation: 1,
             routes,
@@ -456,20 +434,13 @@ mod tests {
         assert_eq!(installed.path(directory, &object(count)).unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn metadata_projection_lives_through_the_last_buffer_slice() {
+    #[test]
+    fn metadata_projection_lives_through_the_last_buffer_slice() {
         let root = tempfile::tempdir().unwrap();
         let resources = ExactResources::new(Default::default()).unwrap();
-        let data = bytes::Bytes::from_static(b"metadata");
-        let mapped = resources
-            .project(
-                root.path(),
-                &Arc::new(tokio::sync::Semaphore::new(1)),
-                data,
-                crate::resources::Retained::new(()),
-            )
-            .await
-            .unwrap();
+        let mut writer = resources.projection_writer(root.path()).unwrap();
+        writer.push(b"metadata").unwrap();
+        let mapped = writer.seal(|_| Ok(())).unwrap();
         let tail = mapped.slice(4..);
         drop(mapped);
         assert_eq!(tail.as_ref(), b"data");
@@ -481,7 +452,7 @@ mod tests {
     #[test]
     fn unsupported_local_marker_preserves_existing_files() {
         let root = tempfile::tempdir().unwrap();
-        let old = br#"{"identity":{},"generation":2,"shards":[]}"#;
+        let old = br#"{"version":2,"identity":{},"generation":2,"shards":[]}"#;
         fs::write(root.path().join(INSTALLED), old).unwrap();
         let shard = root.path().join("existing.bbtree");
         fs::write(&shard, [1, 2]).unwrap();

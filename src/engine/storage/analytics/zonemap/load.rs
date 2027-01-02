@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, try_join_all};
+use futures_util::future::try_join_all;
 use tokio::time::Instant;
 
 use super::{Directory, DirectoryCursor, Layout, Roots, Shard, Snapshot, StoredShard};
@@ -30,12 +30,12 @@ pub struct LoadMetrics {
 }
 
 type Projection<'a> =
-    dyn Fn(Bytes, Retained) -> BoxFuture<'static, Result<Bytes, EngineError>> + Send + Sync + 'a;
+    dyn Fn() -> Result<crate::resources::projection::Writer, EngineError> + Send + Sync + 'a;
 pub struct LoadRequest<'a> {
     pub pages: &'a dyn PageSource,
     pub generation: u64,
     pub schema: [u8; 32],
-    pub project: Option<&'a Projection<'a>>,
+    pub(crate) project: Option<&'a Projection<'a>>,
     pub index: Arc<ObjectRef>,
     pub deletions: Arc<ObjectRef>,
     pub layout: Layout,
@@ -59,8 +59,7 @@ async fn read_wave(
     caps: ArtifactCaps,
     scratch: &impl Fn(u64) -> Result<Retained, EngineError>,
     metrics: &mut LoadMetrics,
-    project: Option<&Projection<'_>>,
-) -> Result<Vec<(RecordBatch, Retained)>, EngineError> {
+) -> Result<Vec<(RecordBatch, Retained, Bytes)>, EngineError> {
     let mut count = requests.len();
     let transport =
         loop {
@@ -102,15 +101,11 @@ async fn read_wave(
         }
         let page = codec::stored_page(bytes, r.schema, caps, r.max_rows).map_err(format_error)?;
         let retained = scratch(page.reservation())?;
-        let mut bytes = object.bytes.into_bytes();
-        if let Some(map) = project {
-            bytes = map(bytes, transport.clone()).await?;
-            if digest(&bytes) != identity.sha256 {
-                return Err(corrupt("local file projection"));
-            }
-        }
-        let batch = page.decode(bytes, r.schema.clone()).map_err(format_error)?;
-        Ok((batch, retained))
+        let bytes = object.bytes.into_bytes();
+        let batch = page
+            .decode(bytes.clone(), r.schema.clone())
+            .map_err(format_error)?;
+        Ok((batch, retained, bytes))
     }))
     .await?;
     drop(transport);
@@ -176,7 +171,6 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                 request.caps,
                 &scratch,
                 &mut metrics,
-                None,
             )
             .await?,
         );
@@ -199,6 +193,10 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
     let mut roots = imbl::OrdMap::new();
     let mut stats = super::Overrides::default();
     let mut directory = Directory::default();
+    let mut projection = request
+        .project
+        .map(|create| super::projection::Builder::new(create))
+        .transpose()?;
     let mut memory = 0u64;
     let mut charges = Vec::new();
     metrics.dependency_layers = 1 + usize::from(trees.files.is_some()) * 2;
@@ -223,15 +221,8 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            for (batch, _workspace) in read_wave(
-                objects,
-                &reads,
-                request.caps,
-                &scratch,
-                &mut metrics,
-                request.project,
-            )
-            .await?
+            for (batch, _workspace, raw) in
+                read_wave(objects, &reads, request.caps, &scratch, &mut metrics).await?
             {
                 let entry = &entries[start];
                 let LeafValue::FileShard { object, summary } = &entry.value else {
@@ -241,14 +232,7 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                 if shard.key(0).map_err(format_error)?.directory_key() != entry.key {
                     return Err(corrupt("file shard key or summary"));
                 }
-                let bytes = if request.project.is_some() {
-                    shard.header_bytes()
-                } else {
-                    shard.memory_bytes()
-                } as u64;
-                memory = memory.saturating_add(bytes);
-                bound("file metadata memory", memory, request.budget)?;
-                let shard = Arc::new(shard.retain(charge(bytes)?));
+                let shard = Arc::new(shard);
                 let before = stats.bytes;
                 for i in 0..shard.len() {
                     let Some(slice) = overrides.as_mut() else {
@@ -283,7 +267,9 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                         .layout
                         .selection(key.file_id(), *rows, *deleted, mode)
                         .map_err(format_error)?;
-                    stats.change(None, Some(&root)).map_err(format_error)?;
+                    if projection.is_none() {
+                        stats.change(None, Some(&root)).map_err(format_error)?;
+                    }
                     roots.insert(key.file_id().to_owned(), root);
                     slice.entries.next();
                     if slice.entries.len() == 0 {
@@ -292,24 +278,39 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                             .await?;
                     }
                 }
-                let prior = directory.lookup_bytes();
-                let actual = directory
-                    .append(
-                        StoredShard {
-                            object: object.clone(),
-                            shard,
-                        },
-                        None,
-                    )
-                    .map_err(format_error)?;
+                let actual = if let Some(builder) = &mut projection {
+                    let stored = StoredShard {
+                        object: object.clone(),
+                        shard,
+                    };
+                    let summary = builder.append(&stored, &raw, |id| Ok(roots.remove(id)))?;
+                    if !roots.is_empty() {
+                        return Err(corrupt("unmatched local deletion"));
+                    }
+                    summary
+                } else {
+                    let prior = directory.lookup_bytes();
+                    let bytes = shard.memory_bytes() as u64;
+                    let summary = directory
+                        .append(
+                            StoredShard {
+                                object: object.clone(),
+                                shard,
+                            },
+                            None,
+                        )
+                        .map_err(format_error)?;
+                    let cost = (stats.bytes - before)
+                        .saturating_add((directory.lookup_bytes() - prior) as u64)
+                        .saturating_add(bytes);
+                    memory = memory.saturating_add(cost);
+                    bound("file metadata memory", memory, request.budget)?;
+                    charges.push(charge(cost)?);
+                    summary
+                };
                 if actual != *summary {
                     return Err(corrupt("file shard summary"));
                 }
-                let cost = (stats.bytes - before)
-                    .saturating_add((directory.lookup_bytes() - prior) as u64);
-                memory = memory.saturating_add(cost);
-                bound("file metadata memory", memory, request.budget)?;
-                charges.push(charge(cost)?);
                 start += 1;
                 progress();
             }
@@ -318,9 +319,16 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
     if overrides.is_some() {
         return Err(corrupt("unused deletion overrides"));
     }
-    directory.trees = trees;
-    directory.overrides = stats;
-    directory.verify(roots.len()).map_err(format_error)?;
+    if let Some(builder) = projection {
+        directory = builder.finish(trees, &request.layout, request.caps)?;
+        let bytes = directory.lookup_bytes() as u64;
+        bound("file metadata memory", bytes, request.budget)?;
+        charges.push(charge(bytes)?);
+    } else {
+        directory.trees = trees;
+        directory.overrides = stats;
+        directory.verify(roots.len()).map_err(format_error)?;
+    }
     Ok((
         Arc::new(Snapshot {
             index: request.index,

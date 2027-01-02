@@ -111,9 +111,8 @@ fn translate(
     if !path.supports_vortex_pushdown() {
         return None;
     }
-    let directory = visibility.directories.as_ref()?.files.as_ref()?;
-    let file = visibility.file().data().file_id();
-    let complete = path.complete(directory, file);
+    let evidence = visibility.dynamic.as_deref();
+    let complete = path.complete(evidence);
     let Some(list) = list else {
         return complete.then_some(needle);
     };
@@ -122,7 +121,7 @@ fn translate(
     let narrow = if complete {
         None
     } else {
-        Some(path.narrower_integer(directory, file)?)
+        Some(path.narrower_integer(evidence)?)
     };
     let values = list
         .list()

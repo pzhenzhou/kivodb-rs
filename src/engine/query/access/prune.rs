@@ -59,7 +59,10 @@ impl ZonemapStatistics<'_> {
         member: Option<&crate::domain::path::CanonicalPath>,
     ) -> bool {
         self.dynamic.is_some_and(|id| {
-            let shard = &self.snapshot.directory.shards[f.position.shard].shard;
+            let Ok(stored) = self.snapshot.directory.stored(f.position.shard) else {
+                return true;
+            };
+            let shard = &stored.shard;
             (shard.block_field(f.position.row, id)
                 && shard
                     .patch_bindings(f.position.row, f.rows)
@@ -83,7 +86,7 @@ impl ZonemapStatistics<'_> {
             let member = path.member();
             for (keep, file) in keep.iter_mut().zip(self.files) {
                 if !*keep {
-                    *keep = !path.complete(self.snapshot, file.id)
+                    *keep = !path.complete(self.snapshot.directory.dynamic(file.id).as_deref())
                         || self.affected(file, member.as_ref());
                 }
             }
@@ -98,7 +101,7 @@ impl ZonemapStatistics<'_> {
                 if self.affected(f, member.as_ref()) {
                     return unknown.clone();
                 }
-                path.value(self.snapshot, f.id, kind)
+                path.value(self.snapshot.directory.dynamic(f.id).as_deref(), kind)
                     .unwrap_or_else(|| unknown.clone())
             }))
             .ok();
@@ -109,19 +112,16 @@ impl ZonemapStatistics<'_> {
             Statistic::Nulls => &DataType::UInt64,
         };
         let name = zonemap::statistic_name(kind, path);
-        let arrays: Option<Vec<&dyn Array>> = self
-            .snapshot
-            .directory
-            .shards
-            .iter()
-            .map(|stored| {
+        let directory = &self.snapshot.directory;
+        let arrays = (0..directory.shard_count())
+            .map(|i| {
+                let stored = directory.stored(i).ok()?;
                 let array = stored.shard.batch().column_by_name(&name)?;
-                (array.data_type() == expected).then_some(array.as_ref())
+                (array.data_type() == expected).then(|| array.clone())
             })
-            .collect();
-        // Concatenation failure means this optional statistic cannot prove
-        // exclusion. It does not alter the selected file list.
-        let values = concat::concat(&arrays?).ok()?;
+            .collect::<Option<Vec<_>>>()?;
+        let refs = arrays.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        let values = concat::concat(&refs).ok()?;
         let values = match self.selection {
             Some(selection) => take::take(values.as_ref(), selection, None).ok()?,
             None => values,
@@ -129,9 +129,11 @@ impl ZonemapStatistics<'_> {
         let id = path.0[0];
         let masked = |file: &zonemap::FileRow<'_>| {
             (matches!(kind, Statistic::Nulls) || path.0.len() > 1)
-                && self.snapshot.directory.shards[file.position.shard]
-                    .shard
-                    .block_field(file.position.row, id)
+                && directory
+                    .stored(file.position.shard)
+                    .map_or(true, |stored| {
+                        stored.shard.block_field(file.position.row, id)
+                    })
         };
         if !self.files.iter().any(masked)
             && !self
@@ -352,7 +354,10 @@ impl BloomReader {
         for (file, state) in files.iter().enumerate() {
             let position = state.position;
             for (column, (_, key)) in wanted.iter().enumerate() {
-                if let Some(object) = zonemap.directory.shards[position.shard]
+                if let Some(object) = zonemap
+                    .directory
+                    .stored(position.shard)
+                    .map_err(failure::corrupt)?
                     .shard
                     .bloom(
                         &zonemap.layout,

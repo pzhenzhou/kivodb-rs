@@ -111,6 +111,9 @@ pub(super) fn check_version(wire: arrow_ipc::Schema<'_>) -> Result<(), FormatErr
     if formats.next().is_some() {
         return Err(bad());
     }
+    if format.value() == Some("analytics-pk-index/1") {
+        return Err(FormatError::Unsupported("legacy PK snapshot"));
+    }
     if matches!(
         format.value(),
         Some("analytics-zonemap-index/1" | "analytics-deletions/1")

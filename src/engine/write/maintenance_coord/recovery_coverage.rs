@@ -205,7 +205,8 @@ pub(super) async fn verify(
     })
     .await?;
     let mut start_row = 0u64;
-    for shard in &files.directory.shards {
+    for i in 0..files.directory.shard_count() {
+        let shard = files.directory.stored(i).map_err(format_error)?;
         for row in 0..shard.shard.len() {
             let data = shard
                 .shard
@@ -314,8 +315,8 @@ pub(super) async fn verify(
                 .recovery_ordinal(&location.file, location.ordinal)
                 .map_err(format_error)?;
             if files
-                .roots
-                .get(location.file.file_id())
+                .override_root(location.file.file_id())
+                .map_err(format_error)?
                 .is_some_and(|root| matches!(root.mode(), SelectionMode::All))
             {
                 return Err(corrupt("PK points to deleted file"));

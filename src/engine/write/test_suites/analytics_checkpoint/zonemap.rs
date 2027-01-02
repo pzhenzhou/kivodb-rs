@@ -98,15 +98,11 @@ async fn zonemap_32k_random_mutations_report_uploaded_bytes_and_preserve_old_vie
         assert!(!name.starts_with("stats-"));
     }
     assert!(zonemap_bytes > 0 && deletion_bytes > 0 && selection_bytes > 0);
-    let deleted = target
-        .roots
-        .values()
-        .map(|root| root.cardinality())
-        .sum::<u64>();
+    let deleted = target.counts().unwrap().deleted_rows;
     assert_eq!(deleted, 32768);
     assert_eq!(source.files().unwrap(), old_files);
-    assert!(source.roots.values().all(|root| root.cardinality() == 0));
-    for shard in &source.directory.shards {
+    assert_eq!(source.counts().unwrap().deleted_rows, 0);
+    for shard in &source.directory.test_shards() {
         let object = reader.object(&shard.object).await.unwrap();
         let decoded = crate::storage::analytics::zonemap::Shard::decode(
             bytes::Bytes::copy_from_slice(object.bytes.as_slice()),
@@ -120,12 +116,12 @@ async fn zonemap_32k_random_mutations_report_uploaded_bytes_and_preserve_old_vie
     }
     let reused = target
         .directory
-        .shards
+        .test_shards()
         .iter()
         .filter(|shard| {
             source
                 .directory
-                .shards
+                .test_shards()
                 .iter()
                 .any(|old| old.object == shard.object)
         })

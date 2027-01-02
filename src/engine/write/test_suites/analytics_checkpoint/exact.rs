@@ -250,7 +250,7 @@ pub(super) fn changed_files(
 ) -> Arc<DirectorySnapshot> {
     let files = snapshot.files.as_ref().unwrap();
     let mut shards = Vec::new();
-    for stored in &files.directory.shards {
+    for stored in &files.directory.test_shards() {
         let mut entries = Vec::new();
         for row in 0..stored.shard.len() {
             let mut entry = stored.shard.entry(&files.layout, row, usize::MAX).unwrap();
@@ -262,7 +262,7 @@ pub(super) fn changed_files(
             shard: Arc::new(Shard::build(&files.layout, &entries).unwrap()),
         });
     }
-    let mut roots = files.roots.clone();
+    let mut roots = files.test_roots();
     if delete_all {
         for data in files.files().unwrap() {
             let (table, history, file, rows) = data.deleted().domain();

@@ -34,11 +34,8 @@ impl RelocationCost {
         Self {
             replay: remote.replay_bytes(),
             snapshot: remote
-                .shards
-                .iter()
-                .map(|s| s.object.length())
-                .sum::<u64>()
-                .saturating_add(remote.snapshot.as_ref().map_or(0, |index| index.length())),
+                .recovery_bytes()
+                .saturating_sub(remote.replay_bytes()),
             requested,
         }
     }
@@ -69,7 +66,7 @@ pub(crate) struct Build {
     generation: Generation,
     parent: Generation,
     mutations: PkChangeRun,
-    index: persist::IndexBudget,
+    files: Option<Arc<crate::format::zonemap::Snapshot>>,
 }
 impl Build {
     pub(crate) fn capture_run(
@@ -77,7 +74,6 @@ impl Build {
         mutations: PkChangeRun,
         path: PathBuf,
         resources: Arc<ExactResources>,
-        index: persist::IndexBudget,
     ) -> Result<Self, EngineError> {
         let generation = Generation(
             previous
@@ -107,7 +103,7 @@ impl Build {
             generation,
             parent,
             mutations,
-            index,
+            files: previous.files.clone(),
         })
     }
 
@@ -129,7 +125,7 @@ impl Build {
             generation,
             parent,
             mutations,
-            index,
+            files,
         } = self;
         let identity = base.identity().clone();
         let delta = persist::delta_stream(
@@ -159,11 +155,11 @@ impl Build {
             let rollover = || EngineError::ResourceExhausted {
                 resource: "physical exact rollover",
             };
-            let candidate = if rollover_needed {
+            let mut candidate = if rollover_needed {
                 if checkpoint_reserve != 0 {
                     return Err(rollover());
                 }
-                base.rewrite_updated_stream(generation, &mutations, index)?
+                base.rewrite_updated_stream(generation, &mutations)?
                     .directory
             } else {
                 let update = || {
@@ -191,12 +187,15 @@ impl Build {
                             && rejection.dimension == "exact memory layers"
                             && rejection.history.as_ref() == Some(&identity) =>
                     {
-                        base.rewrite_updated_stream(generation, &mutations, index)?
+                        base.rewrite_updated_stream(generation, &mutations)?
                             .directory
                     }
                     Err(error) => return Err(error),
                 }
             };
+            if candidate.layer_counts() == (0, 0) {
+                candidate.freeze_dictionary(&base, files.as_deref())?;
+            }
             Arc::new(PendingVersion(candidate))
         };
         Ok((directory, delta))
@@ -227,16 +226,20 @@ impl PendingVersion {
         self.0.bind_shards(objects)
     }
 
-    pub(crate) fn snapshot_bytes(
+    pub(crate) fn metadata(&self) -> &persist::Remote {
+        self.0.remote_metadata()
+    }
+
+    pub(crate) fn index_pages(
         &self,
         checkpoint: u64,
         caps: ArtifactCaps,
-    ) -> Result<Vec<u8>, EngineError> {
-        self.0.snapshot_bytes(checkpoint, caps)
+    ) -> super::bbtree::pages::IndexPages<'_> {
+        self.0.index_pages(checkpoint, caps)
     }
 
-    pub(crate) fn snapshot_children(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
-        self.0.snapshot_children()
+    pub(crate) fn set_pages(&mut self, pages: super::bbtree::page_index::Pages) {
+        self.0.set_pages(pages);
     }
 
     pub(crate) fn snapshot_uploaded(&mut self, index: Arc<ObjectRef>, delta: Arc<ObjectRef>) {
@@ -264,6 +267,11 @@ impl PendingVersion {
             for object in previous.remote_references() {
                 if !retained.contains(object.key()) {
                     retire(object)?;
+                }
+            }
+            if previous.remote_metadata().snapshot != self.metadata().snapshot {
+                for shard in previous.remote_metadata().replaced_shards(self.metadata()) {
+                    retire(shard)?;
                 }
             }
         }

@@ -122,7 +122,7 @@ async fn real_pk_projection_resolves_files_deletions_stamps_and_errors() {
         directory: crate::storage::analytics::zonemap::Directory::new(
             old_files
                 .directory
-                .shards
+                .test_shards()
                 .iter()
                 .map(|stored| crate::storage::analytics::zonemap::StoredShard {
                     object: stored.object.clone(),

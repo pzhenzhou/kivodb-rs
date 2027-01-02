@@ -384,7 +384,7 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
     let uncovered_files = uncovered.files.as_ref().unwrap();
     let uncovered_count = uncovered_files
         .directory
-        .shards
+        .test_shards()
         .iter()
         .map(|stored| {
             (0..stored.shard.len())

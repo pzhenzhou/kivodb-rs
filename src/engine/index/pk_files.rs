@@ -114,7 +114,8 @@ async fn scan<S: MetadataObjects>(
         bound(result_bytes, request.output_bytes)?;
         results.insert(key.clone(), None);
     }
-    for stored in &files.directory.shards {
+    for i in 0..files.directory.shard_count() {
+        let stored = files.directory.stored(i).map_err(corrupt)?;
         for row in 0..stored.shard.len() {
             check()?;
             let entry = stored
@@ -124,11 +125,7 @@ async fn scan<S: MetadataObjects>(
             if entry.pk_covered {
                 continue;
             }
-            let key = files
-                .directory
-                .uncovered_key(entry.file.file_id())
-                .ok_or_else(|| corrupt("uncovered PK key"))?
-                .clone();
+            let key = stored.shard.key(row).map_err(corrupt)?;
             let state = files
                 .file(&key)
                 .map_err(corrupt)?

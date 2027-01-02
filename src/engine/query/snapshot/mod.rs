@@ -424,11 +424,10 @@ fn resolve_base_coverage(
             if location.stamp.csn > directories.checkpoint {
                 return Err(failure::corrupt("exact PK revision exceeds checkpoint"));
             }
-            let state = files
-                .file(&location.file)
-                .map_err(failure::corrupt)?
-                .ok_or_else(|| failure::corrupt("exact PK file missing from manifest"))?;
-            if location.ordinal >= state.data().row_count() {
+            let root = files
+                .domain_root(&location.file)
+                .map_err(failure::corrupt)?;
+            if location.ordinal >= root.domain().3 || root.cardinality() == root.domain().3 {
                 return Err(failure::corrupt("exact PK row domain"));
             }
             let entry = by_file.entry(location.file);
@@ -500,25 +499,29 @@ impl VisibleRows<'_> {
         let view = &self.parts.view;
         let mut rows = 0_u64;
         if let Some(files) = view.directories().and_then(|dirs| dirs.files.as_ref()) {
-            for file in files.files().map_err(|error| EngineError::Corruption {
-                reason: format!("zonemap files: {error}"),
-            })? {
-                let mut visible = file
-                    .data()
-                    .row_count()
-                    .checked_sub(file.deleted().cardinality())
-                    .ok_or_else(|| failure::corrupt("visible row count underflow"))?;
-                if let Some(overlay) = view.roots.overlay_for(&FileKey::from_file(file.data())) {
-                    {
-                        visible = visible
-                            .checked_sub(overlay.cardinality())
-                            .ok_or_else(|| failure::corrupt("visible row count underflow"))?;
-                    }
+            let counts = files.counts().map_err(failure::corrupt)?;
+            rows = counts
+                .physical_rows
+                .checked_sub(counts.deleted_rows)
+                .ok_or_else(|| failure::corrupt("durable row count underflow"))?;
+            for (key, overlay) in view.roots.overlays() {
+                let root = files.domain_root(key).map_err(failure::corrupt)?;
+                let deleted = overlay.cardinality();
+                if root
+                    .domain()
+                    .3
+                    .checked_sub(root.cardinality())
+                    .is_none_or(|remaining| deleted > remaining)
+                {
+                    return Err(failure::corrupt("visible row count underflow"));
                 }
+                overlay.validate_domain(&crate::format::row_selection::Domain::from_root(&root))?;
                 rows = rows
-                    .checked_add(visible)
-                    .ok_or_else(|| failure::corrupt("visible row count overflow"))?;
+                    .checked_sub(deleted)
+                    .ok_or_else(|| failure::corrupt("visible row count underflow"))?;
             }
+        } else if view.roots.overlays().len() != 0 {
+            return Err(failure::corrupt("overlay without Base files"));
         }
         for (_, live) in view.roots.live_pages() {
             rows = rows
@@ -547,6 +550,13 @@ impl VisibleRows<'_> {
             Delta::None | Delta::Pinned(_) => DeltaCoverage::None,
         };
         FileVisibility {
+            dynamic: self
+                .parts
+                .view
+                .directories
+                .as_ref()
+                .and_then(|dirs| dirs.files.as_ref())
+                .and_then(|files| files.directory.dynamic(key.file_id())),
             updates: self.parts.view.roots.updates(),
             container: crate::index::Container::Base(key),
             schema: self.parts.view.schema.clone(),
@@ -622,6 +632,7 @@ impl Visible {
 /// task can carry it.
 #[derive(Clone)]
 pub(crate) struct FileVisibility {
+    pub(super) dynamic: Option<bytes::Bytes>,
     pub(super) updates: Arc<crate::index::UpdateSegment>,
     pub(super) container: crate::index::Container,
     pub(super) schema: Arc<TableDef>,

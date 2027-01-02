@@ -608,6 +608,7 @@ async fn independent_assignment_resolves_presence_without_fetching_payloads() {
         .lock()
         .unwrap()
         .projections = Some(Vec::new());
+    objects.reads.lock().unwrap().clear();
     let result = w
         .update(Update::new(cols(
             &[1, 3, 99, 1],
@@ -629,6 +630,10 @@ async fn independent_assignment_resolves_presence_without_fetching_payloads() {
             .take()
             .unwrap(),
         Vec::<Vec<String>>::new()
+    );
+    assert!(
+        objects.reads.lock().unwrap().is_empty(),
+        "covered assignment must not fetch remote metadata"
     );
     let expected = [
         (1, 10, Some("last".to_string())),
@@ -866,7 +871,7 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
         if persisted {
             let view = w.read_view().unwrap();
             let files = view.directories().unwrap().files.as_ref().unwrap();
-            for stored in &files.directory.shards {
+            for stored in &files.directory.test_shards() {
                 for row in 0..stored.shard.len() {
                     let entry = stored.shard.entry(&files.layout, row, usize::MAX).unwrap();
                     assert_eq!(

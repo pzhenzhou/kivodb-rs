@@ -43,7 +43,10 @@ pub(super) async fn children<S: DataObjects>(
             .next()
             .is_some_and(|name| name.starts_with("metadata-"));
     let zonemap = object.key.as_str().rsplit('/').next().is_some_and(|name| {
-        name.starts_with("zonemap-") || name == "deletions" || name == "pk-index"
+        name.starts_with("zonemap-")
+            || name == "deletions"
+            || name == "pk-index"
+            || name.starts_with("pk-index-")
     });
     if !manifest
         && !attachments

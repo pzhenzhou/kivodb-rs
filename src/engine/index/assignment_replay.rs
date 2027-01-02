@@ -124,7 +124,10 @@ impl IndexSnapshot {
         let codec = KeyCodec::new(def.limits());
         let mut hide = |pos: &crate::format::zonemap::FilePosition, ordinal| {
             if let Some(&key) = masks.get(&(pos.shard, pos.row)) {
-                let rows = files.directory.shards[pos.shard]
+                let rows = files
+                    .directory
+                    .stored(pos.shard)
+                    .map_err(corrupt)?
                     .shard
                     .row_count(pos.row)
                     .map_err(corrupt)?;

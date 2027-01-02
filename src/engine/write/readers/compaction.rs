@@ -65,9 +65,13 @@ impl DescriptorStream for Files {
                     Err(corrupt("missing file directory"))
                 };
             };
-            let Some(stored) = directory.directory.shards.get(self.shard) else {
+            if self.shard >= directory.directory.shard_count() {
                 return Ok(None);
-            };
+            }
+            let stored = directory
+                .directory
+                .stored(self.shard)
+                .map_err(format_error)?;
             let mut files = Vec::new();
             let mut bytes = 0;
             while self.row < stored.shard.len() && files.len() < r.max_files {

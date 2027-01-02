@@ -728,7 +728,7 @@ pub(in crate::write) async fn shredded_lifecycle<
     verify(&table, &input).await;
     let view = table.read_view().unwrap();
     let directory = view.directories().unwrap().files.as_ref().unwrap();
-    for shard in &directory.directory.shards {
+    for shard in &directory.directory.test_shards() {
         let batch = shard.shard.batch();
         let stats = batch
             .column_by_name(crate::storage::shredding::statistics::COLUMN)
