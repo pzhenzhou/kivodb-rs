@@ -6,6 +6,7 @@ use crate::checkpoint::analytics::data::LocalFile;
 use crate::common::schema::TableDef;
 use crate::domain::path::{Cell, Stamp};
 use crate::format::Selector;
+use crate::resources::arrow_memory;
 use crate::storage::analytics::member_stream::Rows;
 
 pub(in crate::write::checkpoint_build) type EditsByField =
@@ -269,7 +270,7 @@ pub(in crate::write::checkpoint_build) async fn prepare<S: DataObjects>(
             removed.insert(key);
         }
     }
-    let bytes = statistics.get_array_memory_size()
+    let bytes = arrow_memory::retained_bytes(statistics.columns())
         + packs.iter().map(|(_, p)| p.index_bytes()).sum::<usize>();
     file.proof = Arc::new(proof);
     Ok(Some(Patches {

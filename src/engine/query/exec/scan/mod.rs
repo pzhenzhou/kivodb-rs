@@ -25,7 +25,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::description::ScanDescription;
-use self::ranges::ScanState;
+use self::ranges::{Partition, ScanState};
 use super::tail;
 use super::tail_cache::TailCache;
 use crate::domain::error::EngineError;
@@ -66,6 +66,7 @@ pub(in crate::query) enum ScanTask {
     Base {
         file: Arc<FileScan>,
         rows: Range<u64>,
+        decoded_end: Option<u64>,
     },
     /// A bounded group of live Tail pages.
     Tail(Arc<[TailPage]>),
@@ -116,56 +117,78 @@ impl ScanExec {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run(
+struct ScanStream {
+    partition: Partition,
     context: Arc<ScanContext>,
     projection: FileProjection,
     output: SchemaRef,
-    task: ScanTask,
     task_context: Arc<TaskContext>,
     pushdown: Arc<Pushdown>,
     tail_filter: Arc<ScanFilter>,
-    fetch: Option<usize>,
-) -> Result<SendableRecordBatchStream, EngineError> {
-    #[cfg(test)]
-    context.probe.record("scan");
-    match task {
-        ScanTask::Base { file, rows } => {
-            if context.base.reads.registration.is_cancelled() {
-                return Err(context.base.reads.registration.stop_reason());
+    state: Arc<ScanState>,
+}
+
+impl ScanStream {
+    async fn next(&mut self) -> Result<Option<SendableRecordBatchStream>, EngineError> {
+        let Some(task) = self
+            .partition
+            .next(&self.projection, &self.tail_filter)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let context = &self.context;
+        #[cfg(test)]
+        context.probe.record("scan");
+        let stream = match task {
+            ScanTask::Base {
+                file,
+                rows,
+                decoded_end,
+            } => {
+                if context.base.reads.registration.is_cancelled() {
+                    return Err(context.base.reads.registration.stop_reason());
+                }
+                file.start(&context.base.reads);
+                let stored =
+                    conform::file_schema(context.snapshot.view().schema(), &context.schema);
+                let opened = context
+                    .base
+                    .range(
+                        &file,
+                        rows,
+                        decoded_end,
+                        ScanOptions {
+                            projection: &self.projection,
+                            stored: &stored,
+                            output: &self.output,
+                            pushdown: &self.pushdown,
+                            fetch: self.state.remaining(),
+                        },
+                        &self.tail_filter,
+                        self.task_context.clone(),
+                    )
+                    .await?;
+                if decoded_end.is_some() {
+                    self.partition.resolve_candidate(opened.end);
+                }
+                opened.stream
             }
-            file.start(&context.base.reads);
-            let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
-            context
-                .base
-                .range(
-                    &file,
-                    rows,
-                    ScanOptions {
-                        projection: &projection,
-                        stored: &stored,
-                        output: &output,
-                        pushdown: &pushdown,
-                        fetch,
-                    },
-                    &tail_filter,
-                    task_context,
+            ScanTask::Tail(pages) => {
+                context.base.reads.registration.record_tail_task();
+                tail::scan(
+                    context.snapshot.clone(),
+                    context.base.reads.registration.clone(),
+                    context.tail_cache.clone(),
+                    pages,
+                    self.projection.clone(),
+                    self.output.clone(),
+                    self.tail_filter.clone(),
+                    self.task_context.session_config().batch_size(),
                 )
-                .await
-        }
-        ScanTask::Tail(pages) => {
-            context.base.reads.registration.record_tail_task();
-            Ok(tail::scan(
-                context.snapshot.clone(),
-                context.base.reads.registration.clone(),
-                context.tail_cache.clone(),
-                pages,
-                projection,
-                output,
-                tail_filter,
-                task_context.session_config().batch_size(),
-            ))
-        }
+            }
+        };
+        Ok(Some(stream))
     }
 }
 
@@ -300,7 +323,6 @@ impl ExecutionPlan for ScanExec {
         let pushdown = self.pushdown.clone();
         let tail_filter = self.tail_filter.clone();
         let limit = self.limit;
-        let fetch_state = state.clone();
         let completed = state.clone();
         let reads = context.base.reads.registration.clone();
         let registration = reads.clone();
@@ -310,26 +332,19 @@ impl ExecutionPlan for ScanExec {
             active: 0,
             longest: 0,
         };
-        let fields = self.projection.clone();
-        let filter = self.tail_filter.clone();
-        let batches = stream::try_unfold(
-            (partition, fields, filter),
-            |(mut partition, fields, filter)| async move {
-                let task = partition.next(&fields, &filter).await?;
-                Ok::<_, EngineError>(task.map(|task| (task, (partition, fields, filter))))
-            },
-        )
-        .and_then(move |task| {
-            run(
-                context.clone(),
-                projection.clone(),
-                output.clone(),
-                task,
-                task_context.clone(),
-                pushdown.clone(),
-                tail_filter.clone(),
-                fetch_state.remaining(),
-            )
+        let scan = ScanStream {
+            partition,
+            context,
+            projection,
+            output,
+            task_context,
+            pushdown,
+            tail_filter,
+            state,
+        };
+        let batches = stream::try_unfold(scan, |mut scan| async move {
+            let stream = scan.next().await?;
+            Ok::<_, EngineError>(stream.map(|stream| (stream, scan)))
         })
         .map_err(to_datafusion)
         .try_flatten()

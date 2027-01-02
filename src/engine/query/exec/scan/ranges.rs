@@ -14,8 +14,8 @@ use crate::format::{PATCH_ROWS, SELECTION_PAGE_ROWS};
 use crate::query::access::{BloomReader, Candidates, FileProjection, Position, Survivors};
 use crate::query::error;
 use crate::query::snapshot::TailPage;
-use crate::query::source::FileScan;
 use crate::query::source::filter::ScanFilter;
+use crate::query::source::{FileScan, RangeWidth};
 
 type Refill = Shared<BoxFuture<'static, Result<(), EngineError>>>;
 
@@ -55,7 +55,7 @@ struct Active {
     file: Arc<FileScan>,
     active_file_resume: (FileKey, u64),
     end: u64,
-    width: u64,
+    width: RangeWidth,
 }
 
 #[must_use]
@@ -336,6 +336,23 @@ impl Partition {
         ))
     }
 
+    /// The ordinary prefix was already claimed. Only an admitted decoded
+    /// stream owns the wider suffix. A decline keeps this file on the narrow
+    /// path, including when another partition resumes the file.
+    pub(super) fn resolve_candidate(&mut self, end: u64) {
+        let active = self
+            .active
+            .as_mut()
+            .expect("candidate has an unclaimed suffix");
+        if end == active.active_file_resume.1 {
+            active.width = RangeWidth::Ordinary(PATCH_ROWS);
+        } else if end == active.end {
+            self.active = None;
+        } else {
+            active.active_file_resume.1 = end;
+        }
+    }
+
     pub(super) async fn next(
         &mut self,
         fields: &FileProjection,
@@ -388,9 +405,12 @@ impl Partition {
                 active.file.visibility.file().data().file_id()
             );
             let page = SELECTION_PAGE_ROWS as u64;
+            let width = match active.width {
+                RangeWidth::Ordinary(width) | RangeWidth::DecodedOnly(width) => width,
+            };
             let mut end = active
                 .end
-                .min(start.saturating_add(active.width))
+                .min(start.saturating_add(width))
                 .min(start.saturating_add(page - *start % page));
             if active
                 .file
@@ -398,14 +418,24 @@ impl Partition {
             {
                 end = (*start + PATCH_ROWS).min(end);
             }
+            let decoded_end = if matches!(active.width, RangeWidth::DecodedOnly(_))
+                && end - *start > PATCH_ROWS
+            {
+                let candidate = end;
+                end = *start + PATCH_ROWS;
+                Some(candidate)
+            } else {
+                None
+            };
             let task = ScanTask::Base {
+                decoded_end,
                 file: active.file.clone(),
                 rows: *start..end,
             };
             if end < active.end {
                 *start = end;
                 #[cfg(test)]
-                if self.state.share_ranges && !self.limit_owner {
+                if self.state.share_ranges && !self.limit_owner && decoded_end.is_none() {
                     self.state
                         .progress
                         .lock()
@@ -476,7 +506,7 @@ pub(in crate::query) async fn scan_window(
         let mut tasks = Vec::new();
         for stream in &mut partitions {
             if let Some(task) = stream.next(&fields, &filter).await.unwrap() {
-                let ScanTask::Base { file, rows } = &task else {
+                let ScanTask::Base { file, rows, .. } = &task else {
                     panic!("unexpected Tail")
                 };
                 assert_eq!(file.visibility.file().data().file_id(), seen.to_string());
@@ -517,7 +547,7 @@ pub(in crate::query) async fn check_split_claims(context: Arc<ScanContext>) {
         let mut state = ScanState::new(context.clone(), &desc, None).unwrap();
         Arc::get_mut(&mut state).unwrap().share_ranges = share;
         let mut owner = state.attach().unwrap();
-        let Some(ScanTask::Base { file, rows }) = owner.next(&fields, &filter).await.unwrap()
+        let Some(ScanTask::Base { file, rows, .. }) = owner.next(&fields, &filter).await.unwrap()
         else {
             panic!("first range")
         };
@@ -526,8 +556,9 @@ pub(in crate::query) async fn check_split_claims(context: Arc<ScanContext>) {
         // claim while the first range and its owner are both live.
         let retained = share.then_some(owner);
         let mut second = state.attach().unwrap();
-        let Some(ScanTask::Base { file: other, rows }) =
-            second.next(&fields, &filter).await.unwrap()
+        let Some(ScanTask::Base {
+            file: other, rows, ..
+        }) = second.next(&fields, &filter).await.unwrap()
         else {
             panic!("second range")
         };

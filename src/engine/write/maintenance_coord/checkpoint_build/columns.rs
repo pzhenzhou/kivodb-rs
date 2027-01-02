@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::Schema;
+use arrow_select::take::take_record_batch;
 use tokio::time::Instant;
 
 use super::attachments::SelectionPages;
@@ -19,6 +20,7 @@ use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::format::{FilePatches, ObjectRef, zonemap};
 use crate::index::Container;
+use crate::resources::{Lease, arrow_memory};
 use crate::storage::analytics::file_write::EncodePurpose;
 use crate::storage::analytics::{ceiling, columns};
 use crate::visibility::ReadView;
@@ -82,7 +84,7 @@ pub(super) struct Replacement {
     migrated: bool,
     statistics: RecordBatch,
     removed: BTreeSet<u64>,
-    _lease: Option<Arc<crate::resources::Lease>>,
+    _lease: Option<Arc<Lease>>,
 }
 
 // Exercise a real descriptor replacement without involving the selection policy.
@@ -124,6 +126,34 @@ impl Replacement {
             }
         }
     }
+}
+
+/// A sliced string or binary column still owns the whole shard values buffer.
+/// Gathering one row also detaches validity bits and rebases variable offsets.
+fn compact_statistics(statistics: &RecordBatch) -> Result<RecordBatch, EngineError> {
+    if statistics.num_rows() != 1 {
+        return Err(corrupt("file statistics row count"));
+    }
+    take_record_batch(statistics, &UInt32Array::from(vec![0])).map_err(corrupt)
+}
+
+/// A simultaneous column replacement already owns the final statistics and
+/// its lease. A trim alone must keep its own copy through directory construction.
+pub(super) fn retain_trimmed_statistics<S: DataObjects>(
+    entry: &mut zonemap::Entry,
+    staged: Option<&Replacement>,
+    writer: &FileWriter<S>,
+    reservations: &mut Vec<Arc<Lease>>,
+) -> Result<(), EngineError> {
+    entry.statistics = if let Some(change) = staged {
+        change.statistics.clone()
+    } else {
+        let statistics = compact_statistics(&entry.statistics)?;
+        let bytes = arrow_memory::retained_bytes(statistics.columns());
+        reservations.push(writer.reserve_artifact_metadata(bytes as u64)?);
+        statistics
+    };
+    Ok(())
 }
 
 fn debit(remaining: &mut u64, bytes: u64) -> Result<(), EngineError> {
@@ -446,8 +476,9 @@ impl<S: DataObjects> Builder<'_, S> {
                 return Ok(None);
             }
         }
+        plan.statistics = compact_statistics(&plan.statistics)?;
         let bytes = plan.widths.len() * size_of::<((u64, u32), bool)>()
-            + plan.statistics.get_array_memory_size()
+            + arrow_memory::retained_bytes(plan.statistics.columns())
             + entry.patches.directory_bytes()
             + plan
                 .pending
@@ -1161,3 +1192,120 @@ impl<S: DataObjects> Ready<S> {
     }
 }
 pub(super) mod remap;
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn capacity_repro_projected_replacements_leave_selection_headroom() {
+    use crate::api::ServiceLifecycle;
+    use crate::common::config::FileWriteConfig;
+    use crate::resources::Ledger;
+    use crate::write::{analytics_tests, publication_tests};
+
+    let (layout, shard) = zonemap::Shard::projected_statistics_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = publication_tests::configured(&dir);
+    let (service, table, _) = analytics_tests::fixture(&config).await;
+    let view = table.read_view().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let writer = FileWriter::new(
+        Arc::new(publication_tests::Memory::default()),
+        ledger.clone(),
+        FileWriteConfig {
+            jobs: 1,
+            footer_bytes: 64 << 20,
+            ..Default::default()
+        },
+        dir.path().join("files"),
+        view.identity().clone(),
+    )
+    .unwrap();
+    let builder = Builder {
+        view: &view,
+        writer: &writer,
+        reader: Reader {
+            objects: writer.objects(),
+            schema: view.schema().clone(),
+            format: view.history_format().unwrap().clone(),
+            selection_cache: None,
+        }
+        .object_reader(),
+        budget: 64 << 20,
+        defer: false,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    let mut accepted = Vec::new();
+    let mut pinned = 0;
+    let mut shared_cost = 0;
+    for row in 1..=15 {
+        let entry = shard.entry(&layout, row, usize::MAX).unwrap();
+        let plan = Replacement {
+            prior: entry.patches.clone(),
+            proof: entry.patches.proof().clone(),
+            widths: BTreeMap::new(),
+            kept: Vec::new(),
+            pending: Vec::new(),
+            migrated: false,
+            statistics: entry.statistics.clone(),
+            removed: BTreeSet::new(),
+            _lease: None,
+        };
+        shared_cost += arrow_memory::retained_bytes(entry.statistics.columns());
+        let mut remaining = builder.budget;
+        let change = builder
+            .finish(&entry, plan, Outputs::new(), 0, &mut remaining, false)
+            .await
+            .unwrap_or_else(|e| panic!("replacement {row}, pinned={pinned}: {e:?}"))
+            .unwrap();
+        assert_eq!(entry.statistics, change.statistics);
+        for (old, new) in entry
+            .statistics
+            .columns()
+            .iter()
+            .zip(change.statistics.columns())
+        {
+            let old = old.to_data();
+            let new = new.to_data();
+            for buffer in new.buffers().iter().chain(new.nulls().map(|n| n.buffer())) {
+                if !buffer.is_empty()
+                    && old
+                        .buffers()
+                        .iter()
+                        .chain(old.nulls().map(|n| n.buffer()))
+                        .any(|source| source.data_ptr() == buffer.data_ptr())
+                {
+                    pinned += 1;
+                }
+            }
+        }
+        accepted.push(change);
+    }
+    assert!(
+        shared_cost > 32 << 20,
+        "fixture must reject per-row dedup alone"
+    );
+    assert_eq!(pinned, 0);
+    let mut trimmed = shard.entry(&layout, 1, usize::MAX).unwrap();
+    let mut reservations = Vec::new();
+    retain_trimmed_statistics(&mut trimmed, Some(&accepted[0]), &writer, &mut reservations)
+        .unwrap();
+    assert!(reservations.is_empty());
+    assert!(Arc::ptr_eq(
+        trimmed.statistics.column(0),
+        accepted[0].statistics.column(0)
+    ));
+    let mut standalone = shard.entry(&layout, 16, usize::MAX).unwrap();
+    let prior = ledger.used("file metadata");
+    retain_trimmed_statistics(&mut standalone, None, &writer, &mut reservations).unwrap();
+    assert_eq!(
+        ledger.used("file metadata") - prior,
+        arrow_memory::retained_bytes(standalone.statistics.columns()) as u64
+    );
+    assert_eq!(reservations.len(), 1);
+    let selection = writer.reserve_artifact_metadata(32 << 20).unwrap();
+    assert!(writer.reserve_artifact_metadata(32 << 20).is_err());
+    drop((trimmed, standalone, reservations, selection, accepted));
+    assert_eq!(ledger.used("file metadata"), 0);
+    drop(view);
+    table.close().await.unwrap();
+    service.close_wal().await.unwrap();
+}

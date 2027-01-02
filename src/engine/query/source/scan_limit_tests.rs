@@ -815,3 +815,170 @@ async fn m9_small_file_uses_one_range_and_no_warm_opens() {
         fixture.db.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn capacity_repro_dynamic_ranges() {
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
+
+    use crate::format::PATCH_ROWS;
+    use crate::query::access::FileProjection;
+    use crate::query::dynamic::probe::Trace;
+    use crate::query::dynamic::{self, extract};
+    use crate::query::source::filter::ScanFilter;
+    use crate::query::source::{FileScan, Pushdown, RangeWidth, ScanOptions, conform};
+
+    let mut tasks = Vec::new();
+    for rows in [65_536, 65_537] {
+        let mut fixture = Fixture::with_value(
+            rows as usize,
+            4096,
+            serde_json::json!({"mode":"dynamic","nullable":true}),
+        )
+        .await;
+        fixture.append(rows, true).await;
+        let context = fixture.context(1).await;
+        let view = context.snapshot.view();
+        let trace = Trace::new(view.identity());
+        let mut files = view
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let file = FileScan::new(context.snapshot.visible_rows().file(files.pop().unwrap()));
+        let projection = FileProjection::from_indices(None, None);
+        assert_eq!(
+            file.range_width(&projection, &Default::default(), 1),
+            RangeWidth::Ordinary(PATCH_ROWS)
+        );
+        let registration = &context.base.reads.registration;
+        let expected = (0..rows).collect::<Vec<_>>();
+        for expr in ["value", "variant_to_json(value)"] {
+            let before = registration.metrics_sample();
+            let batches = sql(
+                context.clone(),
+                &format!("SELECT id, {expr} FROM scan_model"),
+            )
+            .await;
+            assert_eq!(ids(&batches), expected);
+            assert!(trace.fallback_ranges().is_empty());
+            tasks.push(registration.metrics_sample().scan_tasks - before.scan_tasks);
+        }
+        trace.force_residual(true);
+        let batches = sql(context.clone(), "SELECT id, value FROM scan_model").await;
+        assert_eq!(ids(&batches), expected);
+        let ranges = (0..rows)
+            .step_by(PATCH_ROWS as usize)
+            .map(|start| start..(start + PATCH_ROWS).min(rows))
+            .collect::<Vec<_>>();
+        assert_eq!(trace.fallback_ranges(), ranges);
+        assert_eq!(trace.wide_declines(), 1);
+        trace.force_residual(false);
+        // The column entry limit is one eighth of the memory tier.
+        fixture.config.query.cache.memory_bytes = 7;
+        fixture.config.query.cache.disk_bytes = 0;
+        let disabled = fixture.context(1).await;
+        assert!(disabled.base.cache.decoded_for(&disabled.schema).is_none());
+
+        let session = SessionContext::new();
+        for udf in dynamic::functions() {
+            session.register_udf(udf);
+        }
+        session
+            .register_table("scan_model", Arc::new(KivoTable::new(context.clone())))
+            .unwrap();
+        let pool = registration.memory();
+        let MemoryLimit::Finite(limit) = pool.memory_limit() else {
+            panic!("expected a bounded query pool");
+        };
+        let stored = conform::file_schema(view.schema(), &context.schema);
+        let filter = Arc::<ScanFilter>::default();
+        let pushdown = Pushdown::default();
+        for expr in ["value", "variant_to_json(value)"] {
+            let query = format!("SELECT id, {expr} FROM scan_model");
+            let before = trace.wide_declines();
+            assert_eq!(ids(&sql(disabled.clone(), &query).await), expected);
+            assert_eq!(trace.wide_declines() - before, 1);
+            let claims = trace.fallback_ranges();
+            assert_eq!(claims, ranges);
+
+            let logical = session.state().create_logical_plan(&query).await.unwrap();
+            let (_, plan) = extract::rewrite_plan(
+                logical,
+                &context.schema,
+                pool,
+                &|_, _, _| false,
+                view.identity(),
+            )
+            .unwrap();
+            assert_eq!(plan.is_some(), expr != "value");
+            let schema = plan.as_ref().map_or_else(
+                || context.schema.clone(),
+                |p| p.augmented_schema(&context.schema),
+            );
+            let indices = vec![0, schema.fields().len() - 1];
+            let output = Arc::new(schema.project(&indices).unwrap());
+            let projection = FileProjection::from_indices(Some(&indices), plan.as_deref());
+            let RangeWidth::DecodedOnly(width) = file.range_width(&projection, &filter, limit / 2)
+            else {
+                panic!("expected a wide decoded candidate");
+            };
+            let open = |rows, candidate| {
+                context.base.range(
+                    &file,
+                    rows,
+                    candidate,
+                    ScanOptions {
+                        projection: &projection,
+                        stored: &stored,
+                        output: &output,
+                        pushdown: &pushdown,
+                        fetch: None,
+                    },
+                    &filter,
+                    session.task_ctx(),
+                )
+            };
+
+            // Warm visibility and the Vortex input before competing for the plan
+            // budget. The identical unpolled control must accept the wide range.
+            context
+                .base
+                .block_input(&file, &file.footers.base_input, false)
+                .await
+                .unwrap();
+            assert!(context.base.cache.decoded_for(&output).is_some());
+            let control = open(0..PATCH_ROWS, Some(width)).await.unwrap();
+            assert_eq!(control.end, width);
+            drop(control);
+
+            // Replay the partition's claims. Holding the reservation during SQL
+            // planning would narrow the target before decoded admission.
+            let before = trace.wide_declines();
+            let fills = context.base.cache.sample().work.fill_rows;
+            let mut batches = Vec::new();
+            for claim in claims {
+                let hold = MemoryConsumer::new("competing scan").register(pool);
+                // Two nonempty keys cost more than the two 512-byte plan headers.
+                hold.try_grow(limit - pool.reserved() - 1024).unwrap();
+                let candidate = (claim.start == 0).then_some(width);
+                let opened = open(claim.clone(), candidate).await.unwrap();
+                drop(hold);
+                assert_eq!(opened.end, claim.end);
+                batches.extend(opened.stream.try_collect::<Vec<_>>().await.unwrap());
+            }
+            assert_eq!(ids(&batches), expected);
+            assert_eq!(trace.wide_declines() - before, 1);
+            assert_eq!(trace.fallback_ranges(), ranges);
+            assert_eq!(context.base.cache.sample().work.fill_rows, fills);
+        }
+        disabled.base.cache.close().await;
+        context.base.cache.close().await;
+        drop((session, disabled, context, file));
+        fixture.db.close().await.unwrap();
+    }
+    assert_eq!(tasks, [1, 1, 2, 2]);
+}

@@ -615,6 +615,17 @@ impl Fixture {
     }
 
     async fn with_shards(file_rows: usize, shard_rows: usize) -> Self {
+        Self::with_value(
+            file_rows,
+            shard_rows,
+            serde_json::json!({
+                "mode":"nested","fields":{"payload":{"type":"utf8"}}
+            }),
+        )
+        .await
+    }
+
+    async fn with_value(file_rows: usize, shard_rows: usize, value: serde_json::Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = KivoConfig::default();
         config.wal.dir = dir.path().join("wal").to_string_lossy().into_owned();
@@ -641,7 +652,7 @@ impl Fixture {
         let spec = serde_json::from_value(serde_json::json!({
             "name":"scan_model", "columns":{"id":{"type":"uint64"},"v":{"type":"int64"}},
             "keys":{"pk":["id"],"scalar":["v"]}, "primary_key":"pk",
-            "value":{"mode":"nested","fields":{"payload":{"type":"utf8"}}}
+            "value":value
         }))
         .unwrap();
         let created = db
@@ -683,22 +694,39 @@ impl Fixture {
             let ids = self.rows..(self.rows + 512).min(end);
             let next = ids.end;
             let schema = relation::table_schema(self.table.read_view().unwrap().schema());
-            let payload: ArrayRef =
-                Arc::new(StringArray::from_iter_values(ids.clone().map(|id| {
-                    // Distinct strings make skipped payload blocks visible in byte counters.
-                    format!("{:016x}", id.wrapping_mul(0x9e3779b97f4a7c15)).repeat(16)
-                })));
-            let value = StructArray::new(
-                vec![Field::new("payload", DataType::Utf8, false)].into(),
-                vec![payload],
-                None,
-            );
+            let value: ArrayRef = if schema
+                .field(2)
+                .metadata()
+                .contains_key("kivodb.variant_encoding")
+            {
+                let input: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                    ids.clone().map(|id| id as i64),
+                ));
+                crate::storage::convert_dynamic(
+                    &Field::new("value", DataType::Int64, true),
+                    &input,
+                    &Default::default(),
+                )
+                .unwrap()
+                .1
+            } else {
+                let payload: ArrayRef =
+                    Arc::new(StringArray::from_iter_values(ids.clone().map(|id| {
+                        // Distinct strings make skipped payload blocks visible in byte counters.
+                        format!("{:016x}", id.wrapping_mul(0x9e3779b97f4a7c15)).repeat(16)
+                    })));
+                Arc::new(StructArray::new(
+                    vec![Field::new("payload", DataType::Utf8, false)].into(),
+                    vec![payload],
+                    None,
+                ))
+            };
             let records = RecordBatch::try_new(
                 schema,
                 vec![
                     Arc::new(UInt64Array::from_iter_values(ids.clone())),
                     Arc::new(Int64Array::from_iter_values(ids.map(|id| (id % 2) as i64))),
-                    Arc::new(value),
+                    value,
                 ],
             )
             .unwrap();

@@ -10,6 +10,8 @@ use crate::common::identity::TableHistory;
 struct State {
     reference: bool,
     force_residual: bool,
+    fallback_ranges: Vec<std::ops::Range<u64>>,
+    wide_declines: usize,
     json_rows: (usize, usize),
     refuse_resolution: bool,
     refuse_patch: bool,
@@ -126,6 +128,21 @@ impl Trace {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().column_work)
     }
 
+    pub(crate) fn wide_declines(&self) -> usize {
+        TRACES.lock().unwrap()[&self.0].wide_declines
+    }
+
+    pub(crate) fn fallback_ranges(&self) -> Vec<std::ops::Range<u64>> {
+        std::mem::take(
+            &mut TRACES
+                .lock()
+                .unwrap()
+                .get_mut(&self.0)
+                .unwrap()
+                .fallback_ranges,
+        )
+    }
+
     pub(crate) fn force_residual(&self, on: bool) {
         TRACES
             .lock()
@@ -174,6 +191,17 @@ pub(in crate::query) fn record(
             .push((file.into(), projection.map(ToString::to_string), filter));
     }
 }
+pub(in crate::query) fn fallback_range(
+    history: &TableHistory,
+    rows: std::ops::Range<u64>,
+    decoded_end: Option<u64>,
+) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
+        state.wide_declines += usize::from(decoded_end.is_some());
+        state.fallback_ranges.push(rows);
+    }
+}
+
 pub(in crate::query) fn force_residual(history: &TableHistory) -> bool {
     TRACES
         .lock()

@@ -686,3 +686,76 @@ async fn m9_reuse_does_not_open_untouched_shards() {
         );
     }
 }
+
+impl Shard {
+    pub(crate) async fn projected_statistics_fixture() -> (Layout, Arc<Shard>) {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = crate::directory::bbtree::ExactResources::new(Default::default()).unwrap();
+        let store = Arc::new(Store::default());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("min_1", DataType::Utf8, true),
+            Field::new("max_1", DataType::Utf8, true),
+            Field::new("nulls_1", DataType::UInt64, false),
+            Field::new("max_bytes_1", DataType::UInt64, false),
+            Field::new("dynamic_paths", DataType::Binary, true),
+        ]));
+        let layout = Layout::new("t", "h", schema.clone(), vec![]).unwrap();
+        let entries = (0..4096)
+            .map(|id| {
+                let mut file = entry(id, id, id);
+                let text = format!("{id:016x}").repeat(10);
+                let bound = Arc::new(StringArray::from(vec![
+                    (id % 3 != 0).then_some(text.as_str()),
+                ]));
+                let binary = (id % 5 != 0).then_some(text.as_bytes());
+                file.statistics = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        bound.clone(),
+                        bound,
+                        Arc::new(UInt64Array::from(vec![0])),
+                        Arc::new(UInt64Array::from(vec![160])),
+                        Arc::new(BinaryArray::from(vec![binary])),
+                    ],
+                )
+                .unwrap();
+                file
+            })
+            .collect::<Vec<_>>();
+        let shard = Arc::new(Shard::build(&layout, &entries).unwrap());
+        let limits = ArtifactCaps {
+            encoded: 16 << 20,
+            ..caps()
+        };
+        let bytes = shard.encode(limits).unwrap();
+        let stored = StoredShard {
+            object: store.save("zonemap-shard-0", bytes.clone()),
+            shard,
+        };
+        let files = store
+            .publish(
+                DirectoryKind::Files,
+                vec![Mutation {
+                    key: stored.shard.key(0).unwrap().directory_key(),
+                    value: Some(stored.leaf().unwrap()),
+                    expected: Default::default(),
+                }],
+                None,
+            )
+            .await;
+        let mut projection =
+            projection::Builder::new(&|| resources.projection_writer(dir.path())).unwrap();
+        projection.append(&stored, &bytes, |_| Ok(None)).unwrap();
+        let directory = projection
+            .finish(
+                Roots {
+                    files,
+                    ..Default::default()
+                },
+                &layout,
+                limits,
+            )
+            .unwrap();
+        (layout, directory.stored(0).unwrap().shard)
+    }
+}

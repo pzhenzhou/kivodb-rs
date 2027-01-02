@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures_util::FutureExt;
 
+use super::columns::retain_trimmed_statistics;
 use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidates, charge};
 use crate::checkpoint::analytics::format_error;
 use crate::checkpoint::compaction::catalog::{Catalog, FileChange};
@@ -676,7 +677,13 @@ impl<S: DataObjects + 'static> Ready<S> {
                     )
                     .map_err(format_error)?,
                 );
-                let patches = if let Some(trimmed) = trimmed {
+                let patches = if let Some(mut trimmed) = trimmed {
+                    retain_trimmed_statistics(
+                        &mut trimmed,
+                        self.cut.as_ref().and_then(|cut| cut.columns.get(&key)),
+                        &self.writer,
+                        &mut statistics_reservations,
+                    )?;
                     let refs = trimmed.patches.clone();
                     zonemap_entries.push(trimmed);
                     refs

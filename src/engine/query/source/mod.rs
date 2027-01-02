@@ -69,8 +69,10 @@ pub(super) use self::executor::QueryExecutor;
 use super::objects::{FileReader, QueryReads};
 use super::sample::ScanInput;
 use super::snapshot::{BlockVisibility, DeltaCoverage, FileVisibility, Visible, VisibleSelection};
+use crate::common::schema::LogicalType;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::storage::relation::arrow_type;
 use crate::storage::segment_checksum;
 
 /// One file task can advance two 8192-row splits. Exact PK reads must
@@ -151,6 +153,18 @@ pub(super) struct ScanOptions<'a> {
     pub output: &'a SchemaRef,
     pub pushdown: &'a Pushdown,
     pub fetch: Option<usize>,
+}
+
+/// Only the decoded cursor bounds full documents one block at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RangeWidth {
+    Ordinary(u64),
+    DecodedOnly(u64),
+}
+
+pub(super) struct OpenedRange {
+    pub stream: SendableRecordBatchStream,
+    pub end: u64,
 }
 
 /// Shared immutable inputs of all row-range tasks of one file.
@@ -236,7 +250,7 @@ impl FileScan {
         projection: &FileProjection,
         filter: &filter::ScanFilter,
         target: usize,
-    ) -> u64 {
+    ) -> RangeWidth {
         use crate::format::{PATCH_ROWS, SELECTION_PAGE_ROWS};
         let rows = PATCH_ROWS as usize;
         let fields = self.visibility.schema.fields();
@@ -244,27 +258,34 @@ impl FileScan {
             .with_inputs(&filter.inputs(), fields.len())
             .slots_or_all(fields.len());
         let mut bytes = filter.mask_bytes(rows) + rows / 2 + 512;
+        let mut decoded_only = false;
         for slot in slots {
-            let (index, ty, typed) = match slot {
-                ProjectionSlot::Virtual(v) => {
-                    let typed = v.typed_leaf(self.visibility.dynamic.as_deref());
-                    (v.source_index, v.target_type, typed)
-                }
-                ProjectionSlot::Real(i) => (
-                    i,
-                    crate::storage::relation::arrow_type(&fields[i].logical_type),
-                    false,
-                ),
+            let index = match &slot {
+                ProjectionSlot::Virtual(v) => v.source_index,
+                ProjectionSlot::Real(i) => *i,
             };
-            let patched = self.visibility.field_patched(fields[index].id);
+            let field = &fields[index];
+            let patched = self.visibility.field_patched(field.id);
             if self.visibility.file().data().row_count() > 2 * PATCH_ROWS
-                && fields[index].logical_type == crate::common::schema::LogicalType::Dynamic
-                && (!typed || patched)
+                && field.logical_type == LogicalType::Dynamic
             {
-                return PATCH_ROWS;
+                if patched {
+                    return RangeWidth::Ordinary(PATCH_ROWS);
+                }
+                match &slot {
+                    ProjectionSlot::Real(_) => decoded_only = true,
+                    ProjectionSlot::Virtual(v) if v.json_root() => decoded_only = true,
+                    ProjectionSlot::Virtual(v)
+                        if v.typed_leaf(self.visibility.dynamic.as_deref()) => {}
+                    _ => return RangeWidth::Ordinary(PATCH_ROWS),
+                }
             }
+            let ty = match slot {
+                ProjectionSlot::Virtual(v) => v.target_type,
+                ProjectionSlot::Real(_) => arrow_type(&field.logical_type),
+            };
             let Some(space) = sizing::conversion_space(&ty, rows) else {
-                return PATCH_ROWS;
+                return RangeWidth::Ordinary(PATCH_ROWS);
             };
             bytes = bytes
                 .saturating_add(space)
@@ -273,7 +294,13 @@ impl FileScan {
                 bytes = bytes.saturating_add(rows * size_of::<u64>())
             }
         }
-        (target / bytes.max(1)).clamp(1, SELECTION_PAGE_ROWS / rows) as u64 * PATCH_ROWS
+        let width =
+            (target / bytes.max(1)).clamp(1, SELECTION_PAGE_ROWS / rows) as u64 * PATCH_ROWS;
+        if decoded_only && width > PATCH_ROWS {
+            RangeWidth::DecodedOnly(width)
+        } else {
+            RangeWidth::Ordinary(width)
+        }
     }
 
     /// A projection has a single physical schema. Split a mixed scan lazily
@@ -328,25 +355,39 @@ impl BaseScan {
         &self,
         file: &FileScan,
         rows: Range<u64>,
+        decoded_end: Option<u64>,
         options: ScanOptions<'_>,
         filter: &Arc<filter::ScanFilter>,
         context: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream, EngineError> {
+    ) -> Result<OpenedRange, EngineError> {
         let options = ScanOptions {
             fetch: options.fetch.filter(|_| !filter.has_residual),
             ..options
         };
         let output = options.output;
         if options.fetch == Some(0) {
-            return Ok(empty(output));
+            return Ok(OpenedRange {
+                stream: empty(output),
+                end: rows.end,
+            });
         }
+        let candidate = rows.start..decoded_end.unwrap_or(rows.end);
         if let Some(cache) = self.cache.decoded_for(output)
             && let Some(stream) = self
-                .decoded(cache, file, &rows, &options, filter, None)
+                .decoded(cache, file, &candidate, &options, filter, None)
                 .await?
         {
-            return Ok(stream);
+            return Ok(OpenedRange {
+                stream,
+                end: candidate.end,
+            });
         }
+        #[cfg(test)]
+        crate::query::dynamic::probe::fallback_range(
+            file.visibility.schema.identity(),
+            rows.clone(),
+            decoded_end,
+        );
         let pool = self.reads.registration.memory();
         let charge = Arc::new(MemoryConsumer::new("scan segments").register(pool));
         let split = rows.start != 0 || rows.end != file.visibility.file().data().row_count();
@@ -361,7 +402,10 @@ impl BaseScan {
             }
         };
         let Visible::Rows(selection) = selection else {
-            return Ok(empty(output));
+            return Ok(OpenedRange {
+                stream: empty(output),
+                end: rows.end,
+            });
         };
         let opened = if split {
             self.block_input(file, &file.footers.base_input, false)
@@ -370,19 +414,22 @@ impl BaseScan {
         } else {
             self.open(file, charge.clone()).await?
         };
-        self.project(
-            file,
-            PreparedRows {
-                ordered: false,
-                opened,
-                selection,
-                rows,
-                charge,
-            },
-            options,
-            context,
-        )
-        .await
+        let end = rows.end;
+        let stream = self
+            .project(
+                file,
+                PreparedRows {
+                    ordered: false,
+                    opened,
+                    selection,
+                    rows,
+                    charge,
+                },
+                options,
+                context,
+            )
+            .await?;
+        Ok(OpenedRange { stream, end })
     }
 
     async fn block_visibility(&self, file: &FileScan) -> Result<Arc<BlockVisibility>, EngineError> {
