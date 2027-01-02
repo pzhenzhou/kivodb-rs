@@ -803,7 +803,7 @@ async fn full_manifest_queue_resumes_retired_history_after_cold_reopen_at_both_l
 }
 
 #[tokio::test]
-async fn pre_epoch_graph_begin_and_bootstrap_drain_reclaim_bytes_without_delete() {
+async fn pre_epoch_graph_begin_and_bootstrap_preserve_retirement_capacity() {
     for begun in [false, true] {
         let fixture = Fixture::new();
         let registry = Arc::new(Registry::default());
@@ -816,18 +816,11 @@ async fn pre_epoch_graph_begin_and_bootstrap_drain_reclaim_bytes_without_delete(
                 .unwrap();
         }
         let settings = fill_manifests(&fixture, &mut tx, true).await;
-        let blocked = if begun {
-            graph::step(&mut tx).await.map(|_| ())
+        if begun {
+            assert!(graph::step(&mut tx).await.unwrap());
         } else {
-            graph::begin(&mut tx, root, JobPhase::Add).await
-        };
-        assert!(matches!(
-            blocked,
-            Err(EngineError::CheckpointCapacity {
-                resource: "GC durable records",
-                ..
-            })
-        ));
+            graph::begin(&mut tx, root, JobPhase::Add).await.unwrap();
+        }
         tx.close().await.unwrap();
         drop(tx);
         let (owner, _) = start(&fixture, &registry, &settings).await;
@@ -836,8 +829,11 @@ async fn pre_epoch_graph_begin_and_bootstrap_drain_reclaim_bytes_without_delete(
         let mut tx = transaction(&fixture, fixture.reopen().await, settings);
         assert!(tx.current.graph_job().root().is_none());
         assert!(tx.current.graph().root().is_some());
-        assert!(tx.durable_bytes().await.unwrap() < tx.config.durable_record_bytes);
-        assert!(sweep(&tx).await.is_some());
+        assert_eq!(
+            tx.durable_bytes().await.unwrap(),
+            tx.config.durable_record_bytes
+        );
+        assert!(sweep(&tx).await.is_none());
         assert_eq!(fixture.store.maintenance.deletes.load(Ordering::SeqCst), 0);
         tx.close().await.unwrap();
     }
@@ -1070,4 +1066,66 @@ async fn graph_roots_do_not_request_rescans_on_unrelated_epoch_changes() {
     owner.close().await.unwrap();
     assert_eq!(lists.load(Ordering::SeqCst), 4);
     leases_released(&fixture);
+}
+
+#[tokio::test]
+async fn media_capacity_root_swap_at_capture_limit_keeps_shared_child() {
+    let fixture = Fixture::new();
+    let mut settings = config();
+    settings.max_objects = 1;
+    settings.list_page = 1;
+    settings.delete_concurrency = 1;
+    settings.validate().unwrap();
+    let registry = Arc::new(Registry::with_ledger(
+        fixture.ledger.clone(),
+        settings.clone(),
+    ));
+    let child = object(&fixture, "old/schema").await;
+    let first = owner_tests::root(&fixture, "old", &child, None, &[], 2).await;
+    let second = owner_tests::root(&fixture, "new", &child, None, &[], 3).await;
+    let mut tx = transaction(&fixture, initialize(&fixture).await, settings.clone());
+    graph::begin(&mut tx, first.clone(), JobPhase::Add)
+        .await
+        .unwrap();
+    while graph::step(&mut tx).await.unwrap() {}
+    tx.close().await.unwrap();
+    drop(tx);
+    let _pin = registry.root(second.clone()).unwrap();
+    let (owner, _) = start(&fixture, &registry, &settings).await;
+    owner.close().await.unwrap();
+    leases_released(&fixture);
+    let mut tx = transaction(&fixture, fixture.reopen().await, settings);
+    graph::check_child(&tx, &child).await.unwrap();
+    for (root, live) in [(first, false), (second, true)] {
+        assert_eq!(
+            tx.lookup(tx.current.graph(), graph::node_key(&root).unwrap())
+                .await
+                .unwrap()
+                .is_some(),
+            live
+        );
+    }
+    assert!(tx.current.graph_job().root().is_none());
+    tx.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn media_capacity_graph_preserves_full_retirement_queue() {
+    let fixture = Fixture::new();
+    let mut tx = transaction(&fixture, initialize(&fixture).await, config());
+    let settings = fill_manifests(&fixture, &mut tx, true).await;
+    let count = tx.work_count().unwrap();
+    let root = object(&fixture, "next/schema").await;
+    graph::begin(&mut tx, root, JobPhase::Add).await.unwrap();
+    while graph::step(&mut tx).await.unwrap() {}
+    tx.close().await.unwrap();
+    drop(tx);
+    let mut tx = transaction(&fixture, fixture.reopen().await, settings.clone());
+    assert_eq!(tx.work_count().unwrap(), count);
+    assert_eq!(
+        tx.durable_bytes().await.unwrap(),
+        settings.durable_record_bytes
+    );
+    assert!(tx.current.graph().root().is_some());
+    tx.close().await.unwrap();
 }

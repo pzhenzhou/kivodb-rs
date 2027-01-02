@@ -209,18 +209,19 @@ impl<S: DataObjects + 'static> Ready<S> {
                 )
                 .await?;
             }
+            let files = self
+                .file_metadata(state, &previous, zonemap_entries, &file_changes)
+                .await?;
             let catalog = self.table.upgrade().and_then(|table| {
                 prepare_compaction_catalog(
                     &table,
                     &previous,
                     generation,
+                    &files,
                     &file_changes,
                     |key, field, block| self.ordinal.as_ref()?.get(key)?.known(field, block),
                 )
             });
-            let files = self
-                .file_metadata(state, &previous, zonemap_entries, &file_changes)
-                .await?;
             return self.seal(
                 state,
                 &head,
@@ -819,22 +820,23 @@ impl<S: DataObjects + 'static> Ready<S> {
             self.exact_directory(state, &previous, target, primary_changes, &mut retired)
                 .await?
         };
-        let relocated = commit.map(|verified| Arc::new(verified.positions));
+        let relocated = commit.map(Arc::new);
         if let (Some(mapping), Some(lease)) = (&self.mapping, state.commit_lease.as_mut()) {
-            lease.keep_mapping(mapping.counts.iter().sum(), mapping.inputs.len());
+            lease.keep_mapping(mapping.inputs.len());
         }
+        let files = self
+            .file_metadata(state, &previous, zonemap_entries, &file_changes)
+            .await?;
         let catalog = self.table.upgrade().and_then(|table| {
             prepare_compaction_catalog(
                 &table,
                 &previous,
                 generation,
+                &files,
                 &file_changes,
                 |key, field, block| self.cut.as_ref()?.columns.get(key)?.known(field, block),
             )
         });
-        let files = self
-            .file_metadata(state, &previous, zonemap_entries, &file_changes)
-            .await?;
 
         let revisions = self
             .directory(
@@ -859,7 +861,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 revisions,
                 catalog,
                 relocation: self.mapping.clone().map(|mapping| Relocation {
-                    positions: relocated.expect("relocation commit"),
+                    verified: relocated.expect("relocation commit"),
                     mapping,
                     outputs: output_states,
                 }),

@@ -76,7 +76,7 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
             if manifest && status.is_none() {
                 let view = table.read_view().unwrap();
                 let source = view.directories().unwrap().files.as_ref().unwrap();
-                let reader = Reader {
+                let mut reader = Reader {
                     objects: s3.clone(),
                     definition: table.inner.definition.clone(),
                     format: view.history_format().unwrap().clone(),
@@ -89,9 +89,17 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
                     .await
                     .unwrap();
                 assert_eq!(loaded.files().unwrap(), source.files().unwrap());
-                assert_eq!(
-                    reader.reads.lock().unwrap().len(),
-                    2 + source.directory.shards.len()
+                use crate::storage::analytics::ObjectKind;
+                // This one-leaf fixture has one authenticated file directory
+                // pack, two markers and one metadata read per shard.
+                let reads = reader.reads.get_mut().unwrap();
+                let (pack, metadata) = reads.split_first().unwrap();
+                assert_eq!(*pack, ObjectKind::DirectoryPack);
+                assert_eq!(metadata.len(), 2 + source.directory.shards.len());
+                assert!(
+                    metadata
+                        .iter()
+                        .all(|kind| *kind == ObjectKind::FileMetadata)
                 );
             }
             assert_eq!(old.checkpoint_csn(), 0);

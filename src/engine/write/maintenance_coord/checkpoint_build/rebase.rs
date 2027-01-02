@@ -212,23 +212,23 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .value
                     .ok_or_else(|| corrupt("missing physical destination"))?;
                 let index = location.file.file_id().parse::<usize>().map_err(corrupt)?;
-                let origin = commit
-                    .origins
-                    .get(&(index, location.ordinal))
-                    .ok_or_else(|| corrupt("missing output origin"))?;
+                let (input, ordinal) = commit.origins.get(index, location.ordinal)?;
+                let deleted = commit.deleted[index]
+                    .binary_search(&location.ordinal)
+                    .is_ok();
                 keys.push(change.key);
-                origins.push((origin, location.stamp));
+                origins.push((input, ordinal, deleted, location.stamp));
             }
             let values = exact.lookup_batch(&keys, self.config.memory_bytes)?;
             if values.len() != keys.len() {
                 return Err(corrupt("compaction PK result association"));
             }
             count += values.len();
-            for ((origin, stamp), value) in origins.into_iter().zip(values) {
-                let same = value.as_ref().is_some_and(|loc| {
-                    loc.file == self.removed[origin.input] && loc.ordinal == origin.ordinal
-                });
-                if same == origin.deleted || (same && value.is_none_or(|loc| loc.stamp != stamp)) {
+            for ((input, ordinal, deleted, stamp), value) in origins.into_iter().zip(values) {
+                let same = value
+                    .as_ref()
+                    .is_some_and(|loc| loc.file == self.removed[input] && loc.ordinal == ordinal);
+                if same == deleted || (same && value.is_none_or(|loc| loc.stamp != stamp)) {
                     return Err(corrupt("compaction exact PK mismatch outside D_new"));
                 }
             }
@@ -921,11 +921,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             }
             let mut fallback = None;
             for (i, field, ordinal) in state.physical.affected(index) {
-                let records = &commit.positions[i];
-                let Ok(pos) = records.binary_search_by_key(&ordinal, |r| r.old_ordinal) else {
+                let Some(dest) = commit.lookup(i, ordinal) else {
                     continue;
                 };
-                let dest = records[pos].position;
                 let value = if let Some(value) = latest.remove(&(field, ordinal)) {
                     value
                 } else {

@@ -166,10 +166,7 @@ async fn check_and_queue(
             let service = table.service.clone();
             let start = {
                 let Ok(mut queue) = service.compaction_queue.lock() else {
-                    complete_check(
-                        &table,
-                        Err(checkpoint::corrupt("compaction queue poisoned")),
-                    );
+                    complete_check(&table, Err(failed()));
                     return;
                 };
                 if table.index_stopped.load(Ordering::Acquire)

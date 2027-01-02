@@ -1,12 +1,11 @@
 //! Revalidate a physical rewrite against the publication owner's current head.
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::catalog::{Catalog, Generation};
-use super::fanout::Bounds;
-use super::mapping::Mapping;
+use super::catalog::{self, Catalog, Generation};
+use super::fanout::{self, Bounds};
+use super::mapping::{Mapping, Origins, Position, Positions};
 use super::plan::Candidate;
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
@@ -24,16 +23,21 @@ pub(crate) enum Rejection {
 }
 
 pub(crate) struct Commit {
-    pub origins: BTreeMap<(usize, u64), Origin>,
-    pub positions: Vec<Vec<super::mapping::Record>>,
+    pub origins: Origins,
+    pub positions: Vec<Positions>,
     pub deleted: Vec<Vec<u64>>,
 }
-#[derive(Clone, Copy)]
-pub(crate) struct Origin {
-    pub input: usize,
-    pub ordinal: u64,
-    pub deleted: bool,
+impl Commit {
+    pub(crate) fn lookup(&self, input: usize, ordinal: u64) -> Option<Position> {
+        let position = self.positions.get(input)?.lookup(ordinal)?;
+        self.deleted
+            .get(position.output)?
+            .binary_search(&position.ordinal)
+            .is_err()
+            .then_some(position)
+    }
 }
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
     mapping: Arc<Mapping>,
@@ -67,7 +71,22 @@ pub(crate) async fn prepare(
     for old in &mapping.inputs {
         let key = crate::format::page::FileKey::from_file(old.data());
         *rejection = Rejection::ChangedBase;
-        let current = catalog.entries.get(&key.encoded()).ok_or_else(reject)?;
+        let current = if catalog.paged() {
+            let state = head
+                .files
+                .as_ref()
+                .ok_or_else(reject)?
+                .file(&key)
+                .map_err(crate::format::format_error)?
+                .ok_or_else(reject)?;
+            catalog::entry(state, None)?
+        } else {
+            catalog
+                .entries
+                .get(&key.encoded())
+                .cloned()
+                .ok_or_else(reject)?
+        };
         if current.state.data() != old.data() {
             return Err(reject());
         }
@@ -112,7 +131,8 @@ pub(crate) async fn prepare(
     let output_rows: Vec<_> = outputs.iter().map(|(_, rows)| *rows).collect();
     let commit = crate::resources::pressure::blocking(move || {
         let _lease = lease;
-        let mut origins = BTreeMap::new();
+        let origins = old_mapping.origins(&output_rows)?;
+        let mut covered = 0;
         let mut positions = Vec::with_capacity(added.len());
         let mut output_deleted = vec![Vec::new(); output_rows.len()];
         for (index, new_deleted) in added.iter().enumerate() {
@@ -122,9 +142,9 @@ pub(crate) async fn prepare(
             if reader.count != input.data().row_count() - input.deleted().cardinality() {
                 return Err(checkpoint::corrupt("compaction mapping coverage"));
             }
-            let mut resident = Vec::with_capacity(reader.count as usize);
+            let forward = old_mapping.positions(index)?;
             let mut previous = None;
-            let mut mapped_deletes = Vec::new();
+            let mut mapped_deletes = 0;
             for offset in 0..reader.count {
                 let record = reader.record(offset)?;
                 if old_deleted[index]
@@ -141,27 +161,20 @@ pub(crate) async fn prepare(
                 previous = Some(record.old_ordinal);
                 let is_deleted = new_deleted.binary_search(&record.old_ordinal).is_ok();
                 if is_deleted {
-                    mapped_deletes.push(record.old_ordinal);
+                    mapped_deletes += 1;
                     output_deleted[record.position.output].push(record.position.ordinal);
-                } else {
-                    resident.push(record);
                 }
-                if origins
-                    .insert(
-                        (record.position.output, record.position.ordinal),
-                        Origin {
-                            input: index,
-                            ordinal: record.old_ordinal,
-                            deleted: is_deleted,
-                        },
-                    )
-                    .is_some()
+                // Each output slot names exactly one origin. Strict input
+                // order and the reciprocal check establish injectivity.
+                if origins.get(record.position.output, record.position.ordinal)?
+                    != (index, record.old_ordinal)
                 {
-                    return Err(checkpoint::corrupt("duplicate compaction output mapping"));
+                    return Err(checkpoint::corrupt("non-reciprocal compaction mapping"));
                 }
+                covered += 1;
             }
-            positions.push(resident);
-            if mapped_deletes != *new_deleted {
+            positions.push(forward);
+            if mapped_deletes != new_deleted.len() {
                 return Err(checkpoint::corrupt("compaction D_new mapping coverage"));
             }
         }
@@ -170,7 +183,7 @@ pub(crate) async fn prepare(
         for positions in &mut output_deleted {
             positions.sort_unstable();
         }
-        if origins.len() as u64 != output_rows.iter().sum::<u64>() {
+        if origins.len() != covered {
             return Err(checkpoint::corrupt("compaction output mapping coverage"));
         }
         Ok::<_, EngineError>(Commit {
@@ -193,12 +206,24 @@ pub(crate) async fn prepare(
         .map(|input| Bounds::of(input))
         .collect();
     *rejection = Rejection::LostProgress;
+    let projection = catalog.intervals();
     let overlap = candidate.reason == super::plan::Reason::Overlap;
     if overlap {
-        let common = super::fanout::intersection(&inputs).ok_or_else(reject)?;
-        let witnesses = super::fanout::witnesses(&inputs, &files, &common);
+        let common = fanout::intersection(&inputs).ok_or_else(reject)?;
         let emitted: Vec<_> = outputs.iter().map(|(bounds, _)| bounds.clone()).collect();
-        if !super::fanout::separated(&emitted, &witnesses) {
+        let separated = if let Some(directory) = projection {
+            let mut hits = vec![0; emitted.len()];
+            let total = fanout::visit_witnesses(directory, &inputs, &common, |_, min, max| {
+                for (out, count) in emitted.iter().zip(&mut hits) {
+                    *count += usize::from(min <= out.max.as_slice() && out.min.as_slice() <= max);
+                }
+            })?;
+            hits.into_iter().all(|count| count <= total.div_ceil(2))
+        } else {
+            let witnesses = fanout::witnesses(&inputs, &files, &common);
+            fanout::separated(&emitted, &witnesses)
+        };
+        if !separated {
             return Err(reject());
         }
     }
@@ -213,7 +238,40 @@ pub(crate) async fn prepare(
         .iter()
         .flat_map(|b| [b.min.clone(), b.max.clone()])
         .collect();
-    let cells = super::fanout::scan_with(&files, &cuts, config.max_boundaries)?;
+    let mut cells = fanout::scan_with(&inputs, &cuts, config.max_boundaries)?;
+    // Outputs are pairwise disjoint. Where a selected input covers the
+    // cell, replacement cannot increase fanout. In a gap, any external
+    // overlap makes a new covering output unsafe, even over part of a cell.
+    // For strict improvement a single external witness also suffices.
+    for cell in &mut cells {
+        if cell.fanout > 1 {
+            continue;
+        }
+        let min = cell.bounds.min.as_slice();
+        let max = cell.bounds.max.as_slice();
+        let intersects = |(a, b): (&[u8], &[u8])| {
+            if cell.point {
+                a <= min && b >= min
+            } else {
+                a < max && b > min
+            }
+        };
+        let external = if let Some(directory) = projection {
+            directory
+                .intersections(min, max)
+                .map_err(crate::format::format_error)?
+                .filter(|range| intersects(*range))
+                .nth(cell.fanout)
+                .is_some()
+        } else {
+            files.iter().any(|file| {
+                file.live() > 0
+                    && !inputs.iter().any(|i| i.key == file.key)
+                    && intersects(file.bounds())
+            })
+        };
+        cell.fanout += usize::from(external);
+    }
     // Every added tombstone is still present in the output, so only
     // deletions already omitted at capture count as physical purges.
     if let Err(reason) = certify(
@@ -236,7 +294,7 @@ pub(crate) async fn prepare(
 // The sweep cuts at every old and new endpoint. An interval covers an
 // entire cell or none of its interior, even when the endpoints touch.
 fn certify(
-    cells: &[super::fanout::Segment],
+    cells: &[fanout::Segment],
     inputs: &[Bounds],
     outputs: &[Bounds],
     mut improved: bool,

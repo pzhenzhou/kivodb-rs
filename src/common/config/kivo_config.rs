@@ -193,7 +193,12 @@ impl KivoConfig {
                 .saturating_add(self.exact.local_bytes)
                 .saturating_add(self.query.spill.max_bytes)
                 .saturating_add(self.query.cache.disk_bytes)
-                .saturating_add(self.checkpoint.temp_bytes),
+                .saturating_add(self.installation_disk_bytes())
+                .saturating_add(
+                    self.compaction
+                        .temp_bytes
+                        .saturating_mul(self.compaction.workers as u64),
+                ),
         );
         let max_concurrent_query_operators = m_query
             .checked_div(self.query.operator_min_bytes)
@@ -402,6 +407,18 @@ impl KivoConfig {
         self.query.cache.validate()
     }
 
+    pub(crate) fn installation_disk_bytes(&self) -> u64 {
+        self.checkpoint
+            .temp_bytes
+            .saturating_mul(self.checkpoint.workers as u64)
+            .saturating_add(
+                self.analytics_write
+                    .temporary_bytes
+                    .saturating_mul(self.analytics_write.jobs as u64),
+            )
+            .saturating_add(self.exact_limits().shard)
+    }
+
     fn apply_disk_budgets(
         &mut self,
         b: &super::ResolvedBudgets,
@@ -412,7 +429,7 @@ impl KivoConfig {
         if !has("wal.max_disk_bytes") {
             self.wal.max_disk_bytes = b.wal_disk;
         }
-        let wal_headroom = (8 << 20) + self.wal.max_group_bytes;
+        let wal_headroom = WalConfig::CONTROL_BYTES.saturating_add(self.wal.max_group_bytes);
         if !has("wal.segment_bytes")
             && self.wal.segment_bytes.saturating_add(wal_headroom) > self.wal.max_disk_bytes
         {
@@ -444,18 +461,11 @@ impl KivoConfig {
                 (b.temp_disk / 2).max(self.analytics_write.file_bytes);
         }
 
-        let total = self
-            .wal
-            .max_disk_bytes
-            .saturating_add(self.exact.local_bytes)
-            .saturating_add(self.query.spill.max_bytes)
-            .saturating_add(self.query.cache.disk_bytes)
-            .saturating_add(self.checkpoint.temp_bytes);
-        if total > b.local_disk_space {
-            return Err(ConfigError::Message(format!(
-                "effective local disk budgets ({total}) exceed resources.local_disk_space ({})",
-                b.local_disk_space
-            )));
+        let protected = self.installation_disk_bytes();
+        if protected >= b.local_disk_space || self.wal.max_disk_bytes >= b.local_disk_space {
+            return Err(ConfigError::Message(
+                "local disk reserves exceed resources.local_disk_space".into(),
+            ));
         }
         Ok(())
     }

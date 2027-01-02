@@ -305,7 +305,7 @@ async fn m9_same_name_misses_isolate_catalog_grant_and_spill() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = KivoConfig::default();
     config.wal.dir = dir.path().display().to_string();
-    let spill = Spill::open(&config).unwrap();
+    let spill = Spill::open(&config, None).unwrap();
     let registry = Arc::new(Registry::default());
     let memory = QueryMemory::new(&config.query).unwrap();
     let work = Arc::new(PlanningWork::default());

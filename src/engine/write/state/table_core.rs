@@ -30,9 +30,11 @@ use crate::common::identity::{CommitPoint, OperationId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::{EngineError, UnknownCause};
 use crate::domain::record::RemapDemand;
+use crate::format::zonemap::Snapshot;
 use crate::gc;
 use crate::index::base::{OperationSource, PkSnapshot};
 use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
+use crate::resources::volume::Volume;
 use crate::resources::write_credit::{self, GrowthTier, WriteCreditWaiter};
 use crate::resources::{Lease, Ledger, ReservedPool, Retained};
 use crate::storage::analytics::{HistoryFormat, file_write};
@@ -314,6 +316,7 @@ pub(in crate::write) type Gate = GenericGate<Work>;
 
 /// Shared service runtime context with no upward orchestration dependencies.
 pub(crate) struct ServiceCore {
+    pub(in crate::write) maintenance_volume: Option<Arc<Volume>>,
     pub(in crate::write) pressure: crate::resources::pressure::Pressure,
     pub(in crate::write) executors: crate::runtime::Executors,
     /// Query registration, memory and the read-runtime entry of all tables.
@@ -1062,6 +1065,7 @@ pub(in crate::write) fn prepare_compaction_catalog(
     table: &Table,
     parent: &crate::directory::DirectorySnapshot,
     generation: u64,
+    files: &Arc<Snapshot>,
     changes: &[FileChange],
     known: impl Fn(&crate::format::page::FileKey, u64, u32) -> Option<bool>,
 ) -> Option<Result<Arc<Catalog>, EngineError>> {
@@ -1091,19 +1095,27 @@ pub(in crate::write) fn prepare_compaction_catalog(
     if previous.generation != Generation(parent.generation) {
         return Some(Err(crate::checkpoint::corrupt("catalog parent mismatch")));
     }
-    Some(
-        previous
-            .apply(
-                Generation(generation),
-                changes,
-                table.service.config.compaction.catalog_bytes,
-            )
-            .map(|mut catalog| {
-                catalog.update_ordinals(&previous, changes, &table.definition, known);
-                catalog.prepare_debt(&table.service.config.compaction);
-                Arc::new(catalog)
-            }),
-    )
+    let settings = &table.service.config.compaction;
+    let paged = || {
+        let mut next = (*previous).clone();
+        next.generation = Generation(generation);
+        next.bind(files.clone(), !changes.is_empty());
+        Some(Ok(Arc::new(next)))
+    };
+    if previous.paged() || files.directory.len() > Catalog::window_size(settings) {
+        return paged();
+    }
+    match previous.apply(Generation(generation), changes, settings.catalog_bytes) {
+        Ok(mut catalog) => {
+            catalog.update_ordinals(&previous, changes, &table.definition, known);
+            catalog.prepare_debt(settings);
+            Some(Ok(Arc::new(catalog)))
+        }
+        Err(EngineError::ResourceExhausted {
+            resource: "compaction catalog",
+        }) if files.directory.len() > 1 => paged(),
+        Err(error) => Some(Err(error)),
+    }
 }
 
 pub(super) fn checkpoint_debt(table: &Table) -> Result<(u64, u64, u64, u64), EngineError> {

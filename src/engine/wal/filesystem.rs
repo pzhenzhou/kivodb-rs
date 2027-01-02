@@ -8,17 +8,33 @@ use raft_engine::env::{DefaultFileSystem, FileSystem, Handle, Permission, WriteE
 
 type NativeHandle = <DefaultFileSystem as FileSystem>::Handle;
 type NativeWriter = <DefaultFileSystem as FileSystem>::Writer;
-#[derive(Default)]
+mod quota;
+pub(super) use quota::Quota;
 pub(super) struct MeasuredFs {
+    quota: Arc<Quota>,
     #[cfg(test)]
     pub fault: Arc<SyncFault>,
 }
+impl MeasuredFs {
+    pub(super) fn new(quota: Arc<Quota>) -> Self {
+        Self {
+            quota,
+            #[cfg(test)]
+            fault: Arc::default(),
+        }
+    }
+}
 pub(super) struct FileHandle {
+    charge: quota::FileCharge,
     inner: Arc<NativeHandle>,
     #[cfg(test)]
     fault: Arc<SyncFault>,
 }
-pub(super) struct FileWriter(NativeWriter);
+pub(super) struct FileWriter {
+    inner: NativeWriter,
+    handle: Arc<FileHandle>,
+    offset: u64,
+}
 impl FileSystem for MeasuredFs {
     type Handle = FileHandle;
     type Reader = <DefaultFileSystem as FileSystem>::Reader;
@@ -26,7 +42,8 @@ impl FileSystem for MeasuredFs {
 
     fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<FileHandle> {
         Ok(FileHandle {
-            inner: Arc::new(DefaultFileSystem.create(path)?),
+            inner: Arc::new(DefaultFileSystem.create(path.as_ref())?),
+            charge: self.quota.attach(path.as_ref())?,
             #[cfg(test)]
             fault: self.fault.clone(),
         })
@@ -34,14 +51,16 @@ impl FileSystem for MeasuredFs {
 
     fn open<P: AsRef<Path>>(&self, path: P, permission: Permission) -> io::Result<FileHandle> {
         Ok(FileHandle {
-            inner: Arc::new(DefaultFileSystem.open(path, permission)?),
+            inner: Arc::new(DefaultFileSystem.open(path.as_ref(), permission)?),
+            charge: self.quota.attach(path.as_ref())?,
             #[cfg(test)]
             fault: self.fault.clone(),
         })
     }
 
     fn delete<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
-        DefaultFileSystem.delete(path)
+        self.quota
+            .delete(path.as_ref(), || DefaultFileSystem.delete(path.as_ref()))
     }
 
     fn rename<P: AsRef<Path>>(&self, a: P, b: P) -> io::Result<()> {
@@ -53,12 +72,17 @@ impl FileSystem for MeasuredFs {
     }
 
     fn new_writer(&self, h: Arc<FileHandle>) -> io::Result<FileWriter> {
-        Ok(FileWriter(DefaultFileSystem.new_writer(h.inner.clone())?))
+        Ok(FileWriter {
+            inner: DefaultFileSystem.new_writer(h.inner.clone())?,
+            handle: h,
+            offset: 0,
+        })
     }
 }
 impl Handle for FileHandle {
     fn truncate(&self, offset: usize) -> io::Result<()> {
-        self.inner.truncate(offset)
+        self.charge
+            .truncate(offset as u64, || self.inner.truncate(offset))
     }
 
     fn file_size(&self) -> io::Result<usize> {
@@ -80,7 +104,13 @@ impl Handle for FileHandle {
 impl Write for FileWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let start = Instant::now();
-        let result = self.0.write(bytes);
+        self.handle
+            .charge
+            .grow(self.offset.saturating_add(bytes.len() as u64))?;
+        let result = self.inner.write(bytes);
+        if let Ok(n) = result {
+            self.offset += n as u64;
+        }
         super::measure::update(|s| {
             s.file_write += start.elapsed();
             if let Ok(n) = &result {
@@ -91,21 +121,36 @@ impl Write for FileWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.inner.flush()
     }
 }
 impl Seek for FileWriter {
     fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
-        self.0.seek(p)
+        self.offset = self.inner.seek(p)?;
+        Ok(self.offset)
     }
 }
 impl WriteExt for FileWriter {
     fn truncate(&mut self, n: usize) -> io::Result<()> {
-        self.0.truncate(n)
+        self.handle
+            .charge
+            .truncate(n as u64, || self.inner.truncate(n))?;
+        self.offset = n as u64;
+        Ok(())
     }
 
     fn allocate(&mut self, offset: usize, size: usize) -> io::Result<()> {
-        self.0.allocate(offset, size)
+        // Preallocation is optional. Actual writes always check the hard limit.
+        #[cfg(target_os = "linux")]
+        if self
+            .handle
+            .charge
+            .grow(offset.saturating_add(size) as u64)
+            .is_err()
+        {
+            return Ok(());
+        }
+        self.inner.allocate(offset, size)
     }
 }
 
@@ -164,4 +209,33 @@ impl SyncFault {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn media_capacity_wal_shared_growth_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let quota = Quota::new(100);
+    let fs = MeasuredFs::new(quota.clone());
+    let other = MeasuredFs::new(quota);
+    let mut writer = fs.new_writer(Arc::new(fs.create(&a).unwrap())).unwrap();
+    writer.write_all(&[7; 60]).unwrap();
+    drop(writer);
+    let reopened = fs.open(&a, Permission::ReadWrite).unwrap();
+    let mut second = other
+        .new_writer(Arc::new(other.create(&b).unwrap()))
+        .unwrap();
+    second.write_all(&[1; 40]).unwrap();
+    assert_eq!(
+        second.write(&[0]).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    reopened.truncate(30).unwrap();
+    second.write_all(&[2; 30]).unwrap();
+    drop(reopened);
+    fs.delete(a).unwrap();
+    second.write_all(&[3; 30]).unwrap();
+    assert_eq!(b.metadata().unwrap().len(), 100);
 }

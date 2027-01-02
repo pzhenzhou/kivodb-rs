@@ -816,7 +816,13 @@ mod tests {
     fn occupied() -> (Arc<QueryService>, MemoryReservation) {
         let config = KivoConfig::default();
         let service = Arc::new(
-            QueryService::new(&config, &Executors::current(), QueryObjects::unavailable()).unwrap(),
+            QueryService::new(
+                &config,
+                &Executors::current(),
+                QueryObjects::unavailable(),
+                &Default::default(),
+            )
+            .unwrap(),
         );
         let pool = service
             .memory

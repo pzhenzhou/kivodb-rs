@@ -9,6 +9,7 @@ use super::plan::{self, Candidate, Evaluation, PlanIdentity, Reason, Rejection, 
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
 use crate::domain::error::EngineError;
+use crate::format::zonemap::Directory;
 
 pub(crate) struct Selection {
     pub resume: Option<Cursor>,
@@ -97,6 +98,7 @@ pub(crate) fn evaluate(
     evaluate_set(
         inputs,
         files,
+        None,
         test_limits(config, false),
         config.target_rows,
         threshold,
@@ -105,9 +107,11 @@ pub(crate) fn evaluate(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_set(
     inputs: Vec<Arc<Entry>>,
     files: &[Arc<Entry>],
+    projection: Option<&Directory>,
     limits: Limits<'_>,
     pack_rows: usize,
     threshold: usize,
@@ -135,17 +139,26 @@ fn evaluate_set(
     let retirement = inputs.len() == 1 && inputs[0].live() == 0;
     let mut urgent = false;
     let mut witnesses = Vec::new();
+    let mut separator = None;
     let (reason, gain) = if inputs.len() == 1 {
         let file = &inputs[0];
-        let isolated = || {
-            !files.iter().any(|other| {
+        let isolated = || -> Result<bool, EngineError> {
+            if let Some(dir) = projection {
+                return Ok(dir
+                    .intersections(file.bounds().0, file.bounds().1)
+                    .map_err(crate::format::format_error)?
+                    .nth(1)
+                    .is_none());
+            }
+            Ok(!files.iter().any(|other| {
                 other.key != file.key
                     && other.live() > 0
                     && other.bounds().0 <= file.bounds().1
                     && file.bounds().0 <= other.bounds().1
-            })
+            }))
         };
-        if !(retirement || file.purge(config) || limits.quiet && file.deleted() > 0 && isolated()) {
+        if !(retirement || file.purge(config) || limits.quiet && file.deleted() > 0 && isolated()?)
+        {
             return rejected(Rejection::DeadRatio);
         }
         (Reason::DeadRows, file.deleted() as f64 / file.rows() as f64)
@@ -167,7 +180,18 @@ fn evaluate_set(
         {
             return rejected(Rejection::Unbalanced);
         }
-        witnesses = fanout::witnesses(&inputs, files, &common);
+        if let Some(directory) = projection {
+            let total = fanout::visit_witnesses(directory, &inputs, &common, |_, _, _| {})?;
+            if total >= 2 {
+                fanout::visit_witnesses(directory, &inputs, &common, |index, min, _| {
+                    if index == total / 2 {
+                        separator = Some(min.to_vec());
+                    }
+                })?;
+            }
+        } else {
+            witnesses = fanout::witnesses(&inputs, files, &common);
+        }
         (Reason::Overlap, 1.0 - 1.0 / inputs.len() as f64)
     } else {
         if inputs.len()
@@ -210,8 +234,9 @@ fn evaluate_set(
         *canonical_rejections += 1;
         return rejected(Rejection::MoreOutputs);
     }
-    let protected = fanout::gaps(&inputs, files);
+    let protected = fanout::gaps(&inputs, files, projection)?;
     let mut cuts: Vec<_> = protected.iter().map(|gap| gap.max.clone()).collect();
+    cuts.extend(separator);
     if witnesses.len() >= 2 {
         cuts.push(witnesses[witnesses.len() / 2].min.clone());
     }
@@ -319,6 +344,7 @@ enum Phase {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cursor {
     key: SearchKey,
+    pub(crate) window: usize,
     phase: Phase,
     start: usize,
     width: usize,
@@ -393,6 +419,7 @@ pub(crate) fn choose_for_rewrite(
 ) -> Result<Selection, EngineError> {
     let config = limits.config;
     let pack_rows = catalog.pack_rows(config);
+    let projection = catalog.intervals();
     let key = SearchKey {
         pack_rows,
         layout: catalog.layout,
@@ -412,12 +439,26 @@ pub(crate) fn choose_for_rewrite(
     };
     let mut cursor = limits.resume.filter(|c| c.key == key).unwrap_or(Cursor {
         key,
+        window: 0,
         phase: Phase::Retirement,
         start: 0,
         width: 1,
         blocked: false,
         deferred: false,
     });
+    let window;
+    let catalog = if projection.is_none() && catalog.entries.len() > Catalog::window_size(config) {
+        window = catalog.window(cursor.window, config)?;
+        &window
+    } else {
+        catalog
+    };
+    if cursor.window != catalog.window_start {
+        cursor.window = catalog.window_start;
+        cursor.phase = Phase::Retirement;
+        cursor.start = 0;
+        cursor.width = 1;
+    }
     let mut result = Selection {
         quiet: limits.quiet,
         candidate: None,
@@ -457,6 +498,7 @@ pub(crate) fn choose_for_rewrite(
             match evaluate_set(
                 vec![file.clone()],
                 &files,
+                projection,
                 limits,
                 pack_rows,
                 threshold,
@@ -573,6 +615,7 @@ pub(crate) fn choose_for_rewrite(
         let evaluation = evaluate_set(
             inputs,
             &files,
+            projection,
             limits,
             pack_rows,
             threshold,
@@ -603,10 +646,7 @@ pub(crate) fn choose_for_rewrite(
         if limits.automatic
             && !limits.quiet
             && candidate.reason == Reason::Overlap
-            && candidate
-                .inputs
-                .iter()
-                .any(|f| f.changed.is_some_and(|at| at.elapsed() < config.interval))
+            && catalog.cooling_down(&candidate.inputs, config)
         {
             result.deferred = true;
             continue;
@@ -639,6 +679,20 @@ pub(crate) fn choose_for_rewrite(
     }
     if let Some(plan) = &mut best {
         plan.allocation = allocation;
+    }
+    if best.is_none()
+        && result.resume.is_none()
+        && let Some(next) = catalog.next
+    {
+        result.resume = Some(Cursor {
+            key,
+            window: next,
+            phase: Phase::Retirement,
+            start: 0,
+            width: 1,
+            blocked: result.capacity_conflict,
+            deferred: result.deferred,
+        });
     }
     result.candidate = best;
     Ok(result)

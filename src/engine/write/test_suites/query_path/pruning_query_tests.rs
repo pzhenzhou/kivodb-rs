@@ -859,13 +859,14 @@ async fn t5_bloom_cancellation_drains_accepted_reads() {
     let running = task::spawn({
         let table = fixture.table.clone();
         async move {
-            table
+            let mut cursor = table
                 .query(QueryRequest {
                     visibility: Visibility::Indexed,
                     threads: NonZeroUsize::new(2),
                     ..QueryRequest::new("SELECT id FROM pruning_model WHERE id = 11")
                 })
-                .await
+                .await?;
+            cursor.next().await
         }
     });
     fixture

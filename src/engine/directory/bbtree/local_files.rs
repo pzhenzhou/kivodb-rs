@@ -8,11 +8,12 @@ use imbl::HashMap as PersistentMap;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::error::EngineError;
-use crate::resources::{Claim, Lease, Ledger};
+use crate::resources::volume::{ExactLease, Purpose, Volume};
+use crate::resources::{Claim, Ledger};
 
 struct Retired {
     path: PathBuf,
-    _lease: Option<Arc<Lease>>,
+    _lease: Option<Arc<ExactLease>>,
     next: Option<Box<Retired>>,
 }
 #[derive(Default)]
@@ -38,7 +39,7 @@ pub(super) struct Installed {
 }
 #[derive(Clone)]
 struct Charge {
-    lease: Arc<Lease>,
+    lease: Arc<ExactLease>,
     lower: Arc<[u8]>,
 }
 
@@ -76,11 +77,18 @@ impl Installed {
 pub(super) struct LocalFiles {
     ledger: Arc<Ledger>,
     limit: u64,
+    volume: Option<Arc<Volume>>,
     pending: Mutex<Pending>,
 }
 impl LocalFiles {
+    #[cfg(test)]
     pub fn new(ledger: Arc<Ledger>, limit: u64) -> Arc<Self> {
+        Self::with_volume(ledger, limit, None)
+    }
+
+    pub fn with_volume(ledger: Arc<Ledger>, limit: u64, volume: Option<Arc<Volume>>) -> Arc<Self> {
         Arc::new(Self {
+            volume,
             ledger,
             limit,
             pending: Mutex::new(Pending::default()),
@@ -95,7 +103,12 @@ impl LocalFiles {
         }
     }
 
-    fn charge(&self, path: &Path, bytes: u64) -> Result<Arc<Lease>, EngineError> {
+    fn charge(
+        &self,
+        path: &Path,
+        bytes: u64,
+        purpose: Purpose,
+    ) -> Result<Arc<ExactLease>, EngineError> {
         let installed = self
             .pending
             .lock()
@@ -111,7 +124,14 @@ impl LocalFiles {
         let lease = self
             .ledger
             .reserve(&mut self.ledger.lock(), claims, "exact shard build")?;
-        Ok(Arc::new(lease))
+        Ok(Arc::new(ExactLease {
+            component: lease,
+            space: self
+                .volume
+                .as_ref()
+                .map(|v| v.claim(bytes, purpose))
+                .transpose()?,
+        }))
     }
 
     /// Never create an unlink-on-drop owner for an existing file before
@@ -122,7 +142,7 @@ impl LocalFiles {
         bytes: u64,
         lower: &[u8],
     ) -> Result<OwnedFile, EngineError> {
-        let lease = self.charge(path, bytes)?;
+        let lease = self.charge(path, bytes, Purpose::Shared)?;
         let file = OwnedFile {
             path: path.to_owned(),
             lease: Some(lease),
@@ -241,11 +261,11 @@ impl Drop for LocalFiles {
 #[must_use]
 pub(super) struct OwnedFile {
     path: PathBuf,
-    lease: Option<Arc<Lease>>,
+    lease: Option<Arc<ExactLease>>,
     owner: Arc<LocalFiles>,
 }
 impl OwnedFile {
-    pub fn projection_lease(&self) -> Result<Arc<Lease>, EngineError> {
+    pub fn projection_lease(&self) -> Result<Arc<ExactLease>, EngineError> {
         self.lease.clone().ok_or_else(failed)
     }
 
@@ -256,12 +276,16 @@ impl OwnedFile {
     /// Reserve the complete output before the first write, including a partial
     /// file left by failed write/sync/validation. A file is charged only once.
     pub fn reserve(&mut self, bytes: u64) -> Result<(), EngineError> {
+        self.reserve_for(bytes, Purpose::Shared)
+    }
+
+    pub fn reserve_for(&mut self, bytes: u64, purpose: Purpose) -> Result<(), EngineError> {
         if self.lease.is_some() {
             return Err(EngineError::Conflict {
                 reason: "local file already charged".into(),
             });
         }
-        self.lease = Some(self.owner.charge(&self.path, bytes)?);
+        self.lease = Some(self.owner.charge(&self.path, bytes, purpose)?);
         Ok(())
     }
 }

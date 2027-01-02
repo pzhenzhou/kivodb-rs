@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use crate::checkpoint::LocalReady;
 use crate::checkpoint::build::{BuildExit, Directory, Failure, Input};
 use crate::checkpoint::compaction::catalog::Catalog;
+use crate::checkpoint::compaction::commit::Commit;
 use crate::checkpoint::compaction::mapping::Mapping;
 use crate::checkpoint::compaction::{AttemptStage, Readers};
 use crate::common::config::CheckpointConfig;
@@ -119,8 +120,8 @@ pub(crate) struct Frozen {
 
 #[derive(Clone)]
 pub(crate) struct Relocation {
-    /// Only live positions, validated in old ordinal order during freeze.
-    pub positions: Arc<Vec<Vec<crate::checkpoint::compaction::mapping::Record>>>,
+    /// Sealed maps and head-relative deletion evidence survive suffix retries.
+    pub verified: Arc<Commit>,
     pub mapping: Arc<Mapping>,
     pub outputs: Vec<FileState>,
 }

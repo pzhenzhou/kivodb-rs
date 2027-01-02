@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use super::local_files::LocalFiles;
 use super::shard::{Shard, ShardLayout, Value};
-use crate::common::config::ExactConfig;
+use crate::common::config::{ExactConfig, KivoConfig};
 use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 use crate::format::ObjectRef;
 use crate::resources::Ledger;
+use crate::resources::volume::Volume;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LayerKind {
@@ -151,12 +152,19 @@ impl ExactResources {
         Self::with_limit(config, Self::TARGET_BYTES)
     }
 
-    pub(crate) fn for_service(
-        config: &crate::common::config::KivoConfig,
+    #[cfg(test)]
+    pub(crate) fn for_service(config: &KivoConfig) -> Result<Arc<Self>, EngineError> {
+        Self::for_volume(config, None)
+    }
+
+    pub(crate) fn for_volume(
+        config: &KivoConfig,
+        volume: Option<Arc<Volume>>,
     ) -> Result<Arc<Self>, EngineError> {
-        Self::with_limit(
+        Self::construct(
             config.exact.clone(),
             Self::TARGET_BYTES.min(config.exact_limits().shard),
+            volume,
         )
     }
 
@@ -164,13 +172,21 @@ impl ExactResources {
         config: ExactConfig,
         shard_limit: u64,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::construct(config, shard_limit, None)
+    }
+
+    fn construct(
+        config: ExactConfig,
+        shard_limit: u64,
+        volume: Option<Arc<Volume>>,
+    ) -> Result<Arc<Self>, EngineError> {
         config
             .validate()
             .map_err(|error| EngineError::InvalidInput {
                 reason: error.to_string(),
             })?;
         let disk = Arc::new(Ledger::default());
-        let local_files = LocalFiles::new(disk.clone(), config.local_bytes);
+        let local_files = LocalFiles::with_volume(disk.clone(), config.local_bytes, volume);
         Ok(Arc::new(Self {
             #[cfg(test)]
             replay_limit: std::sync::OnceLock::new(),

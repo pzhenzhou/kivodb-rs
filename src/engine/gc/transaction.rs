@@ -332,13 +332,7 @@ impl<S: DataObjects> Transaction<S> {
         }
         let used = self.durable_bytes().await?;
         let next_bytes = self
-            .project_bytes(&[
-                &changes.work,
-                &changes.source,
-                &changes.graph,
-                &changes.jobs,
-                &changes.sweep,
-            ])
+            .project_bytes(&[&changes.work, &changes.source, &changes.sweep])
             .await?;
         failure::bound(
             "GC durable records",
@@ -416,6 +410,9 @@ impl<S: DataObjects> Transaction<S> {
         Ok(())
     }
 
+    /// The retirement queue owns the byte limit. Live edges and their DFS stack
+    /// have separate page, path, depth and candidate workspace bounds. An Add
+    /// must remain possible with a full retirement queue.
     pub(super) async fn durable_bytes(&mut self) -> Result<u64, EngineError> {
         if let Some(used) = self.durable_bytes {
             return Ok(used);
@@ -426,8 +423,6 @@ impl<S: DataObjects> Transaction<S> {
         for tree in [
             self.current.work(),
             self.current.source(),
-            self.current.graph(),
-            self.current.graph_job(),
             self.current.sweep(),
         ] {
             let mut cursor = None;

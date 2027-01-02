@@ -27,7 +27,7 @@ pub struct ResourceConfig {
     /// Total managed engine memory budget in bytes.
     /// When set, derives `M_maint`, `M_write`, `W_wait`, `M_query`, and `M_cache`.
     pub memory_limit: Option<u64>,
-    /// Total local disk budget across WAL, exact shards, query spill, disk cache, and temp files.
+    /// Per-volume local disk budget across WAL, exact shards, query spill, disk cache, and temp files.
     pub local_disk_space: Option<u64>,
     #[serde(skip)]
     pub(crate) applied: bool,
@@ -59,7 +59,7 @@ impl ResourceConfig {
     }
 }
 
-/// Static 5-partition memory and 5-partition disk budgets derived at startup.
+/// Memory partitions and disk limits derived at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedBudgets {
     pub memory_limit: u64,
@@ -91,7 +91,7 @@ pub struct CapacityProfile {
 }
 
 impl ResolvedBudgets {
-    /// Compute the deterministic 5-partition memory split and 5-partition disk split.
+    /// Compute the deterministic 5-partition memory split and disk defaults.
     pub fn partition(memory_limit: u64, local_disk_space: u64) -> Result<Self, ConfigError> {
         if memory_limit < MIN_MEMORY_LIMIT_BYTES {
             return Err(ConfigError::Message(format!(
@@ -130,15 +130,13 @@ impl ResolvedBudgets {
             )));
         }
 
-        let wal_disk = local_disk_space * 25 / 100;
-        let exact_disk = local_disk_space * 25 / 100;
-        let spill_disk = local_disk_space * 20 / 100;
-        let cache_disk = local_disk_space * 20 / 100;
-        let temp_disk = local_disk_space
-            .saturating_sub(wal_disk)
-            .saturating_sub(exact_disk)
-            .saturating_sub(spill_disk)
-            .saturating_sub(cache_disk);
+        // Component ceilings may overlap. The device ledger grants space
+        // only after protecting WAL, installation and recovery.
+        let wal_disk = (local_disk_space / 4).min(8 << 30);
+        let temp_disk = (local_disk_space / 10).min(4 << 30);
+        let exact_disk = local_disk_space;
+        let spill_disk = local_disk_space;
+        let cache_disk = local_disk_space / 5;
 
         Ok(Self {
             memory_limit,
@@ -401,4 +399,16 @@ mod startup_tests {
             assert!(error.contains("query.cache.memory_bytes"), "{error}");
         }
     }
+}
+
+#[test]
+fn media_capacity_exact_can_use_idle_space() {
+    let budgets = ResolvedBudgets::partition(512 << 20, 2 << 30).unwrap();
+    assert!(budgets.exact_disk > budgets.local_disk_space / 4);
+    let mut config = super::KivoConfig::default();
+    config.resources.memory_limit = Some(512 << 20);
+    config.resources.local_disk_space = Some(2 << 30);
+    config.resolve_resources().unwrap();
+    assert_eq!(budgets.exact_disk, config.exact.local_bytes);
+    assert_eq!(config.exact.local_bytes, 2 << 30);
 }

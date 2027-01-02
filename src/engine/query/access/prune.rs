@@ -234,6 +234,7 @@ impl PruningStatistics for ZonemapStatistics<'_> {
 }
 
 /// Only this query's remaining candidates receive Bloom reads.
+#[derive(Clone)]
 pub(in crate::query) struct BloomReader {
     pub(in crate::query) cache: Arc<ReadCache>,
     pub(in crate::query) reads: QueryReads,
@@ -272,7 +273,7 @@ struct ReadBloom {
 impl BloomReader {
     pub(super) async fn load(
         &self,
-        snapshot: &QuerySnapshot,
+        snapshot: &Arc<QuerySnapshot>,
         columns: &PruningColumns,
         predicate: &PruningPredicate,
         shard: &zonemap::Shard,
@@ -329,7 +330,7 @@ impl BloomReader {
                 resource: "query memory",
             })?;
         metadata.try_grow(bytes).map_err(error::from_datafusion)?;
-        let mut loaded = LoadedBlooms {
+        let loaded = LoadedBlooms {
             by_column: wanted
                 .iter()
                 .map(|(name, _)| {
@@ -364,14 +365,44 @@ impl BloomReader {
                 }
             }
         }
-        // Stop starting reads after an error, but drain already accepted reads.
-        // Each read keeps its registration and reservations until it completes.
+        if requests.is_empty() {
+            return Ok(None);
+        }
+        // A partition can disappear while its reads are suspended. Give the
+        // window one owner independent of the DataFusion stream. A closed
+        // receiver stops admission, but never drops an accepted read.
+        let reader = self.clone();
+        let snapshot = snapshot.clone();
+        let guard = self.reads.registration.track_blooms();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = reader.read_window(requests, wanted, loaded, &send).await;
+            let _ = send.send(result);
+            drop((reader, snapshot));
+            drop(guard);
+        });
+        receive
+            .await
+            .map_err(|error| EngineError::ComponentFailed {
+                component: "Bloom pruning",
+                reason: error.to_string(),
+            })?
+            .map(Some)
+    }
+
+    async fn read_window(
+        &self,
+        requests: Vec<BloomRequest>,
+        wanted: Vec<(String, crate::common::schema::KeyId)>,
+        mut loaded: LoadedBlooms,
+        send: &tokio::sync::oneshot::Sender<Result<LoadedBlooms, EngineError>>,
+    ) -> Result<LoadedBlooms, EngineError> {
         let stopped = AtomicBool::new(false);
         let mut pending = stream::iter(requests)
             .map(|request| {
                 let stopped = &stopped;
                 async move {
-                    if stopped.load(Ordering::Relaxed) {
+                    if send.is_closed() || stopped.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
                     match self.read(&request.object).await {
@@ -415,7 +446,7 @@ impl BloomReader {
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok(Some(loaded))
+        Ok(loaded)
     }
 
     async fn read(&self, object: &Arc<ObjectRef>) -> Result<ReadBloom, EngineError> {

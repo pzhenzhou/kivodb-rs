@@ -11,6 +11,7 @@ use crate::common::config::CompactionConfig;
 use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
+use crate::format::zonemap::{Directory, Snapshot};
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
 use crate::resources::{Claim, Lease, Ledger, Retained};
 use crate::storage::analytics::file_write::ClosingReason;
@@ -33,8 +34,9 @@ pub(crate) struct Accounting {
 }
 
 pub(crate) fn commit_bytes(rows: u64, inputs: usize) -> u64 {
-    rows.saturating_mul(256)
-        .saturating_add(inputs as u64 * 24 * 1024)
+    // One sequential reader and bounded validation scratch. The row
+    // count determines temporary file sizes, independent of this workspace.
+    inputs as u64 * 4096 + u64::from(rows != 0) * (32 << 10)
 }
 
 const STATE_BYTES: &str = "compaction state";
@@ -44,11 +46,12 @@ const STATE_BYTES: &str = "compaction state";
 pub(crate) struct CommitLease {
     charge: Arc<Lease>,
     full: u64,
+    rows: u64,
 }
 
 impl CommitLease {
     pub(super) fn verify(&self, rows: u64, inputs: usize) -> Result<(), EngineError> {
-        if self.full != commit_bytes(rows, inputs) {
+        if rows != self.rows || self.full != commit_bytes(rows, inputs) {
             return Err(checkpoint::corrupt("compaction moved row count"));
         }
         Ok(())
@@ -63,10 +66,9 @@ impl CommitLease {
         Ok(Retained::from_arc(self.charge.clone()))
     }
 
-    pub(crate) fn keep_mapping(&mut self, rows: u64, inputs: usize) {
+    pub(crate) fn keep_mapping(&mut self, inputs: usize) {
         if let Some(charge) = Arc::get_mut(&mut self.charge) {
-            let bytes = rows.saturating_mul(size_of::<super::mapping::Record>() as u64);
-            charge.shrink(STATE_BYTES, commit_bytes(0, inputs).saturating_add(bytes));
+            charge.shrink(STATE_BYTES, commit_bytes(0, inputs));
         }
     }
 }
@@ -88,6 +90,7 @@ impl Accounting {
         checkpoint::bound("compaction commit metadata", full, limit)?;
         Ok(CommitLease {
             charge: self.reserve(full)?,
+            rows,
             full,
         })
     }
@@ -254,6 +257,10 @@ pub(crate) struct Catalog {
     rows_per_file: usize,
     debt: Option<Debt>,
     pub ordinal_due: bool,
+    projection: Option<Arc<Snapshot>>,
+    pub(crate) window_start: usize,
+    pub(super) next: Option<usize>,
+    changed: Option<Instant>,
     pub entries: OrdMap<Vec<u8>, Arc<Entry>>,
     pub bytes: u64,
     accounting: Option<Arc<Accounting>>,
@@ -273,6 +280,10 @@ impl Catalog {
             rows_per_file,
             debt: None,
             ordinal_due: false,
+            projection: None,
+            window_start: 0,
+            next: None,
+            changed: None,
             entries: OrdMap::new(),
             bytes: 0,
             accounting,
@@ -454,7 +465,7 @@ impl Catalog {
 
     pub(crate) fn due(&self, config: &CompactionConfig, threshold: usize) -> bool {
         let debt = self.debt(config);
-        debt.purge || debt.small >= threshold || debt.peak >= threshold
+        self.paged() || debt.purge || debt.small >= threshold || debt.peak >= threshold
     }
 
     pub(crate) fn seed_schema(
@@ -515,6 +526,12 @@ impl Catalog {
             rows_per_file,
             accounting,
         );
+        if let Some(files) = &snapshot.files
+            && files.directory.len() > Self::window_size(config)
+        {
+            catalog.bind(files.clone(), false);
+            return Ok(catalog);
+        }
         let mut previous = None;
         while let Some(batch) = time::timeout_at(deadline, stream.next())
             .await
@@ -538,7 +555,22 @@ impl Catalog {
                     return Err(checkpoint::corrupt("compaction descriptor order"));
                 }
                 previous = Some(key);
-                catalog.insert(state, config.catalog_bytes)?;
+                match catalog.insert(state, config.catalog_bytes) {
+                    Ok(()) => {}
+                    Err(EngineError::ResourceExhausted {
+                        resource: "compaction catalog",
+                    }) if !catalog.entries.is_empty() => {
+                        catalog.bind(
+                            snapshot
+                                .files
+                                .clone()
+                                .ok_or_else(|| checkpoint::corrupt("catalog without projection"))?,
+                            false,
+                        );
+                        return Ok(catalog);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         let expected = snapshot
@@ -550,6 +582,110 @@ impl Catalog {
         }
         catalog.prepare_debt(config);
         Ok(catalog)
+    }
+}
+
+impl Catalog {
+    // Leave enough room for selected input and output cuts during certification.
+    pub(crate) fn window_size(config: &CompactionConfig) -> usize {
+        (config.max_boundaries / 2).max(1)
+    }
+
+    pub(super) fn intervals(&self) -> Option<&Directory> {
+        self.projection.as_ref().map(|snapshot| &snapshot.directory)
+    }
+
+    pub(super) fn cooling_down(&self, inputs: &[Arc<Entry>], config: &CompactionConfig) -> bool {
+        let recent = |at: Instant| at.elapsed() < config.interval;
+        self.changed.is_some_and(recent)
+            || inputs.iter().any(|input| input.changed.is_some_and(recent))
+    }
+
+    pub(crate) fn paged(&self) -> bool {
+        self.projection.is_some()
+    }
+
+    pub(crate) fn bind(&mut self, files: Arc<Snapshot>, changed: bool) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.projection = Some(files);
+        self.window_start = 0;
+        self.next = None;
+        self.debt = None;
+        self.ordinal_due = false;
+        if changed {
+            self.layout = self.generation;
+            self.descriptors = self.generation;
+            // Coalesce a burst of flushes. Repeated publication must not
+            // indefinitely postpone the entire directory.
+            self.changed.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// A window owns charged entries. The full directory stays on the sealed
+    /// projection. A partial window is never an authority for a missing key.
+    pub(crate) fn window(
+        &self,
+        start: usize,
+        config: &CompactionConfig,
+    ) -> Result<Self, EngineError> {
+        let mut page = Self::empty(
+            self.identity.clone(),
+            self.generation,
+            self.rows_per_file,
+            self.accounting.clone(),
+        );
+        page.layout = self.layout;
+        page.descriptors = self.descriptors;
+        page.projection = self.projection.clone();
+        page.changed = self.changed;
+        let count = self
+            .projection
+            .as_ref()
+            .map_or(self.entries.len(), |p| p.directory.len());
+        let start = if start < count { start } else { 0 };
+        page.window_start = start;
+        let end = count.min(start.saturating_add(Self::window_size(config)));
+        if let Some(files) = &self.projection {
+            for index in start..end {
+                let position = files
+                    .directory
+                    .file_position(index)
+                    .map_err(crate::format::format_error)?;
+                let stored = files
+                    .directory
+                    .stored(position.shard)
+                    .map_err(crate::format::format_error)?;
+                let row = files
+                    .scan_row(position, &stored.shard)
+                    .map_err(crate::format::format_error)?;
+                let state = files
+                    .scan_file(row, &stored.shard)
+                    .map_err(crate::format::format_error)?;
+                match page.insert(state, config.catalog_bytes) {
+                    Ok(()) => {}
+                    Err(EngineError::ResourceExhausted {
+                        resource: "compaction catalog",
+                    }) if !page.entries.is_empty() => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            for (key, file) in self.entries.iter().skip(start).take(end - start) {
+                page.bytes += file.charge;
+                page.entries.insert(key.clone(), file.clone());
+            }
+        }
+        let len = page.entries.len();
+        if start + len < count {
+            let overlap = config
+                .max_inputs
+                .saturating_sub(1)
+                .min(len.saturating_sub(1));
+            page.next = Some(start + len - overlap);
+        }
+        page.prepare_debt(config);
+        Ok(page)
     }
 }
 
@@ -638,6 +774,7 @@ fn m9_unified_commit_co_reservation() {
         (66_733_568, 1 << 20),
     ] {
         let rows = (full - 6 * 24576) / 256;
+        let full = commit_bytes(rows, 6);
         let account = Accounting {
             ledger: ledger.clone(),
             limit: full,
@@ -678,11 +815,11 @@ fn m9_unified_commit_co_reservation() {
         assert_eq!(ledger.used("file metadata"), resident);
         assert_eq!(ledger.used(STATE_BYTES), full);
         let reader = commit.prepare().unwrap();
-        commit.keep_mapping(0, 6);
+        commit.keep_mapping(6);
         assert_eq!(ledger.used(STATE_BYTES), full);
         drop(reader);
-        commit.keep_mapping(0, 6);
-        assert_eq!(ledger.used(STATE_BYTES), 6 * 24576);
+        commit.keep_mapping(6);
+        assert_eq!(ledger.used(STATE_BYTES), commit_bytes(0, 6));
         let other = account.reserve(1).unwrap();
         assert!(matches!(
             commit.prepare(),

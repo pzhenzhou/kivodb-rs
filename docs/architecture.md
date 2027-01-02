@@ -196,12 +196,14 @@ checkpoints take priority over optional compaction.
   coordinator's initial nice value, respectively, capped at 19. This applies
   to async and blocking workers. A worker that already has lower priority
   keeps it. These preferences do not guarantee a CPU share.
-- **Static memory and disk partitioning**: When operators set
-  `resources.memory_limit` or `resources.local_disk_space`, startup derives
-  five static memory partitions (maintenance, write buffer, wait queue, query
-  execution, read cache) and five local disk partitions (WAL, exact directory,
-  spill, read cache, temporary build space). When omitted, standalone subsystem
-  defaults remain in effect.
+- **Memory and local storage**. With `resources.memory_limit`, startup derives
+  five memory partitions for maintenance, write buffers, wait queues, query
+  execution and the read cache. With `resources.local_disk_space`, paths on
+  the same device share a disk budget. The WAL protects its maximum size.
+  Checkpoint workers, file writers and recovery have completion reserves.
+  Local PK files, projections, spill files and compaction borrow from the
+  remainder. The cache returns its space after device shutdown and truncation.
+  Component limits still apply. Omitted settings retain subsystem defaults.
 - **Cache receives the memory remainder**: Maintenance, write, wait, and query
   execution need bounded ceilings, whereas analytical latency scales directly
   with read-cache residency.

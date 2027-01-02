@@ -14,15 +14,20 @@ use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::query::error;
 use crate::query::registry::Registration;
+use crate::resources::volume::{Space, Volume};
 
 pub(in crate::query) struct Spill {
+    volume: Option<Arc<Volume>>,
     manager: Arc<DiskManager>,
 }
 
 impl Spill {
     /// Remove only the owned child and construct the shared ledger. The caller
     /// runs this on a blocking thread, before the database accepts queries.
-    pub(in crate::query) fn open(config: &KivoConfig) -> Result<Self, EngineError> {
+    pub(in crate::query) fn open(
+        config: &KivoConfig,
+        volume: Option<Arc<Volume>>,
+    ) -> Result<Self, EngineError> {
         let directory = Path::new(&config.wal.dir)
             .join(&config.query.spill.dir)
             .join("kivodb-spill");
@@ -38,6 +43,7 @@ impl Spill {
             .build()
             .map_err(|error| EngineError::LocalIo(Arc::new(io::Error::other(error))))?;
         Ok(Self {
+            volume,
             manager: Arc::new(manager),
         })
     }
@@ -54,6 +60,7 @@ impl Spill {
     ) -> Result<Arc<DiskManager>, EngineError> {
         DiskManagerBuilder::default()
             .with_mode(DiskManagerMode::Custom(Arc::new(QuerySpillFiles {
+                volume: self.volume.clone(),
                 shared: self.manager(),
                 registration,
             })))
@@ -64,6 +71,7 @@ impl Spill {
 }
 
 struct QuerySpillFiles {
+    volume: Option<Arc<Volume>>,
     shared: Arc<DiskManager>,
     registration: Arc<Registration>,
 }
@@ -72,6 +80,12 @@ impl TempFileFactory for QuerySpillFiles {
     fn create_temp_file(&self, description: &str) -> DataFusionResult<Arc<dyn SpillFile>> {
         let file: Arc<dyn SpillFile> = Arc::new(QuerySpillFile {
             file: self.shared.create_tmp_file(description)?,
+            space: self
+                .volume
+                .as_ref()
+                .map(|v| v.reserve(0).map(Arc::new))
+                .transpose()
+                .map_err(error::to_datafusion)?,
             registration: self.registration.clone(),
         });
         let path = file.path().ok_or_else(|| {
@@ -89,6 +103,7 @@ struct QuerySpillFile {
     // Rust drops fields in declaration order. Delete the file before releasing
     // the registration, so registry drain cannot finish while this file remains.
     file: Arc<dyn SpillFile>,
+    space: Option<Arc<Space>>,
     registration: Arc<Registration>,
 }
 
@@ -116,6 +131,41 @@ impl SpillFile for QuerySpillFile {
     }
 
     fn open_writer(&self) -> DataFusionResult<Box<dyn SpillWriter>> {
-        self.file.open_writer()
+        let inner = self.file.open_writer()?;
+        let Some(space) = self.space.clone() else {
+            return Ok(inner);
+        };
+        Ok(Box::new(Writer {
+            inner,
+            space,
+            bytes: self.file.size().unwrap_or_default(),
+        }))
+    }
+}
+struct Writer {
+    inner: Box<dyn SpillWriter>,
+    space: Arc<Space>,
+    bytes: u64,
+}
+impl io::Write for Writer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.space
+            .resize(self.bytes.saturating_add(data.len() as u64))
+            .map_err(io::Error::other)?;
+        let result = self.inner.write(data);
+        if let Ok(n) = result {
+            self.bytes += n as u64;
+        }
+        self.space.resize(self.bytes).map_err(io::Error::other)?;
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl SpillWriter for Writer {
+    fn finish(&mut self) -> DataFusionResult<()> {
+        self.inner.finish()
     }
 }

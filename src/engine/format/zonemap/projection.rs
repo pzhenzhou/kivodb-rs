@@ -29,8 +29,9 @@ pub(crate) struct Builder {
 // Object start, aligned IPC, IPC end, first row, data end, catalog
 // start, owners end, catalog end, old data start, old row base.
 const SHARD: usize = 80;
-// Nine u64 routes followed by the precomputed file identifier digest.
-const ROW: usize = 104;
+// Nine routes, identifier digest, upper key length and the row with the
+// greatest live upper key through this row. This is a private local format.
+const ROW: usize = 120;
 const ID: usize = 40;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -186,6 +187,7 @@ impl Builder {
             .and_then(|a| a.as_any().downcast_ref::<BinaryArray>());
         let ids = shard.ids().map_err(format_error)?;
         let lower = shard.lower().map_err(format_error)?;
+        let upper = shard.upper().map_err(format_error)?;
         for row in 0..shard.len() {
             let id = ids.value(row);
             let rows = shard.row_count(row).map_err(format_error)?;
@@ -200,6 +202,7 @@ impl Builder {
                 self.catalog.push(&hash)?;
             }
 
+            self.data.push(upper.value(row))?;
             let name = self.data.len;
             self.data.push(id.as_bytes())?;
             let cluster = self.data.len;
@@ -238,6 +241,7 @@ impl Builder {
                 ],
             )?;
             self.rows.push(&digest(id.as_bytes()))?;
+            fields(&mut self.rows, [upper.value(row).len() as u64, 0])?;
             offset = offset
                 .checked_add(rows)
                 .ok_or_else(|| corrupt("projection rows"))?;
@@ -362,7 +366,7 @@ impl Builder {
             self.data.push(&old.data[at(1)..at(2)])?;
             aggregate.deletions = Overrides::default();
             for (i, row) in rows.chunks_exact(ROW).enumerate() {
-                let name = number(row, 4);
+                let name = number(row, 4) - number(row, 13);
                 let selection = number(row, 7);
                 let field = |j| self.data.len + (number(row, j) - name);
                 let offsets = [field(4), field(5), field(6), field(7)];
@@ -438,7 +442,9 @@ impl Builder {
         })?;
         let shards = self.shards.seal(|_| Ok(()))?;
         let mut ids = self.ids;
+        let payload = self.data.seal(|_| Ok(()))?;
         let rows = self.rows.seal(|data| {
+            let mut maximum = None;
             let mut offset = 0u64;
             let mut routes = shards.chunks_exact(SHARD).enumerate().peekable();
             let mut base = 0u64;
@@ -449,7 +455,7 @@ impl Builder {
                     .map_or(data.len(), |(_, next)| number(next, 3) as usize * ROW);
                 let old_base = number(s, 9);
                 for row in data[start..end].chunks_exact_mut(ROW) {
-                    ids.push(&row[72..])?;
+                    ids.push(&row[72..104])?;
                     ids.push(&offset.to_le_bytes())?;
                     offset += ROW as u64;
                     let put = |r: &mut [u8], i: usize, n: u64| {
@@ -460,6 +466,11 @@ impl Builder {
                     for j in 4..9 {
                         put(row, j, number(s, 2) + (number(row, j) - number(s, 8)));
                     }
+                    let (_, upper, live) = interval(&payload, row);
+                    if live && maximum.is_none_or(|(_, old)| upper > old) {
+                        maximum = Some((offset, upper));
+                    }
+                    put(row, 14, maximum.map_or(0, |(end, _)| end));
                 }
                 let last = &data[end - ROW..end];
                 base = number(last, 2) + number(last, 3);
@@ -474,8 +485,11 @@ impl Builder {
             }
             Ok(())
         })?;
+        // A cached shard is unique by index. A short directory cannot hold
+        // four distinct headers, even when the deque allocates four slots.
+        let header_bytes = self.peak * CACHE_SLOTS.min(shards.len() / SHARD);
         let index = Index {
-            data: self.data.seal(|_| Ok(()))?,
+            data: payload,
             shards,
             rows,
             catalog: self.catalog.seal(|_| Ok(()))?,
@@ -485,13 +499,13 @@ impl Builder {
             cache: Mutex::new(ShardCache {
                 slots: Default::default(),
                 used: 0,
-                limit: self.peak * CACHE_SLOTS,
+                limit: header_bytes,
             }),
             #[cfg(test)]
             fixture: Default::default(),
         };
         let directory = Directory {
-            route_bytes: self.peak * CACHE_SLOTS
+            route_bytes: header_bytes
                 + CACHE_SLOTS * size_of::<(usize, StoredShard)>()
                 + self.maxima.capacity() * 24
                 + std::mem::size_of::<Index>(),
@@ -792,5 +806,50 @@ impl Directory {
         }
         self.trees.counts()?;
         Ok(())
+    }
+}
+
+fn interval<'a>(data: &'a [u8], row: &[u8]) -> (&'a [u8], &'a [u8], bool) {
+    let name = number(row, 4) as usize;
+    let lower = &data[number(row, 5) as usize..number(row, 6) as usize];
+    let upper = &data[name - number(row, 13) as usize..name];
+    let live = number(row, 7) == number(row, 8)
+        || number(&data[number(row, 7) as usize..], 0) < number(row, 3);
+    (lower, upper, live)
+}
+impl Directory {
+    pub(crate) fn file_position(&self, index: usize) -> Result<FilePosition, FormatError> {
+        let projection = self.shards.projected.as_ref().ok_or_else(bad)?;
+        let row = projection
+            .rows
+            .as_chunks::<ROW>()
+            .0
+            .get(index)
+            .ok_or_else(bad)?;
+        Ok(FilePosition {
+            shard: number(row, 0) as usize,
+            row: number(row, 1) as usize,
+        })
+    }
+
+    /// Enumerate live intersections in cluster order without opening shards.
+    /// Prefix maxima include intervals that started before the search window.
+    pub(crate) fn intersections<'a>(
+        &'a self,
+        lower: &'a [u8],
+        upper: &[u8],
+    ) -> Result<impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a, FormatError> {
+        let projection = self.shards.projected.as_ref().ok_or_else(bad)?;
+        let rows = projection.rows.as_chunks::<ROW>().0;
+        let data = &projection.data;
+        let end = rows.partition_point(|row| interval(data, row).0 <= upper);
+        let start = rows[..end].partition_point(|row| {
+            let offset = number(row, 14) as usize;
+            offset == 0 || interval(data, &projection.rows[offset - ROW..offset]).1 < lower
+        });
+        Ok(rows[start..end].iter().filter_map(move |row| {
+            let (min, max, live) = interval(data, row);
+            (live && max >= lower).then_some((min, max))
+        }))
     }
 }

@@ -19,6 +19,7 @@ use crate::directory::bbtree::{ExactResources, local};
 use crate::domain::error::EngineError;
 use crate::protection::Registry;
 use crate::query::{QueryObjects, QueryService};
+use crate::resources::volume::Volumes;
 use crate::resources::{Claim, Ledger, ReservedPool};
 use crate::runtime::Executors;
 use crate::wal::{WalExecutor, WalStore};
@@ -304,14 +305,16 @@ impl WriteService {
         let maintenance_lane = MaintenanceLane::new(Arc::new(|table| {
             Box::pin(async move { maintenance::turn(&table).await })
         }));
-        let queries = Arc::new(QueryService::new(config, &executors, queries)?);
+        let volumes = Volumes::new(config)?;
+        let queries = Arc::new(QueryService::new(config, &executors, queries, &volumes)?);
         let core = Arc::new(ServiceCore {
             pressure: crate::resources::pressure::Pressure::for_host(
                 queries.demand(),
                 config.threads.groups().map_err(input::invalid)?,
             ),
             exact_maintenance: Default::default(),
-            exact_resources: ExactResources::for_service(config)?,
+            exact_resources: ExactResources::for_volume(config, volumes.exact.clone())?,
+            maintenance_volume: volumes.exact,
             exact_work: Arc::new(Semaphore::new(1)),
             exact_lookups: Arc::new(Semaphore::new(
                 config.write.index_workers + config.checkpoint.workers,

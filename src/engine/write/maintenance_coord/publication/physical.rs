@@ -81,7 +81,7 @@ pub(super) async fn prepare(
     if snapshot.identity != parent.identity
         || snapshot.checkpoint != parent.checkpoint
         || parent.generation.checked_add(1) != Some(snapshot.generation)
-        || relocation.positions.len() != relocation.mapping.inputs.len()
+        || relocation.verified.positions.len() != relocation.mapping.inputs.len()
     {
         return Err(checkpoint::corrupt("physical parent"));
     }
@@ -149,11 +149,10 @@ async fn remap(
             &relocation.mapping.inputs,
             &relocation.outputs,
             |input, ord| {
-                let records = &relocation.positions[input];
-                let index = records
-                    .binary_search_by_key(&ord, |r| r.old_ordinal)
-                    .map_err(|_| checkpoint::corrupt("uncovered live physical position"))?;
-                let position = records[index].position;
+                let position = relocation
+                    .verified
+                    .lookup(input, ord)
+                    .ok_or_else(|| checkpoint::corrupt("uncovered live physical position"))?;
                 Ok((position.output, position.ordinal))
             },
             lease,

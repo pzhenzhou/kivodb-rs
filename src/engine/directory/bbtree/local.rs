@@ -16,6 +16,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::references;
 use crate::object_store::{self, ObjectIdentity};
+use crate::resources::volume::Purpose;
 
 const INSTALLED: &str = "installed.json";
 const CONTROL_BYTES: u64 = 4096;
@@ -330,7 +331,7 @@ impl super::ExactResources {
         directory: &Path,
     ) -> Result<crate::resources::projection::Writer, EngineError> {
         fs::create_dir_all(directory).map_err(io)?;
-        let scratch = self.coverage_file(directory, 1)?;
+        let scratch = self.scratch(directory, 1, Purpose::Shared)?;
         Ok(crate::resources::projection::Writer::new(
             scratch.file,
             scratch._owner.projection_lease()?,
@@ -343,9 +344,18 @@ impl super::ExactResources {
         directory: &Path,
         bytes: u64,
     ) -> Result<Scratch, EngineError> {
+        self.scratch(directory, bytes, Purpose::Recovery)
+    }
+
+    fn scratch(
+        &self,
+        directory: &Path,
+        bytes: u64,
+        purpose: Purpose,
+    ) -> Result<Scratch, EngineError> {
         let path = directory.join(format!("{}.coverage", Uuid::new_v4().simple()));
         let mut owner = self.local_files.own(path.clone());
-        owner.reserve(bytes)?;
+        owner.reserve_for(bytes, purpose)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)

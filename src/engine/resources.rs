@@ -5,6 +5,7 @@ pub(crate) mod encoding;
 pub(crate) mod pressure;
 pub(crate) mod projection;
 pub(crate) mod upload;
+pub(crate) mod volume;
 pub(crate) mod write_credit;
 
 use std::collections::HashMap;

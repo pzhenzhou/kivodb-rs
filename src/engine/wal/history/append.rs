@@ -116,6 +116,9 @@ impl HistoryLog {
                 batch.approximate_size() as u64,
                 i32::MAX as u64,
             )?;
+            self.shared
+                .quota
+                .check_append(batch.approximate_size() as u64)?;
             measure::update(|m| {
                 m.framing = framing.elapsed();
                 m.entry_copy_bytes = prepared.encoded_bytes;

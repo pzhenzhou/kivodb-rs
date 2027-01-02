@@ -133,8 +133,8 @@ pub struct GcConfig {
     pub delete_concurrency: usize,
     /// Current durable work rows; completed rows do not consume this capacity.
     pub durable_objects: usize,
-    /// Logical payload of the five durable indexes. IPC page/pack envelopes
-    /// have separate format caps; this is not a remote-storage or RSS limit.
+    /// Logical payload of retirement work, source and sweep records. Graph pages
+    /// and graph transactions have separate read and workspace limits.
     pub durable_record_bytes: u64,
     /// Scratch capacity reserved before dispatch for completion transactions.
     pub completion_bytes: u64,

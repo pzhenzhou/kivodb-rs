@@ -6,6 +6,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Utilization, io};
 use crate::domain::error::EngineError;
+use crate::resources::volume::Space;
 use crate::visibility::ReadView;
 
 /// A reservation follows files through success and failed cleanup, not observers.
@@ -14,6 +15,7 @@ pub(crate) struct Directory {
     pub bytes: u64,
     pub(super) owned: bool,
     job: Option<Arc<crate::resources::pressure::Job>>,
+    space: Option<Space>,
     permit: Option<OwnedSemaphorePermit>,
 }
 impl Directory {
@@ -23,8 +25,14 @@ impl Directory {
             bytes: 0,
             owned: false,
             job: None,
+            space: None,
             permit: Some(permit),
         }
+    }
+
+    pub(crate) fn with_space(mut self, space: Option<Space>) -> Self {
+        self.space = space;
+        self
     }
 
     pub(crate) fn with_job(mut self, job: Arc<crate::resources::pressure::Job>) -> Self {
@@ -66,6 +74,7 @@ impl Directory {
             bytes: self.bytes,
             owned: false,
             job: None,
+            space: None,
             permit: None,
         };
         let mut owned = std::mem::replace(self, placeholder);
@@ -93,6 +102,7 @@ impl Directory {
             self.owned = false;
         }
         self.bytes = 0;
+        self.space.take();
         self.permit.take();
         Ok(())
     }

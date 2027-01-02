@@ -378,7 +378,12 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     output.mapping = Some(
         directory
             .blocking(move |directory| {
-                mapping.append(vec![Vec::new(); mapping.inputs.len()], directory, limit)?;
+                mapping.append(
+                    vec![Vec::new(); mapping.inputs.len()],
+                    &[],
+                    directory,
+                    limit,
+                )?;
                 Ok(mapping)
             })
             .await?,
@@ -593,10 +598,11 @@ impl Output {
         *stage = AttemptStage::Merge;
         let mut mapping = self.mapping.take().expect("build mapping");
         let mut records = vec![Vec::new(); mapping.inputs.len()];
-        let mut origins = std::mem::take(&mut self.origins).into_iter();
+        let origins = std::mem::take(&mut self.origins);
+        let mut source = origins.iter().copied();
         for (index, file) in self.files.iter().enumerate().skip(first_output) {
             for ordinal in 0..file.rows {
-                let (input, old_ordinal) = origins
+                let (input, old_ordinal) = source
                     .next()
                     .ok_or_else(|| crate::checkpoint::corrupt("mapping output count"))?;
                 records[input].push(Record {
@@ -608,14 +614,14 @@ impl Output {
                 });
             }
         }
-        if origins.next().is_some() {
+        if source.next().is_some() {
             return Err(crate::checkpoint::corrupt("mapping excess rows"));
         }
         let limit = config.temp_bytes;
         self.mapping = Some(
             directory
                 .blocking(move |directory| {
-                    mapping.append(records, directory, limit)?;
+                    mapping.append(records, &origins, directory, limit)?;
                     Ok(mapping)
                 })
                 .await?,

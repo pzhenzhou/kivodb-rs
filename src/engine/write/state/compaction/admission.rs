@@ -90,11 +90,9 @@ impl State {
         let allowed = (u128::from(config.input_bytes) * u128::from(available)
             / u128::from(config.memory_bytes)) as u64;
         pass.settings.input_bytes = pass.settings.input_bytes.min(allowed);
-        let fixed = checkpoint::compaction::catalog::commit_bytes(0, config.max_inputs);
-        let per_row = checkpoint::compaction::catalog::commit_bytes(1, 0);
-        pass.moved_rows = pass
-            .moved_rows
-            .min(available.saturating_sub(fixed) / per_row);
+        if available < checkpoint::compaction::catalog::commit_bytes(1, config.max_inputs) {
+            pass.moved_rows = 0;
+        }
         self.search.constrained = pass.settings.input_bytes < self.budget;
         self.search.capacity = available;
     }

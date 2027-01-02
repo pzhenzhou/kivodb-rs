@@ -326,8 +326,8 @@ impl CheckpointConfig {
 ///
 /// The WAL enforces record/group/mutation/decode limits and `max_open_logs`.
 /// `segment_bytes` sets each backend target file size. WalExecutor enforces
-/// buffer reservations and global physical concurrency. Disk quota and recycling
-/// settings remain reserved; optional history watermarks live in BacklogConfig.
+/// buffer reservations and global physical concurrency. History backends share a WAL disk quota.
+/// Recycling remains disabled; optional history watermarks live in BacklogConfig.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WalConfig {
@@ -342,7 +342,7 @@ pub struct WalConfig {
     /// Per-record decode charge: envelope bytes plus eight bytes per IPC field-node element.
     /// This excludes backend physical recovery buffers and is not a process memory limit.
     pub max_decode_bytes: u64,
-    /// Reserved for integration. The standalone WAL does not enforce a disk quota.
+    /// Aggregate byte limit on raft-engine files, including rewrite files.
     pub max_disk_bytes: u64,
     /// Reserved for future disk admission and maintenance.
     pub high_watermark_percent: usize,
@@ -376,6 +376,9 @@ impl Default for WalConfig {
 }
 
 impl WalConfig {
+    /// Reserve control writes even when data appends reach the disk limit.
+    pub(crate) const CONTROL_BYTES: u64 = 8 << 20;
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         ensure(
             !self.dir.is_empty() && self.dir.trim() == self.dir && !self.dir.contains('\0'),
@@ -404,7 +407,7 @@ impl WalConfig {
                 && self.max_disk_bytes
                     >= self
                         .segment_bytes
-                        .saturating_add(8 * 1024 * 1024)
+                        .saturating_add(Self::CONTROL_BYTES)
                         .saturating_add(self.max_group_bytes),
             "wal segment/disk limits must reserve group, control records, framing, and replacement space",
         )?;

@@ -84,6 +84,9 @@ impl RecordCursor for QueryCursor {
             None => Err(closed_error(registration)),
             }
         };
+        if terminal.is_err() {
+            registration.drain_blooms().await;
+        }
         self.receiver.close();
         while self.receiver.try_recv().is_ok() {}
         self.state = CursorState::Finished(terminal.clone());
@@ -106,47 +109,55 @@ fn closed_error(registration: &Registration) -> EngineError {
     }
 }
 
-/// Forward a planned stream to the cursor until it ends, fails, is cancelled,
-/// or the cursor is released.
+/// Consume the stream before the producer publishes the terminal message.
 pub(crate) async fn forward(
     mut stream: impl Stream<Item = Result<RecordBatch, EngineError>> + Unpin,
-    sender: mpsc::Sender<Message>,
+    sender: &mpsc::Sender<Message>,
     registration: &Registration,
-) {
+) -> Result<(), EngineError> {
     loop {
-        let message = tokio::select! {
+        let batch = tokio::select! {
             biased;
-            () = registration.cancelled() => Err(registration.stop_reason()),
-            next = stream.next() => next.transpose(),
+            () = registration.cancelled() => return Err(registration.stop_reason()),
+            next = stream.next() => next.transpose()?,
         };
-        let message = match message {
-            Ok(Some(batch)) => Message::Batch(batch),
-            Ok(None) => Message::Finished,
-            Err(error) => {
-                registration.fail("query -> forward", &error);
-                return;
-            }
+        let Some(batch) = batch else {
+            return Ok(());
         };
-        let finished = matches!(message, Message::Finished);
-        tokio::select! {
-            biased;
-            () = registration.cancelled() => {
-                registration.fail("query -> forward", &registration.stop_reason());
-                return;
-            }
-            sent = sender.send(message) => {
-                if sent.is_err() {
-                    registration.fail("query -> forward", &EngineError::Cancelled);
-                    return;
-                }
-            }
-        }
-        if finished {
-            log::debug!(target: "kivodb::query", query_id:display = registration.id(); "query stream finished");
-            registration.set_state(QueryState::Finishing);
+        reserve(sender, registration)
+            .await?
+            .send(Message::Batch(batch));
+    }
+}
+
+async fn reserve<'a>(
+    sender: &'a mpsc::Sender<Message>,
+    registration: &Registration,
+) -> Result<mpsc::Permit<'a, Message>, EngineError> {
+    tokio::select! {
+        biased;
+        () = registration.cancelled() => Err(registration.stop_reason()),
+        permit = sender.reserve() => permit.map_err(|_| EngineError::Cancelled),
+    }
+}
+
+pub(crate) async fn finish(sender: &mpsc::Sender<Message>, registration: Arc<Registration>) {
+    registration.drain_blooms().await;
+    if let Err(error) = registration.finish_scan() {
+        registration.fail("query -> retire file identities", &error);
+        return;
+    }
+    let permit = match reserve(sender, &registration).await {
+        Ok(permit) => permit,
+        Err(error) => {
+            registration.fail("query -> finish", &error);
             return;
         }
-    }
+    };
+    registration.set_state(QueryState::Finishing);
+    log::debug!(target: "kivodb::query", query_id:display = registration.id(); "query stream finished");
+    drop(registration);
+    permit.send(Message::Finished);
 }
 
 #[cfg(test)]
@@ -155,6 +166,47 @@ mod tests {
     use futures_util::{poll, stream};
 
     use super::*;
+
+    #[tokio::test]
+    async fn eos_releases_opened_files_while_registration_is_still_observed() {
+        let registration = crate::query::tests::registration();
+        let object = Arc::new(
+            crate::format::ObjectRef::new(
+                "rust-analytics-1/checkpoint/budget/file-0".into(),
+                "v1".into(),
+                512,
+                [1; 32],
+                crate::format::ObjectKind::Data,
+            )
+            .unwrap(),
+        );
+        registration.record_scan_file(&object).unwrap();
+        assert!(registration.memory().reserved() > 0);
+        let (sender, receiver) = mpsc::channel(1);
+        let mut cursor = QueryCursor::new(receiver, registration.clone());
+        finish(&sender, registration.clone()).await;
+        assert!(cursor.next().await.unwrap().is_none());
+        assert_eq!(registration.opened_count(), 0);
+        assert_eq!(registration.memory().reserved(), 0);
+        assert_eq!(registration.metrics_sample().scan_files, 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_waits_for_all_accepted_bloom_windows() {
+        let registration = crate::query::tests::registration();
+        let first = registration.track_blooms();
+        let second = registration.track_blooms();
+        let (_sender, receiver) = mpsc::channel(1);
+        let mut cursor = QueryCursor::new(receiver, registration);
+        cursor.cancel();
+
+        let mut terminal = Box::pin(cursor.next());
+        assert!(poll!(&mut terminal).is_pending());
+        drop(second);
+        assert!(poll!(&mut terminal).is_pending());
+        drop(first);
+        assert!(matches!(terminal.await, Err(EngineError::Cancelled)));
+    }
 
     #[tokio::test]
     async fn channel_close_reports_the_producer_failure_if_published() {
@@ -191,7 +243,7 @@ mod tests {
             let registration = crate::query::tests::registration();
             let (sender, receiver) = mpsc::channel(1);
             let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
-            let mut producer = Box::pin(forward(stream::repeat(Ok(batch)), sender, &registration));
+            let mut producer = Box::pin(forward(stream::repeat(Ok(batch)), &sender, &registration));
             let mut cursor = QueryCursor::new(receiver, registration.clone());
             assert!(poll!(&mut producer).is_pending());
             assert_eq!(cursor.receiver.len(), 1);

@@ -30,26 +30,54 @@ pub(super) async fn ensure_catalog(
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
 ) -> Result<Arc<Catalog>, EngineError> {
-    if let Some(catalog) = compaction_lock(table)?.catalog_for(snapshot.generation)? {
-        return Ok(catalog);
+    let state = compaction_lock(table)?;
+    let start = state.window_start();
+    let existing = state.catalog_for(snapshot.generation)?;
+    if let Some(catalog) = &existing
+        && (!catalog.paged() || (catalog.window_start == start && !catalog.entries.is_empty()))
+    {
+        return Ok(catalog.clone());
     }
     let config = &table.service.config.compaction;
     let account = accounting(table)?;
     let deadline = Instant::now() + table.service.config.checkpoint.retry_round_timeout;
-    let loaded = match account.reserve(config.catalog_bytes.min(config.memory_bytes / 16)) {
-        Ok(scratch) => {
-            Catalog::load(
-                readers.files.as_ref(),
-                snapshot.clone(),
-                config,
-                table.service.config.checkpoint.rows_per_file,
-                deadline,
-                Retained::from_arc(scratch),
-                Some(account.clone()),
-            )
-            .await
+    let loaded = if let Some(catalog) = existing {
+        Ok((*catalog).clone())
+    } else {
+        match account.reserve(config.catalog_bytes.min(config.memory_bytes / 16)) {
+            Ok(scratch) => {
+                Catalog::load(
+                    readers.files.as_ref(),
+                    snapshot.clone(),
+                    config,
+                    table.service.config.checkpoint.rows_per_file,
+                    deadline,
+                    Retained::from_arc(scratch),
+                    Some(account.clone()),
+                )
+                .await
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
+    };
+    let loaded = match loaded {
+        Ok(catalog) if catalog.paged() => {
+            let settings = config.clone();
+            let permit = table
+                .service
+                .maintenance_cpu
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(checkpoint::worker_error)?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                catalog.window(start, &settings)
+            })
+            .await
+            .map_err(checkpoint::worker_error)?
+        }
+        other => other,
     };
     match loaded {
         Ok(mut catalog) => {
@@ -60,7 +88,7 @@ pub(super) async fn ensure_catalog(
                 let publication = table
                     .publication
                     .lock()
-                    .map_err(|_| checkpoint::corrupt("publication poisoned"))?;
+                    .map_err(|_| crate::write::failed())?;
                 if publication
                     .index
                     .view
@@ -209,31 +237,34 @@ async fn prepare_selection(
         .acquire_owned()
         .await
         .map_err(checkpoint::worker_error)?;
-    let mut selected = {
+    let retry_attempts = table.service.config.analytics_write.retry_attempts;
+    let canonical_target = table.service.config.compaction_canonical_target();
+    let search_catalog = catalog.clone();
+    let search_account = account.clone();
+    let mut selected = tokio::task::spawn_blocking(move || {
         let _cpu = cpu;
         select::choose_for_rewrite(
-            &catalog,
+            &search_catalog,
             select::Limits {
-                accounting: Some(&account),
-                io: Some((
-                    remaining,
-                    table.service.config.analytics_write.retry_attempts,
-                )),
+                accounting: Some(&search_account),
+                io: Some((remaining, retry_attempts)),
                 resume,
                 automatic,
                 windows: settings.max_boundaries,
                 quiet,
                 config: &settings,
                 exact,
-                canonical_target: table.service.config.compaction_canonical_target(),
+                canonical_target,
             },
             threshold,
             serve_dead,
             moved_rows,
             deadline,
             |candidate| excluded.contains(&candidate.identity),
-        )?
-    };
+        )
+    })
+    .await
+    .map_err(checkpoint::worker_error)??;
     if let Some(candidate) = &mut selected.candidate {
         let bounds_bytes = candidate
             .estimated

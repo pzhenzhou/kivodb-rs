@@ -12,7 +12,7 @@ use foyer::{
     PsyncIoEngineConfig, S3FifoConfig, Spawner,
 };
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use vortex::buffer::ByteBuffer;
 
@@ -22,6 +22,7 @@ use super::verified::VerifiedBytes;
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::query::memory::pins::{BackingStats, BufferPins};
+use crate::resources::volume::{Space, Volume};
 
 #[derive(Default)]
 struct LeaveEvents([[AtomicU64; 4]; 4]);
@@ -69,7 +70,7 @@ pub(in crate::query) struct Store {
     cache: Arc<OnceLock<Option<Tiers>>>,
     published: watch::Sender<bool>,
     opened: AtomicBool,
-    recovery: Mutex<Option<JoinHandle<()>>>,
+    recovery: Mutex<Option<JoinHandle<Option<Space>>>>,
     events: Arc<LeaveEvents>,
     staging: usize,
     disk_entry_limit: usize,
@@ -77,6 +78,8 @@ pub(in crate::query) struct Store {
     disk_active: Arc<AtomicBool>,
     disk_reads: Arc<Semaphore>,
     disk_read_permits: u32,
+    volume: Option<Arc<Volume>>,
+    stop: Arc<Notify>,
     closing: AtomicBool,
     pub(in crate::query) capacity: usize,
     pub(super) backing: Arc<BackingStats>,
@@ -89,7 +92,7 @@ pub(in crate::query) struct Store {
 }
 
 impl Store {
-    pub(super) fn new(config: &KivoConfig, read: Handle) -> Arc<Self> {
+    pub(super) fn new(config: &KivoConfig, read: Handle, volume: Option<Arc<Volume>>) -> Arc<Self> {
         let limits = config.cache_limits();
         Arc::new(Self {
             cache: Arc::default(),
@@ -103,6 +106,8 @@ impl Store {
             disk_active: Arc::default(),
             disk_reads: Arc::new(Semaphore::new(limits.disk_reads as usize)),
             disk_read_permits: limits.disk_reads,
+            volume,
+            stop: Arc::default(),
             closing: AtomicBool::new(false),
             capacity: limits.capacity,
             backing: Arc::default(),
@@ -122,11 +127,39 @@ impl Store {
         if self.opened.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let device = if self.disk_configured {
-            let directory = self.directory.clone();
-            let capacity = self.disk_bytes;
+        let volume = self.volume.clone();
+        let lease = match &volume {
+            Some(volume) => match volume.cache(self.disk_bytes as u64) {
+                Ok(lease) => Some(lease),
+                Err(EngineError::ResourceExhausted { .. }) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let path = if volume.is_some() {
+            self.directory.join("kivodb-device")
+        } else {
+            self.directory.clone()
+        };
+        // A smaller budget can leave an existing disk tier inadmissible.
+        // Return its extents even if no new device will be opened.
+        let managed = volume.is_some();
+        let device = if self.disk_configured || managed {
+            let directory = path.clone();
+            let capacity = if managed && lease.is_none() {
+                0
+            } else {
+                self.disk_bytes
+            };
             self.read
                 .spawn_blocking(move || {
+                    if managed && capacity == 0 {
+                        match reclaim(directory) {
+                            Ok(()) => return Ok(None),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                            Err(e) => return Err(e),
+                        }
+                    }
                     // foyer skips creation when the path exists, even as a file.
                     std::fs::create_dir_all(&directory)?;
                     if !std::fs::metadata(&directory)?.is_dir() {
@@ -165,6 +198,9 @@ impl Store {
         let read = self.read.clone();
         #[cfg(test)]
         let hooks = self.hooks.clone();
+        let stop = self.stop.clone();
+        let permits = self.disk_read_permits;
+        let readers = self.disk_reads.clone();
         let task = self.read.spawn(async move {
             #[cfg(test)]
             hooks.recovery_gate().await;
@@ -183,18 +219,28 @@ impl Store {
                     .with_io_engine_config(PsyncIoEngineConfig::new())
             };
             let mut tiers = None;
-            if let Some(device) = device && staging >= 128 << 10 {
+            if let Some(device) = device
+                && staging >= 128 << 10
+            {
                 match builder()
-                    .with_engine_config(BlockEngineConfig::new(device)
-                        .with_flushers(1).with_recover_concurrency(1).with_reclaimers(1)
-                        .with_block_size(block_size)
-                        .with_indexer_shards(4).with_blob_index_size(4096)
-                        .with_buffer_pool_size(staging/4)
-                        .with_submit_queue_size_threshold(staging/4))
+                    .with_engine_config(
+                        BlockEngineConfig::new(device)
+                            .with_flushers(1)
+                            .with_recover_concurrency(1)
+                            .with_reclaimers(1)
+                            .with_block_size(block_size)
+                            .with_indexer_shards(4)
+                            .with_blob_index_size(4096)
+                            .with_buffer_pool_size(staging / 4)
+                            .with_submit_queue_size_threshold(staging / 4),
+                    )
                     .build()
                     .await
                 {
-                    Ok(built) => { disk_active.store(true, Ordering::Release); tiers=Some(built); },
+                    Ok(built) => {
+                        disk_active.store(true, Ordering::Release);
+                        tiers = Some(built);
+                    }
                     Err(error) => {
                         log::error!(target: "kivodb::query::cache", tier = "disk", error:display = error; "read cache disk tier unavailable")
                     }
@@ -208,6 +254,28 @@ impl Store {
             }
             let _ = cache.set(tiers);
             published.send_replace(true);
+            if let (Some(volume), Some(lease)) = (volume, lease) {
+                tokio::select! {
+                    () = stop.notified() => return Some(lease),
+                    () = volume.revoke.notified() => {}
+                }
+                disk_active.store(false, Ordering::Release);
+                let _drained = readers.acquire_many(permits).await;
+                if let Some(Some(tiers)) = cache.get()
+                    && let Err(error) = tiers.close().await
+                {
+                    log::error!("cache eviction failed {error}");
+                    return Some(lease);
+                }
+                // Foyer retains open partitions after close. Truncate the files
+                // before returning their charge, even on filesystems with lazy unlink.
+                let result = read.spawn_blocking(move || reclaim(path)).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    log::error!("cache device reclamation failed {result:?}");
+                    return Some(lease);
+                }
+            }
+            None
         });
         *self.recovery.lock().map_err(|_| poisoned())? = Some(task);
         Ok(())
@@ -402,7 +470,7 @@ impl Store {
         let mut config = KivoConfig::default();
         config.query.cache.memory_bytes = capacity as u64;
         config.query.cache.disk_bytes = 0;
-        let mut store = Self::new(&config, Handle::current());
+        let mut store = Self::new(&config, Handle::current(), None);
         Arc::get_mut(&mut store).unwrap().capacity = capacity;
         store.open().await.unwrap();
         store.ready().await;
@@ -418,7 +486,7 @@ impl Store {
             return None;
         }
         let permit = self.disk_reads.clone().acquire_owned().await.ok()?;
-        if self.closing.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || !self.disk_active.load(Ordering::Acquire) {
             return None;
         }
         let cache = self.tiers()?.clone();
@@ -494,23 +562,50 @@ impl Store {
     /// Join recovery before the tiers close; the runtime closes after this.
     pub(super) async fn close(&self) {
         self.closing.store(true, Ordering::Release);
+        self.stop.notify_one();
         let recovery = match self.recovery.lock() {
             Ok(mut recovery) => recovery.take(),
             Err(_) => None,
         };
-        if let Some(recovery) = recovery
-            && let Err(error) = recovery.await
-        {
-            log::error!(target: "kivodb::query::cache", error:display = error; "read cache recovery ended abnormally");
-        }
+        // Keep unreclaimed extents charged through reader drain and tier close.
+        let _lease = match recovery {
+            Some(task) => match task.await {
+                Ok(lease) => lease,
+                Err(error) => {
+                    log::error!(target: "kivodb::query::cache", error:display = error; "read cache recovery ended abnormally");
+                    None
+                }
+            },
+            None => None,
+        };
         let _drained = self.disk_reads.acquire_many(self.disk_read_permits).await;
         self.disk_reads.close();
         if let Some(cache) = self.tiers()
+            && (self.volume.is_none() || self.disk_active.load(Ordering::Acquire))
             && let Err(error) = cache.close().await
         {
             log::warn!(target: "kivodb::query::cache", tier = "disk", error:display = error; "read cache close failed");
         }
     }
+}
+
+fn reclaim(directory: PathBuf) -> io::Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("foyer-storage-direct-fs-"))
+                .is_some_and(|id| id.len() == 8 && id.bytes().all(|c| c.is_ascii_digit()))
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())?
+                .set_len(0)?;
+        }
+    }
+    Ok(())
 }
 
 fn poisoned() -> EngineError {

@@ -457,6 +457,10 @@ impl State {
         self.finish(&candidate, outcome.err(), config)
     }
 
+    pub(in crate::write) fn window_start(&self) -> usize {
+        self.resume.map_or(0, |cursor| cursor.window)
+    }
+
     pub(in crate::write) fn catalog_for(
         &self,
         generation: u64,
@@ -529,7 +533,12 @@ impl State {
                         self.last_flush = Instant::now();
                     }
                     self.search = Default::default();
-                    self.resume = None;
+                    // A flush may invalidate every candidate while a large
+                    // search is in progress. Keep the next window hint only.
+                    // Selection rechecks the generation and restarts that window.
+                    if !flushed || !catalog.paged() {
+                        self.resume = None;
+                    }
                     self.dirty = catalog.due(config, self.threshold(config, Instant::now()));
                     self.exhausted = None;
                 } else if retired {
@@ -809,7 +818,7 @@ impl State {
         let memory = (u128::from(config.memory_bytes) * u128::from(bytes)
             / u128::from(config.input_bytes)) as u64;
         CommitLimits {
-            rows: (memory / 256).max(1),
+            rows: (config.temp_bytes / checkpoint::compaction::mapping::TEMP_PER_ROW).min(bytes),
             pages: (memory / 4096).max(1),
             bytes,
         }

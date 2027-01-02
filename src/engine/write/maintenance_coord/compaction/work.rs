@@ -106,10 +106,24 @@ pub(super) async fn turn(
     config.max_files = table.service.config.compaction.max_output_files;
     config.rows_per_file = table.service.config.compaction.target_rows;
     config.max_object_bytes = table.service.config.compaction.target_bytes as usize;
+    let space = match table
+        .service
+        .maintenance_volume
+        .as_ref()
+        .map(|v| v.reserve(config.temp_bytes))
+        .transpose()
+    {
+        Ok(space) => space,
+        Err(error) => {
+            complete_check(table, Err(error));
+            return;
+        }
+    };
     let directory = checkpoint::build::Directory::reserved(
         PathBuf::from(&config.directory).join(common::identity::fresh_id()),
         permit,
     )
+    .with_space(space)
     .with_job(control.clone());
     let mut stage = AttemptStage::Admission;
     let built = control

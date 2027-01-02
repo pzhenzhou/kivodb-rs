@@ -98,10 +98,6 @@ pub(super) async fn transfer<S: DataObjects>(
     Ok(transferred)
 }
 
-struct Transition {
-    root: ObjectIdentity,
-    phase: JobPhase,
-}
 struct RecoveredCoverage {
     object: ObjectIdentity,
     expected: u64,
@@ -116,9 +112,10 @@ pub(crate) struct Request {
 struct Driver<S: DataObjects> {
     transaction: Transaction<S>,
     registry: Arc<Registry>,
-    roots: BTreeMap<String, ObjectIdentity>,
+    // Present only after a complete reconciliation. Never accumulate a union
+    // of stale captures across crashes or interrupted additions.
+    roots: Option<BTreeMap<String, ObjectIdentity>>,
     imported: BTreeMap<String, ObjectIdentity>,
-    transition: Option<Transition>,
     collector: Collector,
     objects: Option<Arc<dyn MaintenanceObjects>>,
     epoch: Option<u64>,
@@ -157,42 +154,9 @@ impl<S: DataObjects> Driver<S> {
         }
     }
 
-    async fn relieve_graph(&mut self, error: EngineError) -> Result<(), EngineError> {
-        if self.epoch.is_none()
-            && !self.transaction.has_pending()
-            && matches!(
-                error,
-                EngineError::CheckpointCapacity {
-                    resource: "GC durable records",
-                    ..
-                }
-            )
-            && self.relieve().await? > 0
-        {
-            return Ok(());
-        }
-        Err(error)
-    }
-
     async fn drain(&mut self) -> Result<(), EngineError> {
         self.collector.settle(&mut self.transaction).await?;
-        loop {
-            match graph::step(&mut self.transaction).await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => self.relieve_graph(error).await?,
-            }
-        }
-        if let Some(Transition { root, phase }) = self.transition.take() {
-            match phase {
-                JobPhase::Add => {
-                    self.roots.insert(root.key.as_str().into(), root);
-                }
-                JobPhase::Remove => {
-                    self.roots.remove(root.key.as_str());
-                }
-            }
-        }
+        while graph::step(&mut self.transaction).await? {}
         Ok(())
     }
 
@@ -242,10 +206,6 @@ impl<S: DataObjects> Driver<S> {
                             expected: edges,
                             observed: 0,
                         });
-                        if node.roots == 1 {
-                            self.roots
-                                .insert(record.object.key.as_str().into(), record.object.clone());
-                        }
                     }
                     GraphValue::Edge { ordinal, child } => {
                         let Some(parent) = &mut coverage else {
@@ -364,17 +324,53 @@ impl<S: DataObjects> Driver<S> {
     }
 
     async fn change(&mut self, root: ObjectIdentity, phase: JobPhase) -> Result<(), EngineError> {
+        graph::begin(&mut self.transaction, root, phase).await?;
+        self.drain().await
+    }
+
+    async fn installed_root(&self, root: &ObjectIdentity) -> Result<bool, EngineError> {
+        let tx = &self.transaction;
+        match tx
+            .lookup(tx.current.graph(), graph::node_key(root)?)
+            .await?
+        {
+            Some(LeafValue::GcGraph(record)) if record.object == *root => match &record.value {
+                GraphValue::Node(node) => Ok(node.roots == 1),
+                _ => Err(failure::corrupt("expected root node")),
+            },
+            None => Ok(false),
+            _ => Err(failure::corrupt("graph root identity")),
+        }
+    }
+
+    /// After interrupted reconciliation, the old roots can span many captures.
+    /// All additions have completed. Removal only erases records or decreases
+    /// counts, so the exclusive key cursor stays valid across each transaction.
+    async fn release_stale(
+        &mut self,
+        live: &BTreeMap<String, ObjectIdentity>,
+    ) -> Result<(), EngineError> {
+        let mut cursor = None;
         loop {
-            let result = graph::begin(&mut self.transaction, root.clone(), phase).await;
-            // Only a graph publication can own a transition. A pending rescan
-            // below must resolve without changing the in-memory root set.
-            if result.is_ok() || self.transaction.has_pending() {
-                self.transition = Some(Transition { root, phase });
-                result?;
-                return self.drain().await;
-            }
-            if let Err(error) = result {
-                self.relieve_graph(error).await?;
+            let tx = &self.transaction;
+            let page = tx
+                .scan(tx.current.graph(), cursor, tx.config.list_page)
+                .await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            let mut next = last.key.clone();
+            next.push(0);
+            cursor = Some(next);
+            for row in page {
+                let LeafValue::GcGraph(record) = row.value else {
+                    return Err(failure::corrupt("expected graph record"));
+                };
+                if matches!(&record.value, GraphValue::Node(node) if node.roots == 1)
+                    && !live.contains_key(record.object.key.as_str())
+                {
+                    self.change(record.object.clone(), JobPhase::Remove).await?;
+                }
             }
         }
     }
@@ -385,29 +381,31 @@ impl<S: DataObjects> Driver<S> {
         let capture = self.registry.capture()?;
         // Complete all additions before starting any release. Existing readers
         // appear independently of the current authority head in this capture.
+        let previous = self.roots.take();
         for (key, root) in &capture.roots {
-            if let Some(old) = self.roots.get(key) {
-                if old != root {
-                    return Err(failure::corrupt("root identity changed"));
-                }
-            } else {
-                failure::bound(
-                    "GC retained roots",
-                    self.roots.len() as u64 + 1,
-                    self.transaction.config.max_objects as u64,
-                )?;
+            let installed = match &previous {
+                Some(roots) => match roots.get(key) {
+                    Some(old) if old != root => {
+                        return Err(failure::corrupt("root identity changed"));
+                    }
+                    old => old.is_some(),
+                },
+                None => self.installed_root(root).await?,
+            };
+            if !installed {
                 self.change(root.clone(), JobPhase::Add).await?;
             }
         }
-        let removed: Vec<_> = self
-            .roots
-            .iter()
-            .filter(|(key, _)| !capture.roots.contains_key(*key))
-            .map(|(_, root)| root.clone())
-            .collect();
-        for root in removed {
-            self.change(root, JobPhase::Remove).await?;
+        if let Some(roots) = previous {
+            for (key, root) in roots {
+                if !capture.roots.contains_key(&key) {
+                    self.change(root, JobPhase::Remove).await?;
+                }
+            }
+        } else {
+            self.release_stale(&capture.roots).await?;
         }
+        self.roots = Some(capture.roots);
         self.epoch = Some(capture.epoch);
         self.sources_ready = false;
         self.resume_sources().await?;
@@ -572,9 +570,8 @@ pub(crate) async fn start<S: DataObjects>(
     let mut driver = Driver {
         transaction,
         registry,
-        roots: BTreeMap::new(),
+        roots: None,
         imported: BTreeMap::new(),
-        transition: None,
         collector: Collector::default(),
         objects: maintenance,
         epoch: None,

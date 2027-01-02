@@ -158,7 +158,7 @@ async fn cancelled_disk_load_keeps_slot_until_close_can_drain() {
     config.query.cache.memory_bytes = 32 << 20;
     config.query.cache.disk_bytes = 64 << 20;
     config.query.cache.disk_io_threads = Some(1);
-    let store = Store::new(&config, runtime.handle().clone());
+    let store = Store::new(&config, runtime.handle().clone(), None);
     store.open().await.unwrap();
     store.ready().await;
     let data = vec![5; 4096];

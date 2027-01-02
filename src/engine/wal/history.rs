@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::backend::{self, Backend, KivoWalEntry};
 use super::codec::{self, corrupt, invalid};
 use super::error::{AppendError, WalError};
+use super::filesystem::Quota;
 #[cfg(test)]
 use super::filesystem::SyncFault;
 use super::prepared::PreparedAppend;
@@ -280,6 +281,7 @@ impl Drop for CloseCompletion<'_> {
     }
 }
 struct Shared {
+    quota: Arc<Quota>,
     backend: Weak<Backend>,
     #[cfg(test)]
     sync_fault: Arc<SyncFault>,
@@ -435,11 +437,13 @@ impl WalStorage for HistoryLog {
     type Reader = HistoryRecoveryReader;
 
     fn initialize(config: WalConfig, database_id: String) -> Result<Self, WalError> {
-        Self::start(config, database_id, true)
+        let quota = Quota::new(config.max_disk_bytes);
+        Self::start(config, database_id, true, quota)
     }
 
     fn open(config: WalConfig, database_id: String) -> Result<Self, WalError> {
-        Self::start(config, database_id, false)
+        let quota = Quota::new(config.max_disk_bytes);
+        Self::start(config, database_id, false, quota)
     }
 
     fn create_history(

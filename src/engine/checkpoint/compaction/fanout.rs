@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::catalog::Entry;
 use crate::domain::error::EngineError;
+use crate::format::zonemap::Directory;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bounds {
@@ -112,24 +113,37 @@ pub(crate) fn scan_with(
     Ok(result)
 }
 
-pub(crate) fn gaps(inputs: &[Arc<Entry>], files: &[Arc<Entry>]) -> Vec<Bounds> {
+pub(super) fn gaps(
+    inputs: &[Arc<Entry>],
+    files: &[Arc<Entry>],
+    directory: Option<&Directory>,
+) -> Result<Vec<Bounds>, EngineError> {
     let mut live: Vec<_> = inputs.iter().filter(|f| f.live() > 0).collect();
     live.sort_by(|a, b| a.bounds().0.cmp(b.bounds().0));
     let Some(first) = live.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut end = first.bounds().1;
     let mut protected = Vec::new();
     for file in live.iter().skip(1) {
         let (min, max) = file.bounds();
-        if min > end
-            && files.iter().any(|other| {
-                other.live() > 0
-                    && !inputs.iter().any(|input| input.key == other.key)
-                    && other.bounds().0 < min
-                    && other.bounds().1 > end
-            })
-        {
+        if min <= end {
+            end = end.max(max);
+            continue;
+        }
+        // A selected live input cannot intersect its own open gap.
+        let crosses = |(a, b): (&[u8], &[u8])| a < min && b > end;
+        let occupied = if let Some(directory) = directory {
+            directory
+                .intersections(end, min)
+                .map_err(crate::format::format_error)?
+                .any(crosses)
+        } else {
+            files
+                .iter()
+                .any(|file| file.live() > 0 && crosses(file.bounds()))
+        };
+        if occupied {
             protected.push(Bounds {
                 min: end.to_vec(),
                 max: min.to_vec(),
@@ -137,7 +151,7 @@ pub(crate) fn gaps(inputs: &[Arc<Entry>], files: &[Arc<Entry>]) -> Vec<Bounds> {
         }
         end = end.max(max);
     }
-    protected
+    Ok(protected)
 }
 
 /// Only a warning cell covered by multiple selected inputs loses fanout.
@@ -220,4 +234,52 @@ pub(super) fn separated(outputs: &[Bounds], witnesses: &[Bounds]) -> bool {
             .count()
             <= witnesses.len().div_ceil(2)
     })
+}
+
+/// Greedy earliest finish over start-ordered closed intervals. Once the
+/// next start exceeds the best finish, no unseen interval can finish earlier.
+/// The common intersection excludes every selected file.
+pub(super) fn visit_witnesses(
+    directory: &Directory,
+    inputs: &[Arc<Entry>],
+    common: &Bounds,
+    mut accept: impl FnMut(usize, &[u8], &[u8]),
+) -> Result<usize, EngineError> {
+    let left = inputs
+        .iter()
+        .map(|f| f.bounds().0)
+        .min()
+        .expect("intersection");
+    let right = inputs
+        .iter()
+        .map(|f| f.bounds().1)
+        .max()
+        .expect("intersection");
+    let mut best: Option<(&[u8], &[u8])> = None;
+    let mut count = 0;
+    let intervals = directory
+        .intersections(left, right)
+        .map_err(crate::format::format_error)?;
+    for (min, max) in intervals {
+        if min < left
+            || max > right
+            || (max >= common.min.as_slice() && min <= common.max.as_slice())
+        {
+            continue;
+        }
+        if let Some((start, end)) = best {
+            if min > end {
+                accept(count, start, end);
+                count += 1;
+            } else if end <= max {
+                continue;
+            }
+        }
+        best = Some((min, max));
+    }
+    if let Some((start, end)) = best {
+        accept(count, start, end);
+        count += 1;
+    }
+    Ok(count)
 }

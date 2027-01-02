@@ -61,6 +61,7 @@ use crate::common::config::KivoConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::object_store::RetryQuota;
+use crate::resources::volume::{Volume, Volumes};
 use crate::runtime::Executors;
 use crate::storage::analytics::read::RangeSource;
 use crate::storage::relation;
@@ -89,6 +90,7 @@ impl QueryObjects {
 
 /// Query state shared by all tables of one database.
 pub(crate) struct QueryService {
+    spill_volume: Option<Arc<Volume>>,
     config: KivoConfig,
     registry: Arc<Registry>,
     // Checkpoint workers bound consolidation. Keep it out of foreground
@@ -118,6 +120,7 @@ impl QueryService {
         config: &KivoConfig,
         executors: &Executors,
         objects: QueryObjects,
+        volumes: &Volumes,
     ) -> Result<Self, EngineError> {
         let read_workers = config
             .threads
@@ -126,7 +129,11 @@ impl QueryService {
                 reason: e.to_string(),
             })?
             .read;
-        let cache = Arc::new(ReadCache::new(config, executors.read.clone()));
+        let cache = Arc::new(ReadCache::with_volume(
+            config,
+            executors.read.clone(),
+            volumes.cache.clone(),
+        ));
         #[cfg(test)]
         let hooks = tests::Hooks::default();
         let defaults = PlanningDefaults::new(
@@ -136,6 +143,7 @@ impl QueryService {
             &hooks.work,
         )?;
         Ok(Self {
+            spill_volume: volumes.spill.clone(),
             config: config.clone(),
             registry: Arc::default(),
             consolidations: Arc::default(),
@@ -391,9 +399,10 @@ impl QueryService {
     /// Create the instance spill directory and ledger before admission opens.
     pub(crate) async fn open_spill(&self) -> Result<(), EngineError> {
         let config = self.config.clone();
+        let volume = self.spill_volume.clone();
         let spill = self
             .read
-            .spawn_blocking(move || Spill::open(&config))
+            .spawn_blocking(move || Spill::open(&config, volume))
             .await
             .map_err(|error| EngineError::ComponentFailed {
                 component: "query spill open",
@@ -510,8 +519,14 @@ impl QueryService {
                         })
                         .boxed()
                 };
-                cursor::forward(stream, sender, &registration).await;
+                let result = cursor::forward(stream, &sender, &registration).await;
+                // EOS promises that the execution stream and its grants are gone.
                 drop((snapshot, operators));
+                if let Err(error) = result {
+                    registration.fail("query -> forward", &error);
+                } else {
+                    cursor::finish(&sender, registration).await;
+                }
             }
         }
     }

@@ -119,7 +119,9 @@ enough pool capacity to complete one private candidate for the frozen file
 directory. If another owner or reader holds that capacity, the checkpoint
 defers before CAS. It keeps the demand for installation.
 Physical compaction keeps indexing active during remap and remote publication.
-Before CAS the owner validates the resident relocation map, pins the source at
+The merge writes forward records in input ordinal order and reverse records
+in output order. Before CAS the owner validates both sealed files against
+each other and checks row coverage. The owner pins the source at
 `H = Q` and reserves space for accepted work and a bounded suffix. After
 confirmation it stages the local exact directory. It remaps the latest
 immutable overlays and assignment tiles outside the publication lock.
@@ -314,6 +316,12 @@ Discard parent-specific state. Keep reusable outputs, receipts, mapping
 and cumulative charges. After admission finish without discretionary
 pauses. Upload the parent-bound PK delta and final patches concurrently
 under the I/O limits.
+
+Selection resumes over overlapping windows of the ordered local projection.
+A prefix maximum over live upper bounds includes earlier files that span
+the window. Certification uses the current generation and actual output
+cuts. A disjoint output can increase excess fanout only in an input gap
+with external coverage. Check open gaps separately from closed endpoints.
 
 For each endpoint and open interval in the union of old and proposed file
 boundaries, count live files whose closed ranges cover that position.

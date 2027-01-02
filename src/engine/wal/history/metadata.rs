@@ -9,9 +9,9 @@ use raft_engine::{Config, LogBatch, ReadableSize, RecoveryMode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::super::filesystem::MeasuredFs;
 #[cfg(test)]
 use super::super::filesystem::SyncFault;
+use super::super::filesystem::{MeasuredFs, Quota};
 use super::{
     Gate, HISTORY, History, HistoryLog, HistoryMetadata, HistoryState, LOCK, Resources, STORE,
     Shared, State, StoreMetadata,
@@ -164,10 +164,11 @@ impl HistoryLog {
         Ok(backend.get_used_size() as u64)
     }
 
-    pub(super) fn start(
+    pub(in crate::wal) fn start(
         config: WalConfig,
         database_id: String,
         initialize: bool,
+        quota: Arc<Quota>,
     ) -> Result<Self, WalError> {
         config.validate().map_err(|e| invalid(e.to_string()))?;
         if database_id.is_empty() {
@@ -259,7 +260,7 @@ impl HistoryLog {
                 prefill_for_recycle: false,
                 ..Config::default()
             };
-            let filesystem = Arc::new(MeasuredFs::default());
+            let filesystem = Arc::new(MeasuredFs::new(quota.clone()));
             #[cfg(test)]
             let sync_fault = filesystem.fault.clone();
             backend_lock = BackendLock::Attempted;
@@ -331,6 +332,7 @@ impl HistoryLog {
         match opened {
             Ok(opened) => Ok(Self {
                 shared: Arc::new(Shared {
+                    quota,
                     backend: Arc::downgrade(&opened.engine),
                     #[cfg(test)]
                     sync_fault: opened.sync_fault,

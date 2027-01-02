@@ -152,14 +152,22 @@ fn protected_open_gaps_ignore_deleted_files_and_endpoint_contact() {
     ] {
         let n = entry("n", min, max, 1, deleted, 100);
         assert_eq!(
-            !fanout::gaps(&[a.clone(), c.clone()], &[a.clone(), n, c.clone()]).is_empty(),
+            !fanout::gaps(&[a.clone(), c.clone()], &[a.clone(), n, c.clone()], None)
+                .unwrap()
+                .is_empty(),
             protected
         );
     }
     let dead = entry("dead", 0, 400, 100, 100, 1000);
     let n = entry("n", 90, 150, 1, 0, 100);
     assert_eq!(
-        fanout::gaps(&[a.clone(), dead.clone(), c.clone()], &[a, n, c, dead]).len(),
+        fanout::gaps(
+            &[a.clone(), dead.clone(), c.clone()],
+            &[a, n, c, dead],
+            None
+        )
+        .unwrap()
+        .len(),
         1
     );
 }
@@ -493,7 +501,7 @@ fn exhaustive_small_rewrites_strictly_reduce_potential() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn commit_metadata_reduces_fan_in_before_upload() {
+async fn disk_relocation_admits_four_inputs_at_former_memory_boundary() {
     let files: Vec<_> = ["a", "b", "c", "d"]
         .into_iter()
         .map(|id| entry(id, 1, 100, 65536, 0, 1 << 20))
@@ -517,11 +525,8 @@ async fn commit_metadata_reduces_fan_in_before_upload() {
         )
         .unwrap()
     };
-    let blocked = select(&cfg, 4);
-    assert!(blocked.candidate.is_none());
-    assert!(blocked.rejections.count(Rejection::MovedRows) > 0);
+    assert_eq!(super::catalog::commit_bytes(4 * 65536, 4), 48 << 10);
     assert_eq!(select(&cfg, 3).candidate.unwrap().inputs.len(), 3);
-    cfg.memory_bytes += 4 * 24 * 1024;
     assert_eq!(select(&cfg, 4).candidate.unwrap().inputs.len(), 4);
 }
 
@@ -971,4 +976,129 @@ fn m9_stage2_wide_span_witness_scaling() {
         ));
         assert!(!fanout::separated(&[bounds(0, 1000)], &plan.witnesses));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_capacity_resumes_past_disjoint_endpoints() {
+    let cfg = config(100);
+    let mut files: Vec<_> = (0..2049)
+        .map(|i| entry(&format!("f{i}"), 3 * i, 3 * i + 1, 100, 0, 500))
+        .collect();
+    files.extend((0..4).map(|i| entry(&format!("tail{i}"), 7000, 7001, 4, 0, 100)));
+    let catalog = catalog(&files);
+    let mut limits = select::test_limits(&cfg, false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for _ in 0..64 {
+        let selected = select::choose_for_rewrite(
+            &catalog,
+            limits,
+            cfg.fan_in,
+            false,
+            u64::MAX,
+            deadline,
+            |_| false,
+        )
+        .unwrap();
+        if let Some(plan) = selected.candidate {
+            assert_eq!(plan.reason, Reason::Overlap);
+            assert_eq!(plan.inputs.len(), 4);
+            return;
+        }
+        assert!(!selected.capacity_conflict);
+        limits.resume = Some(selected.resume.expect("search must advance"));
+    }
+    panic!("overlap at end was never reached");
+}
+
+#[test]
+fn media_capacity_relocation_workspace_is_bounded() {
+    let small = super::catalog::commit_bytes(262144, 4);
+    let large = super::catalog::commit_bytes(1048576, 4);
+    assert_eq!(small, large);
+    assert!(large < 1 << 20);
+}
+
+#[tokio::test]
+async fn media_capacity_catalog_crosses_former_resident_limit() {
+    use super::catalog::{Accounting, Generation};
+    use crate::common::config::CompactionConfig;
+    use crate::format::page::FileKey;
+    use crate::format::zonemap;
+    use crate::resources::Ledger;
+
+    let (snapshot, _) = zonemap::scan_fixture(16384, 100, &mut Default::default()).await;
+    // Only two synthetic inputs straddle the common point. The evidence
+    // comes from 16,383 disjoint external intervals across all eight windows.
+    let inputs = [
+        entry("left", 0, 81920, 10, 0, 100),
+        entry("right", 81920, 163835, 10, 0, 100),
+    ];
+    let common = fanout::intersection(&inputs).unwrap();
+    let mut previous = None;
+    let total = fanout::visit_witnesses(&snapshot.directory, &inputs, &common, |_, min, max| {
+        assert!(previous.as_deref().is_none_or(|p: &[u8]| p < min));
+        previous = Some(max.to_vec());
+    })
+    .unwrap();
+    assert_eq!(total, 16383);
+    let inside = 20483u64.to_be_bytes();
+    assert_eq!(
+        snapshot
+            .directory
+            .intersections(&inside, &inside)
+            .unwrap()
+            .count(),
+        1
+    );
+    let outside = 20486u64.to_be_bytes();
+    assert_eq!(
+        snapshot
+            .directory
+            .intersections(&outside, &outside)
+            .unwrap()
+            .count(),
+        0
+    );
+    let file = snapshot
+        .file(&FileKey::new(0u64.to_be_bytes().to_vec(), "0".into()).unwrap())
+        .unwrap()
+        .unwrap();
+    let (table, history, _, _) = file.deleted().domain();
+    let cfg = CompactionConfig::default();
+    let ledger = Arc::new(Ledger::default());
+    let mut catalog = Catalog::empty(
+        TableHistory {
+            table_id: table.into(),
+            history_id: history.into(),
+        },
+        Generation(1),
+        8192,
+        Some(Arc::new(Accounting {
+            ledger: ledger.clone(),
+            limit: cfg.memory_bytes,
+        })),
+    );
+    catalog.bind(snapshot.clone(), false);
+    let mut start = 0;
+    let mut total = 0;
+    let mut end = 0;
+    loop {
+        let page = catalog.window(start, &cfg).unwrap();
+        assert!(page.bytes <= cfg.catalog_bytes);
+        assert!(page.entries.len() * 2 <= cfg.max_boundaries);
+        assert_eq!(ledger.used("compaction state"), page.bytes);
+        total += page
+            .entries
+            .values()
+            .skip(end - start)
+            .map(|e| e.charge)
+            .sum::<u64>();
+        end = start + page.entries.len();
+        if end == snapshot.directory.len() {
+            break;
+        }
+        start = end - (cfg.max_inputs - 1);
+    }
+    assert!(total > 16 << 20);
+    assert_eq!(ledger.used("compaction state"), 0);
 }

@@ -132,7 +132,7 @@ impl Position {
     /// Work on a private continuation. Publish it only with the survivor rows.
     pub(in crate::query) async fn refill(
         &mut self,
-        snapshot: &QuerySnapshot,
+        snapshot: &Arc<QuerySnapshot>,
         blooms: &BloomReader,
         candidates: &Candidates,
     ) -> Result<Option<Survivors>, EngineError> {

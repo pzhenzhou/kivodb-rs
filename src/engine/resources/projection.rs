@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::{Lease, Retained};
+use super::Retained;
+use super::volume::ExactLease;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 
 pub(crate) struct Writer {
     output: BufWriter<File>,
-    lease: Arc<Lease>,
+    lease: Arc<ExactLease>,
     owner: Retained,
     pub len: u64,
     capacity: u64,
@@ -28,7 +29,7 @@ impl AsRef<[u8]> for Mapping {
 }
 
 impl Writer {
-    pub(crate) fn new(file: File, lease: Arc<Lease>, owner: Retained) -> Self {
+    pub(crate) fn new(file: File, lease: Arc<ExactLease>, owner: Retained) -> Self {
         Self {
             output: BufWriter::new(file),
             lease,
@@ -45,16 +46,10 @@ impl Writer {
             .ok_or_else(|| failure::corrupt("local projection offset"))?;
         if end > self.capacity {
             let next = end.saturating_add(16383) & !16383;
-            let next = if next >= end
-                && self
-                    .lease
-                    .resize("exact local shards", next, "local projection")
-                    .is_ok()
-            {
+            let next = if next >= end && self.lease.resize(next).is_ok() {
                 next
             } else {
-                self.lease
-                    .resize("exact local shards", end, "local projection")?;
+                self.lease.resize(end)?;
                 end
             };
             self.capacity = next;
@@ -77,8 +72,7 @@ impl Writer {
         let mut map = unsafe { memmap2::MmapMut::map_mut(self.output.get_ref()) }.map_err(io)?;
         drop(self.output);
         finish(&mut map)?;
-        self.lease
-            .resize("exact local shards", self.len, "local projection")?;
+        self.lease.resize(self.len)?;
         Ok(Bytes::from_owner(Mapping {
             bytes: map.make_read_only().map_err(io)?,
             _owner: self.owner,

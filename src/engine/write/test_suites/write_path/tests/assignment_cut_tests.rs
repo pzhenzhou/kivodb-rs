@@ -464,6 +464,10 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
 async fn assignment_only_checkpoint_cuts_complete_mutation_prefixes() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = configured(&dir);
+    // Only the explicit publisher chooses cuts in this test. The automatic
+    // row trigger would start another build between publication and cleanup.
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
     cfg.checkpoint.batch_rows = 2;
     let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
         .await

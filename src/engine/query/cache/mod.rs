@@ -54,6 +54,7 @@ use crate::format::zonemap::bloom::Bloom;
 use crate::format::zonemap::selection;
 use crate::format::{FormatError, SelectionPayload};
 use crate::query::memory::pins::{BufferPins, LogicalPin};
+use crate::resources::volume::Volume;
 use crate::storage::analytics::{ByteRange, FileState, ObjectRef, SelectionMode};
 use crate::storage::segment_checksum;
 
@@ -199,8 +200,17 @@ impl ReadCache {
         self.work.crc(owner, bytes);
     }
 
+    #[cfg(test)]
     pub(super) fn new(config: &KivoConfig, read: Handle) -> Self {
-        let store = Store::new(config, read);
+        Self::with_volume(config, read, None)
+    }
+
+    pub(super) fn with_volume(
+        config: &KivoConfig,
+        read: Handle,
+        volume: Option<Arc<Volume>>,
+    ) -> Self {
+        let store = Store::new(config, read, volume);
         Self {
             columns: columns::ColumnCache::shared(store.clone()),
             store,

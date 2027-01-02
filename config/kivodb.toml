@@ -8,7 +8,7 @@ format_version = 1
 
 # Primary resource sizing controls. Setting memory_limit and local_disk_space
 # automatically derives the five static memory partitions (M_maint, M_write,
-# W_wait, M_query, M_cache) and local disk partitions. Fine-grained byte
+# W_wait, M_query, M_cache) and shared per-volume disk limits. Fine-grained byte
 # settings below act as optional advanced overrides.
 [resources]
 # memory_limit = 4294967296       # 4 GiB (minimum 512 MiB)

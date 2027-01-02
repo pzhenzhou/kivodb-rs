@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::codec::{self, corrupt, invalid};
+use super::filesystem::Quota;
 use super::history::HistoryLog;
 #[cfg(test)]
 use super::history::{self, BackendLockPause};
@@ -78,6 +79,7 @@ impl Drop for CloseCompletion<'_> {
     }
 }
 struct Shared {
+    quota: Arc<Quota>,
     config: WalConfig,
     database_id: String,
     failed: AtomicBool,
@@ -381,9 +383,11 @@ impl WalStore {
             return Err(corrupt("unregistered history directory already exists"));
         }
         let temporary = parent.join(format!(".creating-{}", uuid::Uuid::new_v4()));
-        let log = HistoryLog::initialize(
+        let log = HistoryLog::start(
             self.history_config(&temporary),
             self.shared.database_id.clone(),
+            true,
+            self.shared.quota.clone(),
         )?;
         let result = log.create_history(id.clone(), schema);
         let closed = log.close();
@@ -396,9 +400,11 @@ impl WalStore {
         sync_directory(&parent)?;
         #[cfg(test)]
         crate::common::test_support::recovery_crashpoint("after_history_publish");
-        let log = Arc::new(HistoryLog::open(
+        let log = Arc::new(HistoryLog::start(
             self.history_config(&destination),
             self.shared.database_id.clone(),
+            false,
+            self.shared.quota.clone(),
         )?);
         let recovered = (|| -> Result<(), WalError> {
             // A newly published history contains only its initial schema, no data.
@@ -484,7 +490,10 @@ impl WalStore {
         crate::common::test_support::recovery_crashpoint("after_abandon_sync");
         // Reap one directory on the same bounded lane. A crash leaves a
         // recognizable marker for the startup sweep.
-        fs::remove_dir_all(abandoned).map_err(|e| io_error("remove abandoned history", e))?;
+        self.shared
+            .quota
+            .remove_empty_history(&abandoned)
+            .map_err(|e| io_error("remove abandoned history", e))?;
         sync_directory(&parent)?;
         let removed = self
             .shared
@@ -584,6 +593,7 @@ impl WalStore {
     }
 
     fn start(config: WalConfig, database_id: String, initialize: bool) -> Result<Self, WalError> {
+        let quota = Quota::new(config.max_disk_bytes);
         config.validate().map_err(|e| invalid(e.to_string()))?;
         if database_id.is_empty() {
             return Err(invalid("empty database identity"));
@@ -710,7 +720,12 @@ impl WalStore {
                     dir: entry.path().to_string_lossy().into_owned(),
                     ..config.clone()
                 };
-                let log = Arc::new(HistoryLog::open(child_config, database_id.clone())?);
+                let log = Arc::new(HistoryLog::start(
+                    child_config,
+                    database_id.clone(),
+                    false,
+                    quota.clone(),
+                )?);
                 struct InspectedHistory {
                     id: TableHistory,
                     entry: Entry,
@@ -772,6 +787,7 @@ impl WalStore {
         }
         Ok(Self {
             shared: Arc::new(Shared {
+                quota,
                 config,
                 database_id,
                 failed: AtomicBool::new(false),

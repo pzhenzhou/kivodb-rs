@@ -1090,3 +1090,70 @@ async fn flight_re_elects_after_query_local_failure() {
     }
     assert!(broken.is_empty(), "{broken:?}");
 }
+
+#[tokio::test]
+async fn media_capacity_real_device_drains_before_exact_borrows() {
+    use crate::resources::volume::Volumes;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = KivoConfig::default();
+    config.wal.dir = dir.path().display().to_string();
+    config.checkpoint.directory = dir.path().join("work").display().to_string();
+    config.resources.local_disk_space = Some(2 << 30);
+    config.resources.memory_limit = Some(512 << 20);
+    config.resolve_resources().unwrap();
+    config.query.cache.disk_bytes = 256 << 20;
+    let capacity = (2 << 30) - config.wal.max_disk_bytes - config.installation_disk_bytes();
+    let volumes = Volumes::new(&config).unwrap();
+    let exact = volumes.exact.unwrap();
+    assert!(Arc::ptr_eq(&exact, volumes.cache.as_ref().unwrap()));
+    let cache = ReadCache::with_volume(&config, Handle::current(), volumes.cache);
+    cache.open().await.unwrap();
+    cache.ready().await;
+    assert!(cache.store.can_demote());
+    let charge = exact.reserve(0).unwrap();
+    assert!(charge.resize(capacity).is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while charge.resize(capacity).is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(capacity > 512 << 20);
+    assert!(!cache.store.can_demote());
+    assert!(exact.reserve(1).is_err());
+    let path = dir
+        .path()
+        .join(&config.query.cache.disk_dir)
+        .join("kivodb-device");
+    let files = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .collect::<Vec<_>>();
+    assert!(!files.is_empty() && files.iter().all(|bytes| *bytes == 0));
+    cache.close().await;
+}
+
+#[tokio::test]
+async fn media_capacity_poisoned_volume_fails_cache_open() {
+    use crate::resources::volume::Volumes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = KivoConfig::default();
+    config.wal.dir = dir.path().display().to_string();
+    config.resources.local_disk_space = Some(2 << 30);
+    config.resources.memory_limit = Some(512 << 20);
+    config.resolve_resources().unwrap();
+    let volume = Volumes::new(&config).unwrap().cache.unwrap();
+    volume.poison_for_test();
+    let cache = ReadCache::with_volume(&config, Handle::current(), Some(volume));
+    let result = cache.open().await;
+    cache.close().await;
+    assert!(matches!(
+        result,
+        Err(crate::domain::error::EngineError::ComponentFailed {
+            component: "local disk",
+            ..
+        })
+    ));
+}

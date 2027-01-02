@@ -346,7 +346,13 @@ impl<O: MetadataObjects> Database<O> {
                 .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
                 .map_err(|e| CatalogError::LocalStorage(Arc::new(e)))?;
             }
-            lifecycle.open_query_storage().await?;
+            // A managed disk cache may use only capacity left after recovery
+            // has reclaimed the installed exact directory.
+            let managed_restore =
+                startup == Startup::Open && config.resources.local_disk_space.is_some();
+            if !managed_restore {
+                lifecycle.open_query_storage().await?;
+            }
             if startup == Startup::Initialize {
                 crate::startup_format::initialize(
                     objects.write.as_ref(),
@@ -364,6 +370,10 @@ impl<O: MetadataObjects> Database<O> {
                 limits,
             )
             .await?;
+            if managed_restore && let Err(error) = lifecycle.open_query_storage().await {
+                catalog.close().await?;
+                return Err(error);
+            }
             if config.gc.enabled {
                 let request = gc_startup::Request {
                     objects: objects.maintenance.clone(),

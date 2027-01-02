@@ -3,7 +3,7 @@
 //! A `Registration` is shared by the query task and the result cursor. The
 //! registry entry is removed when the last holder drops it, so Close waits for
 //! both accepted work and an unreleased result stream.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -246,6 +246,7 @@ impl Registry {
         }
         Ok(Arc::new(Registration {
             opened: Default::default(),
+            bloom_reads: Default::default(),
             unique_scan: Default::default(),
             entry,
             registry: self.clone(),
@@ -338,8 +339,8 @@ fn poisoned() -> EngineError {
 }
 
 struct Opened {
-    objects: Mutex<std::collections::HashSet<Arc<crate::format::ObjectRef>>>,
-    charge: MemoryReservation,
+    objects: HashSet<Arc<crate::format::ObjectRef>>,
+    charge: Arc<MemoryReservation>,
 }
 
 /// Shared by the query task and the result cursor. The last holder removes
@@ -347,13 +348,28 @@ struct Opened {
 #[must_use]
 pub(crate) struct Registration {
     unique_scan: std::sync::atomic::AtomicBool,
-    opened: std::sync::OnceLock<Opened>,
+    /// The lock coordinates deduplication with EOS. Taking the set retires
+    /// its charge even when other work still holds a registration reference.
+    opened: std::sync::OnceLock<Mutex<Option<Opened>>>,
+    bloom_reads: std::sync::OnceLock<watch::Sender<()>>,
     entry: Arc<Entry>,
     registry: Arc<Registry>,
     metrics: Arc<QueryMetrics>,
 }
 
 impl Registration {
+    /// Each accepted pruning window keeps a receiver until its reads drain.
+    /// Cancellation closes admission before the cursor waits for the last owner.
+    pub(super) fn track_blooms(&self) -> watch::Receiver<()> {
+        self.bloom_reads.get_or_init(Default::default).subscribe()
+    }
+
+    pub(super) async fn drain_blooms(&self) {
+        if let Some(reads) = self.bloom_reads.get() {
+            reads.closed().await;
+        }
+    }
+
     pub(in crate::query) fn read_owner(&self) -> super::sample::ReadOwner {
         self.metrics.owner
     }
@@ -430,8 +446,18 @@ impl Registration {
     #[cfg(test)]
     pub(super) fn opened_count(&self) -> usize {
         self.opened.get().map_or(0, |opened| {
-            opened.objects.lock().expect("opened objects").len()
+            let state = opened.lock().expect("opened objects");
+            state.as_ref().map_or(0, |set| set.objects.len())
         })
+    }
+
+    pub(super) fn finish_scan(&self) -> Result<(), EngineError> {
+        if !self.unique_scan.load(Ordering::Acquire) {
+            let opened = self.opened.get_or_init(|| Mutex::new(None));
+            let retired = opened.lock().map_err(|_| poisoned())?.take();
+            drop(retired);
+        }
+        Ok(())
     }
 
     pub(crate) fn record_scan_file(
@@ -439,34 +465,41 @@ impl Registration {
         object: &Arc<crate::format::ObjectRef>,
     ) -> Result<(), EngineError> {
         if !self.unique_scan.load(Ordering::Acquire) {
-            let opened = self.opened.get_or_init(|| Opened {
-                objects: Mutex::default(),
-                charge: MemoryConsumer::new("opened object identities").register(self.memory()),
+            let opened = self.opened.get_or_init(|| {
+                Mutex::new(Some(Opened {
+                    objects: HashSet::new(),
+                    charge: Arc::new(
+                        MemoryConsumer::new("opened object identities").register(self.memory()),
+                    ),
+                }))
             });
-            if opened
-                .objects
-                .lock()
-                .map_err(|_| poisoned())?
-                .contains(object)
-            {
-                return Ok(());
-            }
+            let charge = {
+                let state = opened.lock().map_err(|_| poisoned())?;
+                let Some(set) = state.as_ref() else {
+                    return Err(EngineError::Cancelled);
+                };
+                if set.objects.contains(object) {
+                    return Ok(());
+                }
+                set.charge.clone()
+            };
             // Cover retained strings and the hash buckets during growth.
             let bytes = object.key().len()
                 + object.version().len()
                 + size_of::<crate::format::ObjectRef>()
                 + 128;
-            opened
-                .charge
+            charge
                 .try_grow(bytes)
                 .map_err(super::error::from_datafusion)?;
-            let first = opened
-                .objects
-                .lock()
-                .map_err(|_| poisoned())?
-                .insert(object.clone());
+            let first = {
+                let mut state = opened.lock().map_err(|_| poisoned())?;
+                let Some(set) = state.as_mut() else {
+                    return Err(EngineError::Cancelled);
+                };
+                set.objects.insert(object.clone())
+            };
             if !first {
-                opened.charge.shrink(bytes);
+                charge.shrink(bytes);
                 return Ok(());
             }
         }
