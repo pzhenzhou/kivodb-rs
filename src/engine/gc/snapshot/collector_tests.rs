@@ -852,6 +852,7 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
     let (send, receive) = tokio::sync::oneshot::channel();
     sender
         .try_send(owner::Request {
+            inspect: None,
             objects: fixture.store.clone(),
             completion: send,
         })
@@ -860,6 +861,7 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
     assert!(
         sender
             .try_send(owner::Request {
+                inspect: None,
                 objects: fixture.store.clone(),
                 completion: send
             })

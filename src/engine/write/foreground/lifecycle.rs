@@ -51,6 +51,7 @@ impl ServiceLifecycle for WriteTable {
         self.inner.service.checkpoint_lane.stop(&self.inner);
         if !self.inner.closing.swap(true, Ordering::AcqRel) {
             let table = self.inner.clone();
+            let registry = self.tables.clone();
             table.service.executors.write.clone().spawn(async move {
                 loop {
                     let wait = table.drained.notified();
@@ -83,12 +84,9 @@ impl ServiceLifecycle for WriteTable {
                         break;
                     }
                 }
-                let mut checkpoint_done = table.checkpoint_idle.subscribe();
-                while !*checkpoint_done.borrow_and_update() {
-                    if checkpoint_done.changed().await.is_err() {
-                        break;
-                    }
-                }
+                // The lane and gate are sealed. A poisoned round cannot publish
+                // idle, but every spawned owner still releases its task guard.
+                table.drain_checkpoint_tasks().await;
                 for mut done in [
                     table.timer_done.subscribe(),
                     table.maintenance_idle.subscribe(),
@@ -130,15 +128,16 @@ impl ServiceLifecycle for WriteTable {
                 if let Err(e) = super::publication::drain_confirmed(&table).await {
                     file_failures.push(e);
                 }
+                // A confirmed local continuation can outlive its failed observer.
+                table.drain_checkpoint_tasks().await;
                 let cleanup_failure = checkpointing::cleanup(&table).await.err();
                 if let Err(error) = crate::write::exact::close(&table).await {
                     file_failures.push(error);
                 }
-                let checkpoint_failure = table
-                    .checkpoint
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .close_failure();
+                let checkpoint_failure = match table.checkpoint.lock() {
+                    Ok(state) => state.close_failure(),
+                    Err(_) => Some(super::table_core::poisoned(&table)),
+                };
                 let maintenance_failure = table
                     .maintenance
                     .lock()
@@ -171,6 +170,7 @@ impl ServiceLifecycle for WriteTable {
                     },
                     ..CloseReport::default()
                 };
+                registry.unregister(&table);
                 table.close_done.send_replace(Some(report));
             });
         }
@@ -216,23 +216,30 @@ impl WriteTable {
         Ok(())
     }
 
-    pub(crate) fn abort_drop(&self, operation: &str) {
-        let mut g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn abort_drop(&self, operation: &str) -> Result<(), EngineError> {
+        let mut resources = self.inner.service.resources.lock();
+        let mut g = match self.inner.gate.lock() {
+            Ok(gate) => gate,
+            Err(error) => {
+                drop(error);
+                drop(resources);
+                return Err(super::table_core::poisoned(&self.inner));
+            }
+        };
         let restored = !g.closed && !g.dropped && g.drop_pending.as_deref() == Some(operation);
         if restored {
+            resources.register_write_table(self.identity().clone());
             g.drop_pending = None;
         }
         drop(g);
+        drop(resources);
         if restored {
-            self.inner
-                .service
-                .resources
-                .register_write_table(self.identity().clone());
             if let Ok(mut m) = self.inner.maintenance.lock() {
                 m.resume_interrupted();
             }
             self.inner.service.maintenance_lane.request(&self.inner);
         }
+        Ok(())
     }
 
     pub(crate) fn commit_drop(&self) {

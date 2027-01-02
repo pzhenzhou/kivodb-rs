@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
 use super::{
-    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
-    WriteCondition,
+    BoundedRead, MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey,
+    ReadTarget, WriteCondition,
 };
 use crate::common::config::SchemaLimits;
 use crate::common::schema;
@@ -121,6 +121,18 @@ pub(crate) async fn read<O: MetadataObjects>(
     bounds: &ControlBounds,
     deadline: Instant,
 ) -> Result<Object, ObjectError> {
+    read_bounded(objects, target, max, bounds, deadline)
+        .await?
+        .into_object()
+}
+
+async fn read_bounded<O: MetadataObjects>(
+    objects: &O,
+    target: ReadTarget,
+    max: usize,
+    bounds: &ControlBounds,
+    deadline: Instant,
+) -> Result<BoundedRead, ObjectError> {
     let mut last = ObjectError::Transient("read deadline".into());
     for _ in 0..bounds.attempts {
         if Instant::now() >= deadline {
@@ -128,7 +140,7 @@ pub(crate) async fn read<O: MetadataObjects>(
         }
         match tokio::time::timeout_at(
             deadline.min(Instant::now() + bounds.io_timeout),
-            objects.read(target.clone(), max),
+            objects.read_bounded(target.clone(), max),
         )
         .await
         {
@@ -171,41 +183,61 @@ pub(crate) async fn immutable<O: MetadataObjects>(
     bounds: &ControlBounds,
     deadline: Instant,
 ) -> Result<ObjectIdentity, ControlError> {
-    let mut unknown = false;
+    enum Attempt {
+        Initial,
+        Uncertain,
+        ConfirmOnly,
+    }
+    let mut attempt = Attempt::Initial;
     for _ in 0..bounds.attempts {
-        match put(
-            objects,
-            key.clone(),
-            bytes.clone(),
-            WriteCondition::IfAbsent,
-            bounds,
-            deadline,
-        )
-        .await
-        {
-            Ok(id) => return Ok(id),
-            Err(ObjectError::OutcomeUnknown(_)) => unknown = true,
-            Err(e @ ObjectError::Unclassified { .. }) => return Err(e.into()),
-            Err(ObjectError::PreconditionFailed) => {}
-            Err(e) if !unknown => return Err(e.into()),
-            Err(_) => {}
+        if !matches!(attempt, Attempt::ConfirmOnly) {
+            match put(
+                objects,
+                key.clone(),
+                bytes.clone(),
+                WriteCondition::IfAbsent,
+                bounds,
+                deadline,
+            )
+            .await
+            {
+                Ok(id) => return Ok(id),
+                Err(ObjectError::OutcomeUnknown(_)) => attempt = Attempt::Uncertain,
+                // This write may have committed, but the error does not authorize another PUT.
+                Err(ObjectError::Unclassified { writing: true, .. }) => {
+                    attempt = Attempt::ConfirmOnly
+                }
+                Err(ObjectError::PreconditionFailed) => {}
+                Err(e) if matches!(attempt, Attempt::Initial) => return Err(e.into()),
+                Err(_) => {}
+            }
         }
-        match read(
+        // Once uncertain, the outer loop owns the remaining confirmation attempts.
+        let reads = match attempt {
+            Attempt::Initial => *bounds,
+            _ => ControlBounds {
+                attempts: 1,
+                ..*bounds
+            },
+        };
+        match read_bounded(
             objects,
             ReadTarget::Latest(key.clone()),
             bytes.len(),
-            bounds,
+            &reads,
             deadline,
         )
         .await
         {
-            Ok(object) if object.bytes.as_slice() == bytes.as_slice() => return Ok(object.identity),
+            Ok(BoundedRead::Object(object)) if object.bytes.as_slice() == bytes.as_slice() => {
+                return Ok(object.identity);
+            }
             Ok(_) => {
                 return Err(ControlError::Conflict(
                     "immutable object bytes differ".into(),
                 ));
             }
-            Err(e) if !unknown => return Err(e.into()),
+            Err(e) if matches!(attempt, Attempt::Initial) => return Err(e.into()),
             Err(_) => {}
         }
     }
@@ -213,3 +245,6 @@ pub(crate) async fn immutable<O: MetadataObjects>(
         key: key.as_str().into(),
     })
 }
+
+#[cfg(test)]
+mod tests;

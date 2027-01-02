@@ -5,6 +5,15 @@ use serde_json::Value;
 
 use crate::common::identity::CommitSeq;
 
+/// Additive work in an immutable raw prefix. Member prices depend on the
+/// physical proposal, so these counters carry no map-height assumption.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemapDemand {
+    pub fixed: u128,
+    pub member_cells: u128,
+    pub member_path_bytes: u128,
+}
+
 /// A decided fact. Recovery must not evaluate the original request again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommitRecord {

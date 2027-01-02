@@ -5,10 +5,24 @@ use tokio::sync::{Notify, watch};
 
 use super::*;
 
+pub(super) enum RetirementOwner {
+    Runtime(Arc<TableRuntime>),
+    Restored(OwnedSemaphorePermit),
+}
+
+impl RetirementOwner {
+    fn runtime(&self) -> Option<&Arc<TableRuntime>> {
+        match self {
+            Self::Runtime(runtime) => Some(runtime),
+            Self::Restored(_permit) => None,
+        }
+    }
+}
+
 struct Entry {
     identity: TableHistory,
     after: u64,
-    runtime: Option<Arc<TableRuntime>>,
+    owner: RetirementOwner,
     drained: bool,
     failed: bool,
 }
@@ -18,6 +32,8 @@ pub(super) struct Owner {
     tables: Arc<Mutex<HashMap<TableHistory, Arc<TableRuntime>>>>,
     wal: Arc<WalStore>,
     writers: Arc<WriteService>,
+    #[cfg(test)]
+    before_turn: crate::runtime::probe::Pause,
     stopped: AtomicBool,
     wake: Notify,
     done: watch::Sender<Option<Vec<String>>>,
@@ -34,6 +50,8 @@ impl Owner {
             tables,
             wal,
             writers,
+            #[cfg(test)]
+            before_turn: Default::default(),
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
             done: watch::channel(None).0,
@@ -53,7 +71,7 @@ impl Owner {
         owner
     }
 
-    pub fn enqueue(&self, identity: TableHistory, after: u64, runtime: Option<Arc<TableRuntime>>) {
+    pub fn enqueue(&self, identity: TableHistory, after: u64, owner: RetirementOwner) {
         if !self
             .known
             .lock()
@@ -68,7 +86,7 @@ impl Owner {
             .push_back(Entry {
                 identity,
                 after,
-                runtime,
+                owner,
                 drained: false,
                 failed: false,
             });
@@ -84,6 +102,13 @@ impl Owner {
 
     pub fn identities(&self) -> HashSet<TableHistory> {
         self.known.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_turn(&self) -> &crate::runtime::probe::Pause {
+        self.before_turn.armed.store(true, Ordering::Relaxed);
+        self.wake.notify_one();
+        &self.before_turn
     }
 
     pub fn stop(&self) {
@@ -107,6 +132,8 @@ impl Owner {
         let mut failures = Vec::new();
         let mut capacity = self.writers.wal_maintenance_changes();
         loop {
+            #[cfg(test)]
+            self.before_turn.wait().await;
             if self.stopped.load(Ordering::Acquire) {
                 return failures;
             }
@@ -121,7 +148,7 @@ impl Owner {
                     break;
                 };
                 if !entry.drained {
-                    if let Some(runtime) = &entry.runtime {
+                    if let Some(runtime) = entry.owner.runtime() {
                         match runtime.writer.close().await {
                             Ok(report) if report.failures.is_empty() => {
                                 runtime.writer.detach_retired().await
@@ -151,8 +178,8 @@ impl Owner {
                     && !entry.failed
                     && now >= entry.after
                     && entry
-                        .runtime
-                        .as_ref()
+                        .owner
+                        .runtime()
                         .is_none_or(|r| r.writer.retirement_ready())
                 {
                     let result = match self.writers.try_retire_wal(entry.identity.clone()).await {

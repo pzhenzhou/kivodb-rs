@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::checkpoint_state::OrphanDiagnostic;
 use super::compaction_state::Sample as CompactionSample;
 use super::input;
-use super::retry::{Retry, RetrySample};
+use super::retry::{ResolutionDisposition, Retry, RetrySample};
 use super::runs::RawRecord;
 use crate::common::config::CheckpointConfig;
 use crate::common::identity::CommitSeq;
@@ -146,6 +146,11 @@ impl MaintenanceState {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::write) fn driving(&self) -> bool {
+        self.driving
+    }
+
     pub(in crate::write) fn request_drain(&mut self, c: u64, i: u64, now: Instant) {
         self.drain = Some(i);
         if c < i {
@@ -200,7 +205,7 @@ impl MaintenanceState {
 
     pub(in crate::write) fn record_publication_finished(
         &mut self,
-        pending: bool,
+        disposition: Option<ResolutionDisposition>,
         error: EngineError,
         attempts: usize,
         config: &CheckpointConfig,
@@ -210,9 +215,14 @@ impl MaintenanceState {
             self.driving = true;
             self.checkpoint_retry
                 .retry_after(config.retry_interval, Instant::now());
-        } else if pending {
-            self.authority_retry
-                .fail(error, attempts, config, Instant::now());
+        } else if let Some(disposition) = disposition {
+            self.authority_retry.fail_resolution(
+                disposition,
+                error,
+                attempts,
+                config,
+                Instant::now(),
+            );
         }
     }
 
@@ -308,6 +318,11 @@ impl MaintenanceState {
     #[cfg(test)]
     pub(in crate::write) fn inject_reclaim_failures(&mut self, count: usize) {
         self.fail_reclaims = count;
+    }
+
+    #[cfg(test)]
+    pub(in crate::write) fn checkpoint_epoch(&self) -> Instant {
+        self.last_checkpoint
     }
 
     #[cfg(test)]

@@ -66,6 +66,21 @@ impl<O: MetadataObjects> Clone for Database<O> {
     }
 }
 impl<O: MetadataObjects> Database<O> {
+    #[cfg(test)]
+    pub(crate) fn test_lifecycle(&self) -> &EngineLifecycle<O> {
+        &self.inner.lifecycle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_history_slots(&self) -> usize {
+        self.inner.lifecycle.test_history_slots()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_protection(&self) -> Arc<crate::protection::Registry> {
+        self.inner.lifecycle.protection()
+    }
+
     /// Return cumulative memory and disk cache byte counters for this database.
     /// These counters include all tables and do not reset when a query ends.
     pub fn cache_sample(&self) -> CacheSample {
@@ -321,6 +336,16 @@ impl<O: MetadataObjects> Database<O> {
         };
         let mut gc = None;
         let result = async {
+            if startup == Startup::Open {
+                let directory = config.checkpoint.directory.clone();
+                let id = database_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::checkpoint::scratch::sweep(std::path::Path::new(&directory), &id)
+                })
+                .await
+                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
+                .map_err(|e| CatalogError::LocalStorage(Arc::new(e)))?;
+            }
             lifecycle.open_query_storage().await?;
             if startup == Startup::Initialize {
                 crate::startup_format::initialize(
@@ -536,3 +561,7 @@ impl<O: MetadataObjects> Database<O> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "database/teardown_tests.rs"]
+mod teardown_tests;

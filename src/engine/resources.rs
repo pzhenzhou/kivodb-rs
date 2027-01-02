@@ -9,6 +9,7 @@ pub(crate) mod write_credit;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use self::write_credit::CreditScope;
 use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 
@@ -115,6 +116,10 @@ pub(crate) struct Transaction<'a> {
     state: MutexGuard<'a, State>,
 }
 impl Transaction<'_> {
+    pub(crate) fn register_write_table(&mut self, identity: TableHistory) {
+        self.state.write_credit.register_table(identity);
+    }
+
     pub fn available(&self, claim: &Claim) -> u64 {
         claim
             .limit
@@ -129,12 +134,6 @@ impl Transaction<'_> {
         claims
             .iter()
             .all(|claim| claim.amount <= self.available(claim))
-    }
-
-    pub(super) fn apply_claims(&mut self, claims: &[Claim]) {
-        for claim in claims {
-            *self.state.charges.entry(claim.key.clone()).or_default() += claim.amount;
-        }
     }
 
     fn expire_encoding(&mut self, now: tokio::time::Instant) {
@@ -269,8 +268,24 @@ impl Ledger {
         }
     }
 
+    pub(crate) fn credit_changes(&self) -> Arc<tokio::sync::Notify> {
+        self.lock().state.write_credit.changes()
+    }
+
+    pub(crate) fn credit_pressure(&self, id: &TableHistory, selected: u64) -> bool {
+        self.lock().state.write_credit.pressure(id, selected)
+    }
+
+    pub(crate) fn credit_demand(
+        &self,
+    ) -> Option<(write_credit::CreditDemand, Vec<write_credit::Borrower>)> {
+        let mut tx = self.lock();
+        let state = &mut *tx.state;
+        state.write_credit.demand(&mut state.charges)
+    }
+
     pub(crate) fn register_write_table(&self, identity: TableHistory) {
-        self.lock().state.write_credit.register_table(identity);
+        self.lock().register_write_table(identity);
     }
 
     pub(crate) fn unregister_write_table(&self, identity: &TableHistory, reason: EngineError) {
@@ -329,24 +344,24 @@ impl Ledger {
                 )));
             }
         }
-        if let Some((history, credit_bytes)) = write_credit::credit_bytes_for_claims(&claims)
-            && credit_bytes > 0
-            && let Err((available, limit)) =
-                transaction
-                    .state
-                    .write_credit
-                    .try_charge(&history, credit_bytes, true)
-        {
-            return Err(EngineError::ReservationRejected(Arc::new(
-                ResourceRejection {
-                    dimension: "write credit",
-                    history: Some(history),
-                    required: credit_bytes,
-                    available,
-                    limit,
-                    phase,
-                },
-            )));
+        if let Some((history, required)) = write_credit::credit_bytes_for_claims(&claims) {
+            match transaction.try_admission(&history, &claims, required, phase)? {
+                write_credit::Immediate::Granted => {
+                    return Ok(Lease::from_reserved(self.clone(), claims));
+                }
+                write_credit::Immediate::Blocked { table_limit } => {
+                    return Err(EngineError::ReservationRejected(Arc::new(
+                        ResourceRejection {
+                            dimension: "write credit",
+                            available: transaction.available_write_credit(&history),
+                            history: Some(history),
+                            required,
+                            limit: table_limit,
+                            phase,
+                        },
+                    )));
+                }
+            }
         }
         for claim in &claims {
             *transaction
@@ -413,10 +428,10 @@ impl Lease {
     }
 
     /// Return a split lease to its original owner without releasing ledger capacity.
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&self, mut other: Self) {
         assert!(Arc::ptr_eq(&self.ledger, &other.ledger));
-        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
-        let mut theirs = other.claims.lock().unwrap_or_else(|e| e.into_inner());
+        let theirs = other.claims.get_mut().expect("owned split claims");
+        let mut mine = self.claims.lock().expect("merge into live reservation");
         for claim in theirs.drain(..) {
             let target = mine
                 .iter_mut()
@@ -480,8 +495,8 @@ impl Lease {
     /// Release excess capacity above `max_amount` for `dimension` through a shared lease.
     /// Never increases a reservation and cannot fail.
     pub fn shrink(&self, dimension: &'static str, max_amount: u64) {
-        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
+        let mut mine = self.claims.lock().expect("shrink live reservation");
         let state = &mut *transaction.state;
         let mut released_table: Option<TableHistory> = None;
         let mut any_write_released = false;
@@ -506,87 +521,252 @@ impl Lease {
             }
         }
         if any_write_released {
-            state.write_credit.wake_waiters(
-                &mut state.charges,
-                released_table.as_ref(),
-                tokio::time::Instant::now(),
-            );
+            state
+                .write_credit
+                .wake_waiters(&mut state.charges, released_table.as_ref());
+        }
+    }
+
+    fn poisoned_claims() -> EngineError {
+        EngineError::ComponentFailed {
+            component: "reservation ledger",
+            reason: "lease claims poisoned".into(),
         }
     }
 
     pub fn resize(
-        &mut self,
+        &self,
         dimension: &'static str,
         amount: u64,
         phase: &'static str,
     ) -> Result<(), EngineError> {
-        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
-        let mut transaction = self.ledger.lock();
-        let state = &mut *transaction.state;
-        let mut credit_growth: Option<(TableHistory, u64)> = None;
-        for claim in mine.iter().filter(|c| c.key.dimension == dimension) {
-            let used = state.charges.get(&claim.key).copied().unwrap_or(0);
-            let available = claim.limit.saturating_sub(used - claim.amount);
-            if amount > available {
-                return Err(EngineError::ReservationRejected(Arc::new(
-                    ResourceRejection {
-                        dimension,
-                        history: claim.key.history.clone(),
-                        required: amount,
-                        available,
-                        limit: claim.limit,
-                        phase,
-                    },
-                )));
+        let mut tx = self.ledger.lock();
+        let mut claims = self.claims.lock().map_err(|_| Lease::poisoned_claims())?;
+        let mine = claims.as_mut_slice();
+        let targets = [(dimension, amount)];
+        if let Resize::Transient { blocker, .. } = tx.reserve_resize(mine, &targets, phase)? {
+            return Err(EngineError::ReservationRejected(blocker));
+        }
+        tx.apply_resize(mine, &targets);
+        Ok(())
+    }
+}
+
+enum Resize {
+    Immediate,
+    Transient {
+        blocker: Arc<ResourceRejection>,
+        history: Option<TableHistory>,
+        credit_limit: u64,
+        static_fit: bool,
+    },
+}
+
+impl Claim {
+    fn rejection(
+        &self,
+        used: u64,
+        own: u64,
+        target: u64,
+        phase: &'static str,
+    ) -> ResourceRejection {
+        ResourceRejection {
+            dimension: self.key.dimension,
+            history: self.key.history.clone(),
+            required: target,
+            available: self.limit.saturating_sub(used - own),
+            limit: self.limit,
+            phase,
+        }
+    }
+}
+
+/// Keep the same diagnostic order for submission leases and merged leases.
+/// Targets are in raw then Q order. History precedes the global Q mirror.
+fn resize_claims<'a>(
+    mine: &'a [Claim],
+    targets: &'a [(&'static str, u64)],
+) -> impl Iterator<Item = (&'a Claim, u64)> {
+    targets.iter().flat_map(move |&(dimension, amount)| {
+        [true, false].into_iter().flat_map(move |local| {
+            mine.iter()
+                .filter(move |c| c.key.dimension == dimension && c.key.history.is_some() == local)
+                .map(move |c| (c, amount))
+        })
+    })
+}
+
+struct WaitClaims {
+    credit_needed: u64,
+    funded_source: Vec<Claim>,
+    claims: Vec<Claim>,
+}
+
+struct GrowthSplit {
+    base: [(&'static str, u64); 2],
+    request: WaitClaims,
+    surplus: u64,
+}
+
+/// A transfer has one shrinking and one growing dimension. Convert the
+/// funded part now if the destination fits, otherwise keep its original
+/// charges in the queue. Only the net increase needs new credit.
+fn split_growth(
+    mine: &[Claim],
+    targets: [(&'static str, u64); 2],
+    static_fit: bool,
+) -> GrowthSplit {
+    let mut increase = 0_u64;
+    let mut decrease = 0_u64;
+    for (claim, target) in resize_claims(mine, &targets) {
+        if write_credit::is_write_credit_key(&claim.key) {
+            increase = increase.saturating_add(target.saturating_sub(claim.amount));
+            decrease = decrease.saturating_add(claim.amount.saturating_sub(target));
+        }
+    }
+    let transfer = increase.min(decrease);
+    let eager = if static_fit { transfer } else { 0 };
+    let mut request = WaitClaims {
+        credit_needed: increase - transfer,
+        funded_source: Vec::new(),
+        claims: Vec::new(),
+    };
+    let mut base = targets;
+    for (claim, target) in resize_claims(mine, &targets) {
+        if target > claim.amount {
+            let delta = target - claim.amount - eager;
+            let index = usize::from(claim.key.dimension == write_credit::Q_RETAINED);
+            base[index].1 = target - delta;
+            request.claims.push(Claim {
+                amount: delta,
+                ..claim.clone()
+            });
+        } else if target < claim.amount && transfer > eager {
+            request.funded_source.push(Claim {
+                amount: transfer - eager,
+                ..claim.clone()
+            });
+        }
+    }
+    GrowthSplit {
+        base,
+        request,
+        surplus: decrease - transfer,
+    }
+}
+
+impl Transaction<'_> {
+    /// The ledger and the source claims stay locked through apply_resize.
+    /// A transient result leaves both balances unchanged for queue insertion.
+    fn reserve_resize(
+        &mut self,
+        mine: &[Claim],
+        targets: &[(&'static str, u64)],
+        phase: &'static str,
+    ) -> Result<Resize, EngineError> {
+        let mut history = None;
+        let mut before = 0_u64;
+        let mut after = Some(0_u64);
+        let used = |claim: &Claim| self.get(&claim.key).copied().unwrap_or(0);
+        for (claim, amount) in resize_claims(mine, targets) {
+            if amount > claim.limit {
+                let error = claim.rejection(used(claim), claim.amount, amount, phase);
+                return Err(EngineError::ReservationRejected(Arc::new(error)));
             }
-            if amount > claim.amount
-                && write_credit::is_write_credit_key(&claim.key)
-                && let Some(history) = &claim.key.history
+            if write_credit::is_write_credit_key(&claim.key) {
+                history = claim.key.history.as_ref();
+                before = before.saturating_add(claim.amount);
+                after = after.and_then(|total| total.checked_add(amount));
+            }
+        }
+        // Only a joint resize supplies the final retained total. A generic
+        // single-dimension resize stays nonblocking and can shrink on close.
+        let credit_limit = match (history, targets) {
+            (Some(id), [_, _]) => self.state.write_credit.check_write_credit(
+                id,
+                after,
+                CreditScope::Retained,
+                phase,
+            )?,
+            _ => 0,
+        };
+        for (claim, amount) in resize_claims(mine, targets) {
+            let total = used(claim);
+            if amount > claim.limit.saturating_sub(total - claim.amount) {
+                return Ok(Resize::Transient {
+                    blocker: Arc::new(claim.rejection(total, claim.amount, amount, phase)),
+                    history: history.cloned(),
+                    credit_limit,
+                    static_fit: false,
+                });
+            }
+        }
+        if let Some(id) = history {
+            let after = after.unwrap_or(u64::MAX);
+            if after < before {
+                self.state.write_credit.release_bytes(id, before - after);
+            } else if after > before
+                && let Err((available, limit)) =
+                    self.state.write_credit.try_charge(id, after - before)
             {
-                let delta = amount - claim.amount;
-                credit_growth = Some((
-                    history.clone(),
-                    credit_growth.map_or(delta, |(_, prev)| prev.saturating_add(delta)),
-                ));
+                return Ok(Resize::Transient {
+                    blocker: Arc::new(ResourceRejection {
+                        dimension: "write credit",
+                        history: Some(id.clone()),
+                        required: after - before,
+                        available,
+                        limit,
+                        phase,
+                    }),
+                    history: Some(id.clone()),
+                    credit_limit,
+                    static_fit: true,
+                });
             }
         }
-        if let Some((history, delta)) = credit_growth
-            && let Err((available, limit)) = state.write_credit.try_charge(&history, delta, true)
-        {
-            return Err(EngineError::ReservationRejected(Arc::new(
-                ResourceRejection {
-                    dimension: "write credit",
-                    history: Some(history),
-                    required: delta,
-                    available,
-                    limit,
-                    phase,
-                },
-            )));
+        Ok(Resize::Immediate)
+    }
+
+    fn apply_growth(
+        &mut self,
+        history: &TableHistory,
+        mine: &mut [Claim],
+        base: &[(&'static str, u64)],
+        surplus: u64,
+        funded: Option<(&'static str, u64)>,
+    ) {
+        // Detach the queue's funded bytes without changing ledger counters.
+        // Both copies of Q transfer together.
+        if let Some((source, amount)) = funded {
+            for claim in mine.iter_mut().filter(|c| c.key.dimension == source) {
+                claim.amount -= amount;
+            }
         }
-        let mut released_table: Option<TableHistory> = None;
+        self.state.write_credit.release_bytes(history, surplus);
+        self.apply_resize(mine, base);
+    }
+
+    fn apply_resize(&mut self, mine: &mut [Claim], targets: &[(&'static str, u64)]) {
+        let state = &mut *self.state;
+        let mut released_table = None;
         let mut any_write_released = false;
         let mut any_upload_released = false;
-        for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
-            let old = claim.amount;
+        for claim in mine {
+            let dimension = claim.key.dimension;
+            let Some(&(_, amount)) = targets.iter().find(|(d, _)| *d == dimension) else {
+                continue;
+            };
             let used = state.charges.entry(claim.key.clone()).or_default();
-            *used = *used - old + amount;
+            *used = *used - claim.amount + amount;
             if *used == 0 {
                 state.charges.remove(&claim.key);
             }
-            if amount < old {
-                let delta = old - amount;
-                if write_credit::is_write_credit_key(&claim.key)
-                    && let Some(history) = &claim.key.history
-                {
-                    state.write_credit.release_bytes(history, delta);
-                    released_table = Some(history.clone());
-                    any_write_released = true;
-                } else if is_write_dimension(claim.key.dimension) {
-                    any_write_released = true;
-                } else if matches!(claim.key.dimension, upload::BYTES | upload::METADATA) {
-                    any_upload_released = true;
+            if amount < claim.amount {
+                if write_credit::is_write_credit_key(&claim.key) {
+                    released_table = claim.key.history.as_ref();
                 }
+                any_write_released |= is_write_dimension(dimension);
+                any_upload_released |= matches!(dimension, upload::BYTES | upload::METADATA);
             }
             claim.amount = amount;
         }
@@ -594,13 +774,10 @@ impl Lease {
             state.upload.wake_front();
         }
         if any_write_released {
-            state.write_credit.wake_waiters(
-                &mut state.charges,
-                released_table.as_ref(),
-                tokio::time::Instant::now(),
-            );
+            state
+                .write_credit
+                .wake_waiters(&mut state.charges, released_table);
         }
-        Ok(())
     }
 }
 impl Drop for Lease {
@@ -644,11 +821,9 @@ impl Drop for Lease {
             state.upload.wake_front();
         }
         if any_write_released {
-            state.write_credit.wake_waiters(
-                &mut state.charges,
-                released_table.as_ref(),
-                tokio::time::Instant::now(),
-            );
+            state
+                .write_credit
+                .wake_waiters(&mut state.charges, released_table.as_ref());
         }
     }
 }
@@ -766,7 +941,7 @@ mod tests {
         drop(first);
         assert_eq!(ledger.used("bytes"), 8);
         drop(second);
-        let mut zero = ledger
+        let zero = ledger
             .reserve(
                 &mut ledger.lock(),
                 vec![Claim::global("bytes", 0, 8)],

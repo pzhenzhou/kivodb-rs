@@ -655,6 +655,32 @@ async fn w3_single_file_schema_ignores_input_annotations() {
     db.close().await.unwrap();
 }
 
+async fn assert_extension_rejected(
+    db: &Database<Memory>,
+    table: &WriteTable,
+    records: RecordBatch,
+) {
+    let before = table.watermarks().unwrap().committed();
+    let result = table
+        .put(Put {
+            records,
+            timeout: None,
+        })
+        .await;
+    let after = table.watermarks().unwrap().committed();
+    db.close().await.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::Unsupported {
+                operation: "typed extension"
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(after, before);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn textension_top_level_rejects_before_revision() {
     let dir = tempfile::tempdir().unwrap();
@@ -688,25 +714,7 @@ async fn textension_top_level_rejects_before_revision() {
         ],
     )
     .unwrap();
-    let before = table.watermarks().unwrap().committed();
-    let result = table
-        .put(Put {
-            records,
-            timeout: None,
-        })
-        .await;
-    let after = table.watermarks().unwrap().committed();
-    db.close().await.unwrap();
-    assert!(
-        matches!(
-            result,
-            Err(EngineError::Unsupported {
-                operation: "typed extension"
-            })
-        ),
-        "{result:?}"
-    );
-    assert_eq!(after, before);
+    assert_extension_rejected(&db, &table, records).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -745,23 +753,99 @@ async fn textension_nested_child_rejects_before_revision() {
         vec![plain.column(0).clone(), Arc::new(value)],
     )
     .unwrap();
-    let before = table.watermarks().unwrap().committed();
-    let result = table
-        .put(Put {
-            records,
-            timeout: None,
-        })
-        .await;
-    let after = table.watermarks().unwrap().committed();
-    db.close().await.unwrap();
-    assert!(
-        matches!(
-            result,
-            Err(EngineError::Unsupported {
-                operation: "typed extension"
-            })
-        ),
-        "{result:?}"
-    );
-    assert_eq!(after, before);
+    assert_extension_rejected(&db, &table, records).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn physical_completion_nested_relocation_preserves_values() {
+    use crate::domain::record::RemapDemand;
+    for base in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(&dir).await;
+        let w = nested_table(&db, "remap_array").await;
+        let put = w
+            .put(Put::new(records(&[(1, 1), (2, 2)], Form::Canonical)))
+            .await
+            .unwrap();
+        w.await_indexed(put.commit_point()).await.unwrap();
+        if base {
+            checkpoint(&w).await;
+        }
+        let update = w
+            .update(crate::api::Update::new(records(
+                &[(1, 50), (2, 80)],
+                Form::Canonical,
+            )))
+            .await
+            .unwrap();
+        w.await_indexed(update.commit_point()).await.unwrap();
+        if !base {
+            let raw = w
+                .inner
+                .publication
+                .lock()
+                .unwrap()
+                .runs
+                .run_at(update.original.csn)
+                .unwrap()
+                .clone();
+            assert!(raw.record.is_patch());
+            let d = RemapDemand::committed(&raw.record).unwrap();
+            assert_eq!(d.member_cells, 0);
+            let CommitBody::Data {
+                payload: Some(batch),
+                ..
+            } = &raw.record.body
+            else {
+                panic!("expected assigned values")
+            };
+            let values = batch.column(0);
+            assert!(matches!(values.data_type(), DataType::Struct(_)));
+            let split = (0..2)
+                .map(|i| crate::storage::analytics::ceiling::contribution(values, i, i + 1))
+                .sum::<u64>();
+            assert!(d.fixed >= 2 * 4096 + 3 * split as u128);
+        } else {
+            let v = w.read_view().unwrap();
+            let files = v
+                .directories()
+                .unwrap()
+                .files
+                .as_ref()
+                .unwrap()
+                .files()
+                .unwrap();
+            assert_eq!(files.len(), 1);
+            let limit = v.roots().physical_plan(&files, &files, 0).unwrap().required;
+            let lease = crate::write::tests::handoff_lease(&w, limit, "nested remap");
+            let (next, _) = v
+                .roots()
+                .remap_overlay(
+                    v.schema(),
+                    &files,
+                    &files,
+                    |i, r| Ok((i, 1 - r)),
+                    lease,
+                    limit,
+                )
+                .unwrap();
+            let segment = next.updates();
+            let (_, c) = segment.base_files().next().unwrap();
+            let field = v
+                .schema()
+                .fields()
+                .iter()
+                .find(|f| f.name == "value")
+                .unwrap()
+                .id;
+            let cells = segment.patched_rows(field, c).collect::<Vec<_>>();
+            assert_eq!(cells.len(), 2);
+            let expected = records(&[(2, 80), (1, 50)], Form::Canonical);
+            assert_eq!(cells[0].1.to_data(), expected.column(1).to_data());
+            let s = next.remap_sample;
+            assert!(s.charged > 0 && s.charged <= limit && s.retained <= limit);
+            drop((next, v));
+        }
+        db.close().await.unwrap();
+    }
 }

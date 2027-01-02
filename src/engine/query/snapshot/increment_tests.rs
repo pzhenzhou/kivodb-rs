@@ -108,6 +108,7 @@ fn pin(definition: &TableDef) -> RunPin {
             q_lease: Some(Arc::new(lease)),
             logical_bytes: 4096,
             cumulative_bytes: csn * 4096,
+            cumulative_remap: Default::default(),
             cumulative_mutations: csn * 17,
             cumulative_results: 1,
             retention: Arc::new(Retention::new(None)),
@@ -176,7 +177,10 @@ async fn t2_resolution_matches_batched_index_and_reaches_i() {
         .await
         .unwrap();
     assert_eq!(resolved.view().indexed_csn(), through);
-    let actual = resolved.view().roots();
+    assert_same_roots(resolved.view().roots(), &reference);
+}
+
+fn assert_same_roots(actual: &IndexSnapshot, reference: &IndexSnapshot) {
     assert_eq!(actual.winners().len(), reference.winners().len());
     for (key, expected) in reference.winners() {
         let actual = actual.winner(key.as_bytes()).unwrap();
@@ -190,7 +194,7 @@ async fn t2_resolution_matches_batched_index_and_reaches_i() {
             .map(|(id, page)| (*id, page.offsets().collect::<Vec<_>>()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(live(actual), live(&reference));
+    assert_eq!(live(actual), live(reference));
 }
 
 #[test]
@@ -329,25 +333,6 @@ async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
         .resolve(&Handle::current(), &config, || false)
         .await
         .unwrap();
-    assert_eq!(
-        extended.view().roots().winners().len(),
-        reference.view().roots().winners().len()
-    );
-    for (key, expected) in reference.view().roots().winners() {
-        let actual = extended.view().roots().winner(key.as_bytes()).unwrap();
-        assert_eq!(actual.stamp, expected.stamp);
-        assert_eq!(actual.kind, expected.kind);
-        assert_eq!(actual.location, expected.location);
-    }
-    let live = |roots: &IndexSnapshot| {
-        roots
-            .live_pages()
-            .map(|(id, page)| (*id, page.offsets().collect::<Vec<_>>()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        live(extended.view().roots()),
-        live(reference.view().roots())
-    );
+    assert_same_roots(extended.view().roots(), reference.view().roots());
     drop((first, exact_hit, extended, reference));
 }

@@ -38,26 +38,6 @@ pub(super) struct PruningColumns {
     strict: Vec<Option<String>>,
 }
 
-impl PruningColumns {
-    pub(super) fn preserve_errors(
-        &self,
-        keep: &mut [bool],
-        snapshot: &zonemap::Snapshot,
-        files: &[zonemap::FileRow<'_>],
-    ) {
-        if self.strict.is_empty() {
-            return;
-        }
-        for (keep, file) in keep.iter_mut().zip(files) {
-            *keep |= self.strict.iter().any(|name| {
-                name.as_ref()
-                    .and_then(|n| self.dynamic.get(n))
-                    .is_none_or(|p| !p.complete(snapshot, file.id))
-            });
-        }
-    }
-}
-
 /// One container per file, in Snapshot::files() order. Physical statistics
 /// cover visible rows even after deletions, so their bounds remain conservative.
 pub(super) struct ZonemapStatistics<'a> {
@@ -73,25 +53,49 @@ pub(super) struct ZonemapStatistics<'a> {
 }
 
 impl ZonemapStatistics<'_> {
+    fn affected(
+        &self,
+        f: &zonemap::FileRow<'_>,
+        member: Option<&crate::domain::path::CanonicalPath>,
+    ) -> bool {
+        self.dynamic.is_some_and(|id| {
+            let shard = &self.snapshot.directory.shards[f.position.shard].shard;
+            (shard.block_field(f.position.row, id)
+                && shard
+                    .patch_bindings(f.position.row, f.rows)
+                    .map_or(true, |refs| {
+                        refs.packs()
+                            .any(|p| p.field() == id && refs.depends(p, member))
+                    }))
+                || self
+                    .containers
+                    .get(f.id)
+                    .is_some_and(|c| self.updates.affects(c, id, member))
+        })
+    }
+
+    pub(super) fn preserve_errors(&self, keep: &mut [bool]) {
+        for name in &self.columns.strict {
+            let Some(path) = name.as_ref().and_then(|n| self.columns.dynamic.get(n)) else {
+                keep.fill(true);
+                return;
+            };
+            let member = path.member();
+            for (keep, file) in keep.iter_mut().zip(self.files) {
+                if !*keep {
+                    *keep = !path.complete(self.snapshot, file.id)
+                        || self.affected(file, member.as_ref());
+                }
+            }
+        }
+    }
+
     fn values(&self, column: &LogicalColumn, kind: Statistic) -> Option<ArrayRef> {
         if let Some(path) = self.columns.dynamic.get(&column.name) {
             let unknown = path.null_scalar(kind)?;
             let member = path.member();
             return ScalarValue::iter_to_array(self.files.iter().map(|f| {
-                if self.dynamic.is_some_and(|id| {
-                    let shard = &self.snapshot.directory.shards[f.position.shard].shard;
-                    (shard.block_field(f.position.row, id)
-                        && shard
-                            .patch_bindings(f.position.row, f.rows)
-                            .map_or(true, |refs| {
-                                refs.packs()
-                                    .any(|p| p.field() == id && refs.depends(p, member.as_ref()))
-                            }))
-                        || self
-                            .containers
-                            .get(f.id)
-                            .is_some_and(|c| self.updates.affects(c, id, member.as_ref()))
-                }) {
+                if self.affected(f, member.as_ref()) {
                     return unknown.clone();
                 }
                 path.value(self.snapshot, f.id, kind)

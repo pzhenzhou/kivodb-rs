@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrow_array::{RecordBatch, UInt64Array};
 use sha2::{Digest, Sha256};
@@ -23,6 +23,7 @@ use crate::query::{
     Increment, MutationField, MutationMatches, MutationProjection, MutationRows, QuerySnapshot,
     Visibility,
 };
+use crate::resources::write_credit::{GrowthTier, WriteCreditWaiter};
 use crate::wal::{CommitBody, DataInput, Mutation, MutationKind, PutPayload};
 use crate::write::failed;
 
@@ -315,12 +316,28 @@ struct Attempt {
     base_rows: u64,
 }
 
+type Growth = Box<WriteCreditWaiter>;
+
+pub(super) enum Deferred {
+    Lookup(Box<PrefetchedMutation>),
+    Credit(Box<Prepared>, Growth),
+}
+
+impl Deferred {
+    pub(super) fn accepted(&self) -> &Arc<Accepted> {
+        match self {
+            Self::Lookup(p) => &p.accepted,
+            Self::Credit(p, _) => &p.accepted,
+        }
+    }
+}
+
 /// An extension never waits for CPU or performs a fresh lookup behind a prefix.
 pub(super) fn try_finish(
     mut prefetched: Box<PrefetchedMutation>,
     started: Instant,
     mut earlier: usize,
-) -> Result<ControlFlow<Box<PrefetchedMutation>, Prepared>, EngineError> {
+) -> Result<ControlFlow<Deferred, Prepared>, EngineError> {
     let table = &prefetched.accepted.table;
     if has_conflict(
         table,
@@ -329,13 +346,13 @@ pub(super) fn try_finish(
         &mut earlier,
     )? {
         prefetched.timing.record_checks(started.elapsed());
-        return Ok(ControlFlow::Break(prefetched));
+        return Ok(ControlFlow::Break(Deferred::Lookup(prefetched)));
     }
     let permit = match table.service.cpu.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(TryAcquireError::NoPermits) => {
             prefetched.timing.record_checks(started.elapsed());
-            return Ok(ControlFlow::Break(prefetched));
+            return Ok(ControlFlow::Break(Deferred::Lookup(prefetched)));
         }
         Err(TryAcquireError::Closed) => return Err(failed()),
     };
@@ -347,11 +364,31 @@ pub(super) fn try_finish(
         base_files: prefetched.found.base_files,
         base_rows: prefetched.found.base_rows,
     };
-    materialize(*prefetched, permit, attempt).map(ControlFlow::Continue)
+    Ok(match materialize(*prefetched, permit, attempt)? {
+        (prepared, None) => ControlFlow::Continue(prepared),
+        (prepared, Some(waiter)) => {
+            ControlFlow::Break(Deferred::Credit(Box::new(prepared), waiter))
+        }
+    })
 }
 
 /// Revalidate at the head, where no prepared prefix is waiting for its WAL commit.
-pub(super) async fn finish(mut prefetched: PrefetchedMutation) -> Result<Prepared, EngineError> {
+pub(super) async fn finish(head: Deferred) -> Result<Prepared, EngineError> {
+    let (prepared, growth) = match head {
+        Deferred::Lookup(p) => finish_lookup(*p).await?,
+        Deferred::Credit(p, waiter) => (*p, Some(waiter)),
+    };
+    if let Some(waiter) = growth {
+        // No CPU permit, lookup pin, table lock or WAL permit spans this wait.
+        let extra = waiter.acquire().await?;
+        prepared.accepted.lease.merge(extra);
+    }
+    Ok(prepared)
+}
+
+async fn finish_lookup(
+    mut prefetched: PrefetchedMutation,
+) -> Result<(Prepared, Option<Growth>), EngineError> {
     let table = &prefetched.accepted.table;
     let started = Instant::now();
     let mut base_files = prefetched.found.base_files;
@@ -443,7 +480,7 @@ fn materialize(
     prefetched: PrefetchedMutation,
     _permit: OwnedSemaphorePermit,
     attempt: Attempt,
-) -> Result<Prepared, EngineError> {
+) -> Result<(Prepared, Option<Growth>), EngineError> {
     let PrefetchedMutation {
         accepted,
         distinct: _,
@@ -456,6 +493,11 @@ fn materialize(
     let config = &table.service.config;
     let queue_wait = timing.queue_wait(attempt.started);
     let is_patch = matches!(found.matches, MutationMatches::Patch { .. });
+    let growth_timeout = if matches!(found.matches, MutationMatches::Delete(_)) {
+        Duration::ZERO
+    } else {
+        config.write.admission_timeout
+    };
     let mut path_effect = None;
     let (batch, mutations, effect_digest, index_cost) = match found.matches {
         MutationMatches::Patch {
@@ -470,7 +512,7 @@ fn materialize(
                         &table.definition,
                         update.patch.batch(),
                         &update.slots,
-                        &present,
+                        |_| true,
                         &positions,
                         &batches,
                     )
@@ -563,6 +605,19 @@ fn materialize(
             batches,
             positions,
         } => {
+            // The gathered replacement validates every hit, including duplicates.
+            if positions.iter().any(Option::is_none) {
+                KeyCodec::new(table.definition.limits())
+                    .check_patch(
+                        &table.definition,
+                        update.patch.batch(),
+                        &update.slots,
+                        |slot| positions[slot].is_none(),
+                        &positions,
+                        &batches,
+                    )
+                    .map_err(input::key_error)?;
+            }
             let (patch, stored): (Vec<_>, Vec<_>) = update
                 .slots
                 .iter()
@@ -606,11 +661,9 @@ fn materialize(
                     config.wal.max_record_bytes,
                 ));
             }
-            accepted.lease.lock().map_err(|_| poisoned(table))?.resize(
-                "accepted bytes",
-                required,
-                "update materialization",
-            )?;
+            accepted
+                .lease
+                .resize("accepted bytes", required, "update materialization")?;
             {
                 let mut gate = table.gate.lock().map_err(|_| poisoned(table))?;
                 let pending = gate.pending_bytes.saturating_add(required - previous);
@@ -685,12 +738,6 @@ fn materialize(
             resource: "mutation Q workspace",
         });
     }
-    {
-        let mut lease = accepted.lease.lock().map_err(|_| poisoned(table))?;
-        lease.resize("raw retained", raw, "decided mutation")?;
-        lease.resize("Q retained", state, "decided mutation")?;
-    }
-    accepted.q_workspace.store(workspace, Ordering::Release);
     let encode = if is_patch {
         PutPayload::patch
     } else {
@@ -714,6 +761,19 @@ fn materialize(
     )
     .map_err(wal_rejected)?;
     let size_hint = payload.size_hint().map_err(wal_rejected)?;
+    #[cfg(test)]
+    if !is_patch {
+        *table.hooks.mutation_credit.lock().unwrap() = Some([
+            accepted.lease.amount("raw retained"),
+            accepted.lease.amount("Q retained"),
+            raw,
+            state,
+        ]);
+    }
+    let growth = accepted
+        .settle_retained(raw, state, GrowthTier::CommitHead, growth_timeout)?
+        .map(Box::new);
+    accepted.q_workspace.store(workspace, Ordering::Release);
     let merge_elapsed = attempt.merge_started.elapsed();
     let total_elapsed = timing.residence(attempt.started.elapsed());
     table.write_totals.record_mutation(
@@ -729,12 +789,15 @@ fn materialize(
         validation_digest: total_elapsed,
         ..Default::default()
     };
-    Ok(Prepared {
-        member_cells,
-        accepted,
-        size_hint,
-        payload,
-        ready: tokio::time::Instant::now(),
-        sample,
-    })
+    Ok((
+        Prepared {
+            member_cells,
+            accepted,
+            size_hint,
+            payload,
+            ready: tokio::time::Instant::now(),
+            sample,
+        },
+        growth,
+    ))
 }

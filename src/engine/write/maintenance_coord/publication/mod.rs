@@ -8,7 +8,7 @@ use tokio::sync::OwnedSemaphorePermit;
 pub(in crate::write) use super::checkpoint_state::remote_error;
 use super::checkpoint_state::{
     FenceAttempt, FinishPublication, PendingPublication, PreparedPublish, PublicationWaiter,
-    Remote, RemoteBounds, ResolutionStart, Step,
+    Remote, RemoteBounds, ResolutionStart,
 };
 use crate::authority::Head;
 use crate::common::identity::CommitPoint;
@@ -18,7 +18,7 @@ use crate::object_store::control::ControlError;
 use crate::object_store::{MetadataObjects, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey};
 use crate::resources::WorkLimit;
 use crate::write::checkpoint_state::UploadEvent;
-use crate::write::table_core::{Table, compaction_update, mark_service_failed};
+use crate::write::table_core::{Table, compaction_update, mark_service_failed, poisoned};
 use crate::write::{checkpointing, compaction, failed};
 
 pub(in crate::write) fn bind_remote<O: MetadataObjects>(
@@ -27,12 +27,13 @@ pub(in crate::write) fn bind_remote<O: MetadataObjects>(
     bounds: RemoteBounds,
     head: Head,
 ) {
-    let generation = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .bind_remote(objects, bounds, head);
-    let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = match table.checkpoint.lock() {
+        Ok(mut state) => state.bind_remote(objects, bounds, head),
+        Err(_) => return mark_service_failed(&table.service),
+    };
+    let Ok(mut publication) = table.publication.lock() else {
+        return mark_service_failed(&table.service);
+    };
     if let Some(directories) = &publication.index.view.directories {
         let mut view = (*publication.index.view).clone();
         let mut directories = (**directories).clone();
@@ -52,17 +53,7 @@ pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationWaiter,
         .gate
         .lock()
         .map_err(|_| crate::write::table_core::poisoned(table))?;
-    if gate.dropped {
-        return Err(EngineError::Dropped);
-    }
-    if let Some(operation) = &gate.drop_pending {
-        return Err(EngineError::DropPending {
-            operation: operation.clone(),
-        });
-    }
-    if gate.closed {
-        return Err(EngineError::Closed);
-    }
+    gate.check_lifecycle()?;
     let mut checkpoint_state = table
         .checkpoint
         .lock()
@@ -96,22 +87,12 @@ pub(in crate::write) fn resume(
     if table.service.health.is_failed() {
         return Err(failed());
     }
-    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
-    if gate.dropped {
-        return Err(EngineError::Dropped);
-    }
-    if let Some(operation) = &gate.drop_pending {
-        return Err(EngineError::DropPending {
-            operation: operation.clone(),
-        });
-    }
-    if gate.closed {
-        return Err(EngineError::Closed);
-    }
+    let gate = table.gate.lock().map_err(|_| poisoned(table))?;
+    gate.check_lifecycle()?;
     let started = table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| poisoned(table))?
         .prepare_resolution(id, &table.checkpoint_idle)?;
     let (remote, pending, waiter) = match started {
         ResolutionStart::AlreadyActive(waiter) => return Ok(waiter),
@@ -155,7 +136,7 @@ fn start_local(table: &Arc<Table>, pending: Arc<PendingPublication>) {
 /// claimed here, even though the gate no longer admits foreground writes.
 pub(in crate::write) async fn drain_confirmed(table: &Arc<Table>) -> Result<(), EngineError> {
     let start = {
-        let mut state = table.checkpoint.lock().map_err(|_| failed())?;
+        let mut state = table.checkpoint.lock().map_err(|_| poisoned(table))?;
         let Some(id) = state.local_id() else {
             return Ok(());
         };
@@ -170,15 +151,6 @@ pub(in crate::write) async fn drain_confirmed(table: &Arc<Table>) -> Result<(), 
         ResolutionStart::Remote { .. } => return Err(failed()),
     };
     waiter.wait().await.map(|_| ())
-}
-
-/// Record the step of the running publication task.
-fn phase(table: &Table, step: Step) {
-    table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_step(step);
 }
 
 fn error(e: impl Display) -> EngineError {
@@ -197,12 +169,13 @@ fn unknown(table: &Table, id: &str) -> EngineError {
 
 fn block(table: &Table, e: EngineError) {
     // Same gate as submission: no operation ID can be allocated after this block.
-    let _gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
-    table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .block_publication(e, &table.index_changed);
+    let Ok(_gate) = table.gate.lock() else {
+        return mark_service_failed(&table.service);
+    };
+    match table.checkpoint.lock() {
+        Ok(mut state) => state.block_publication(e, &table.index_changed),
+        Err(_) => mark_service_failed(&table.service),
+    }
 }
 
 async fn finish(table: &Arc<Table>, result: Result<CommitPoint, EngineError>) {
@@ -227,29 +200,26 @@ async fn finish(table: &Arc<Table>, result: Result<CommitPoint, EngineError>) {
         diagnostic,
         ..
     } = {
-        let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut checkpoint_state) = table.checkpoint.lock() else {
+            return mark_service_failed(&table.service);
+        };
         stage = match checkpoint_state.phase() {
             crate::api::CheckpointPhase::Upload | crate::api::CheckpointPhase::PrepareInstall => {
                 AttemptStage::Commit
             }
             _ => AttemptStage::Publication,
         };
-        let outcome = checkpoint_state.finish_publication(
-            table.definition.identity(),
-            &table.checkpoint_idle,
-            &result,
-        );
+        let outcome = checkpoint_state.finish_publication(&table.checkpoint_idle, &result);
         if let Some(error) = &outcome.failure {
-            table
-                .maintenance
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_publication_finished(
-                    outcome.pending,
-                    error.clone(),
-                    outcome.attempts,
-                    &table.service.config.checkpoint,
-                );
+            let Ok(mut maintenance) = table.maintenance.lock() else {
+                return mark_service_failed(&table.service);
+            };
+            maintenance.record_publication_finished(
+                outcome.disposition,
+                error.clone(),
+                outcome.attempts,
+                &table.service.config.checkpoint,
+            );
         }
         outcome
     };
@@ -375,7 +345,7 @@ async fn upload(
     table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| poisoned(table))?
         .record_upload(UploadEvent::Object(key.as_str(), bytes.len() as u64));
     let mut last = ControlError::OutcomeUnknown {
         key: key.as_str().into(),
@@ -387,7 +357,7 @@ async fn upload(
         table
             .checkpoint
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| poisoned(table))?
             .record_upload(UploadEvent::Attempt(bytes.len() as u64));
         match remote
             .put_immutable(key.clone(), bytes.clone(), deadline)
@@ -398,7 +368,7 @@ async fn upload(
                 table
                     .checkpoint
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .map_err(|_| poisoned(table))?
                     .record_remote_attempt();
                 *remaining -= 1;
                 let retryable = matches!(
@@ -425,7 +395,7 @@ async fn upload(
         cas_may_have_started: table
             .checkpoint
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| poisoned(table))?
             .cas_may_have_started(),
         source,
     })

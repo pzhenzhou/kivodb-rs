@@ -4,6 +4,16 @@ use std::time::{Duration, Instant};
 use crate::common::config::CheckpointConfig;
 use crate::domain::error::{EngineError, RetryClass};
 
+/// Scheduling decision supplied by the publication owner. The retry lane
+/// never consults or changes the CURRENT authority barrier.
+#[derive(Clone, Copy)]
+pub(super) enum ResolutionDisposition {
+    RetryUnknown,
+    Interrupted,
+    Stopped,
+    Local,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RetrySample {
     pub rounds: u64,
@@ -107,6 +117,30 @@ impl Retry {
                 && last.is_some_and(|at| now.saturating_duration_since(at) < interval))
     }
 
+    pub(super) fn fail_resolution(
+        &mut self,
+        disposition: ResolutionDisposition,
+        error: EngineError,
+        attempts: usize,
+        cfg: &CheckpointConfig,
+        now: Instant,
+    ) {
+        match disposition {
+            ResolutionDisposition::RetryUnknown => {
+                self.record_failure(error, attempts, Some(cfg), now)
+            }
+            ResolutionDisposition::Stopped => self.record_failure(error, attempts, None, now),
+            ResolutionDisposition::Interrupted => self.interrupt(),
+            ResolutionDisposition::Local => self.fail(error, attempts, cfg, now),
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if !matches!(self.state, RetryState::Stopped) {
+            self.state = RetryState::Interrupted;
+        }
+    }
+
     pub fn fail(
         &mut self,
         error: EngineError,
@@ -118,31 +152,41 @@ impl Retry {
         // Lifecycle sealing stops future work. It is not a new maintenance
         // failure, and must not turn a successful install into a failed Close.
         if class == RetryClass::Lifecycle {
-            if !matches!(self.state, RetryState::Stopped) {
-                self.state = RetryState::Interrupted;
-            }
+            self.interrupt();
             return;
         }
+        let backoff = matches!(
+            class,
+            RetryClass::Transient | RetryClass::PublicationUnknown
+        )
+        .then_some(cfg);
+        self.record_failure(error, attempts, backoff, now);
+    }
+
+    fn record_failure(
+        &mut self,
+        error: EngineError,
+        attempts: usize,
+        backoff: Option<&CheckpointConfig>,
+        now: Instant,
+    ) {
         self.sample.rounds = self.sample.rounds.saturating_add(1);
         self.sample.attempts = attempts;
         self.sample.failed_since.get_or_insert(now);
         self.sample.failure = Some(error);
         self.failures = self.failures.saturating_add(1);
+        let Some(cfg) = backoff else {
+            self.state = RetryState::Stopped;
+            return;
+        };
         let entropy = u64::from_le_bytes(
             *crate::common::identity::fresh_id()
                 .as_bytes()
                 .first_chunk::<8>()
                 .unwrap_or(b"00000000"),
         );
-        self.state = if matches!(
-            class,
-            RetryClass::Transient | RetryClass::PublicationUnknown
-        ) {
-            RetryState::Active {
-                next: now + cfg.retry_delay(self.failures, entropy),
-            }
-        } else {
-            RetryState::Stopped
+        self.state = RetryState::Active {
+            next: now + cfg.retry_delay(self.failures, entropy),
         };
     }
 

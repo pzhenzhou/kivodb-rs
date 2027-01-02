@@ -8,6 +8,7 @@ use arrow_array::RecordBatch;
 use tokio::sync::mpsc;
 
 use super::input;
+use super::mutation::Deferred;
 use super::runs::RunStore;
 use super::table_core::{
     Accepted, Prepared, PutCommitSample, Table, Work, WriteSample, mark_service_failed,
@@ -16,6 +17,7 @@ use super::table_core::{
 use crate::api::CommitResult;
 use crate::domain::error::{EngineError, UnknownCause};
 use crate::domain::key::KeyCodec;
+use crate::resources::write_credit::GrowthTier;
 use crate::wal::{
     AppendError, CommitBody, DataInput, EncodedPut, ExecutionError, OperationResult,
     OperationStatus, PutPayload,
@@ -40,7 +42,6 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
             };
             let owner = accepted.clone();
             let output = tokio::spawn(async move {
-                let _permit = permit;
                 #[cfg(test)]
                 owner.table.service.executors.probe.record("prepare");
                 #[cfg(test)]
@@ -117,21 +118,24 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                     .saturating_add(payload.retained_bytes())
                     .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
+                let write = &owner.table.service.config.write;
+                if scratch > write.index_workspace_bytes {
+                    return Err(EngineError::ResourceExhausted {
+                        resource: "prepare Q workspace",
+                    });
+                }
                 owner.tighten(cost)?;
-                let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
-                if raw_cost > lease.amount("raw retained") {
-                    return Err(input::invalid("raw reservation model bound exceeded"));
-                }
-                lease.resize("raw retained", raw_cost, "prepare")?;
-                if state > lease.amount("Q retained")
-                    || scratch > owner.q_workspace.load(Ordering::Acquire)
-                {
-                    return Err(input::invalid("Q reservation model bound exceeded"));
-                }
-                lease.resize("Q retained", state, "encoded keys")?;
-                owner.q_workspace.store(scratch, Ordering::Release);
-                drop(lease);
                 sample.ipc = now.elapsed().saturating_add(sizing_elapsed);
+                drop(permit);
+                if let Some(waiter) = owner.settle_retained(
+                    raw_cost,
+                    state,
+                    GrowthTier::Prepare,
+                    write.admission_timeout,
+                )? {
+                    owner.lease.merge(waiter.acquire().await?);
+                }
+                owner.q_workspace.store(scratch, Ordering::Release);
                 Ok::<_, EngineError>(Prepared {
                     accepted: owner,
                     member_cells: 0,
@@ -155,7 +159,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                         Some(sender) => {
                             // The service owns this wait. Accepted keeps both the
                             // slot and byte reservation; the CPU permit was released
-                            // by the completed preparation task. Close drains Accepted
+                            // before retained settlement. Close drains Accepted
                             // before closing this sender.
                             if sender.send(Work::Put(Box::new(prepared))).await.is_err() {
                                 accepted.fail("worker::prepare", EngineError::Closed);
@@ -271,10 +275,11 @@ fn decide(
         // on the successful WAL-to-I publication path.
         let mut next = publication.clone();
         let reservation = {
-            let mut lease = p.accepted.lease.lock().unwrap_or_else(|e| e.into_inner());
+            let lease = &p.accepted.lease;
             super::runs::RevisionReservation {
-                raw: Some(lease.take("raw retained")),
-                q: Some(Arc::new(lease.take("Q retained"))),
+                admitted: Some(p.accepted.remap),
+                raw: Some(lease.take_many(&["raw retained"])),
+                q: Some(Arc::new(lease.take_many(&["Q retained"]))),
                 workspace: p.accepted.q_workspace.load(Ordering::Acquire),
             }
         };
@@ -348,31 +353,34 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
     let mut deferred = None;
     loop {
         if pending.is_empty() {
-            let work = match deferred.take() {
-                Some(work) => work,
-                None => match receiver.recv().await {
-                    Some(work) => work,
-                    None => break,
-                },
-            };
-            #[cfg(test)]
-            table.hooks.group.before_head().await;
-            match work {
-                Work::Put(p) => pending.push_back(*p),
-                Work::Mutation(prefetched) => {
-                    let accepted = prefetched.accepted.clone();
-                    if table.service.health.is_failed() {
-                        accepted.fail("worker::run", failed());
-                        continue;
+            let head = match deferred.take() {
+                Some(head) => Some(head),
+                None => {
+                    let Some(work) = receiver.recv().await else {
+                        break;
+                    };
+                    #[cfg(test)]
+                    table.hooks.group.before_head().await;
+                    match work {
+                        Work::Put(p) => {
+                            pending.push_back(*p);
+                            None
+                        }
+                        Work::Mutation(p) => Some(Deferred::Lookup(p)),
                     }
-                    match super::mutation::finish(*prefetched).await {
-                        Ok(p) => {
-                            pending.push_back(p);
-                        }
-                        Err(e) => {
-                            accepted.fail("worker::run -> mutation::finish", e);
-                            continue;
-                        }
+                }
+            };
+            if let Some(head) = head {
+                let accepted = head.accepted().clone();
+                if table.service.health.is_failed() {
+                    accepted.fail("worker::run", failed());
+                    continue;
+                }
+                match super::mutation::finish(head).await {
+                    Ok(p) => pending.push_back(p),
+                    Err(e) => {
+                        accepted.fail("worker::run -> mutation::finish", e);
+                        continue;
                     }
                 }
             }
@@ -421,7 +429,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                     });
                     if conflict {
                         prefetched.timing.record_checks(started.elapsed());
-                        deferred = Some(Work::Mutation(prefetched));
+                        deferred = Some(Deferred::Lookup(prefetched));
                         break;
                     }
                     let accepted = prefetched.accepted.clone();
@@ -430,8 +438,8 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         .fold(0usize, |n, p| n.saturating_add(p.member_cells));
                     match super::mutation::try_finish(prefetched, started, earlier) {
                         Ok(ControlFlow::Continue(prepared)) => pending.push_back(prepared),
-                        Ok(ControlFlow::Break(prefetched)) => {
-                            deferred = Some(Work::Mutation(prefetched));
+                        Ok(ControlFlow::Break(head)) => {
+                            deferred = Some(head);
                             break;
                         }
                         Err(error) => accepted.fail("worker::run -> mutation::try_finish", error),

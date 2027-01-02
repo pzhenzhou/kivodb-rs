@@ -131,6 +131,17 @@ struct CachedRange<'a> {
     alignment: Alignment,
 }
 
+/// Only the query that supplied the budget or cancellation owns this failure.
+pub(in crate::query) fn query_local(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::Cancelled
+            | EngineError::ResourceExhausted {
+                resource: "query memory"
+            }
+    )
+}
+
 /// One database owns the tiers, byte metrics and origin-read elections.
 pub(crate) struct ReadCache {
     columns: Arc<columns::ColumnCache>,
@@ -142,6 +153,8 @@ pub(crate) struct ReadCache {
     work: observation::CacheWork,
     #[cfg(test)]
     bloom_decodes: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) warmer: crate::runtime::probe::Pause,
 }
 
 impl ReadCache {
@@ -198,6 +211,8 @@ impl ReadCache {
             work: observation::CacheWork::default(),
             #[cfg(test)]
             bloom_decodes: AtomicUsize::new(0),
+            #[cfg(test)]
+            warmer: Default::default(),
         }
     }
 
@@ -459,6 +474,8 @@ impl ReadCache {
                 }
             }
             crate::storage::analytics::ObjectKind::Data => {
+                #[cfg(test)]
+                self.warmer.wait().await;
                 self.warm_data_object(object, bytes, deadline).await;
             }
             _ => {}

@@ -485,6 +485,9 @@ impl State {
                 reason: "compaction catalog advanced during load".into(),
             });
         }
+        self.ordinal_retry = self
+            .ordinal_retry
+            .filter(|(generation, _)| *generation == catalog.generation);
         self.catalog = Some(catalog);
         Ok(())
     }

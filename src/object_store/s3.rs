@@ -428,6 +428,14 @@ impl S3Store {
     }
 
     pub async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        self.read_bounded(target, limit).await?.into_object()
+    }
+
+    pub(super) async fn read_bounded(
+        &self,
+        target: ReadTarget,
+        limit: usize,
+    ) -> Result<BoundedRead, ObjectError> {
         let lease = self.acquire(limit).await?;
         tokio::time::timeout(self.limits.timeout, self.read_inner(target, limit, lease))
             .await
@@ -448,7 +456,7 @@ impl S3Store {
         target: ReadTarget,
         limit: usize,
         lease: RequestLease,
-    ) -> Result<Object, ObjectError> {
+    ) -> Result<BoundedRead, ObjectError> {
         let key = target.key().clone();
         let mut options = GetOptions::default();
         if let ReadTarget::Pinned(ref pin) = target {
@@ -465,7 +473,7 @@ impl S3Store {
             .await
             .map_err(|e| classify(e, false))?;
         if result.meta.size > limit as u64 {
-            return Err(ObjectError::ResourceExhausted);
+            return Ok(BoundedRead::ExceedsLimit);
         }
         let length = result.meta.size;
         let version = self.version_tag(result.meta.e_tag.clone(), result.meta.version.clone())?;
@@ -519,10 +527,10 @@ impl S3Store {
                 "pinned object identity mismatch".into(),
             ));
         }
-        Ok(Object {
+        Ok(BoundedRead::Object(Object {
             identity,
             bytes: body,
-        })
+        }))
     }
 
     /// Upper bound of every version tag this store returns.
@@ -761,6 +769,52 @@ impl S3Store {
         }
     }
 }
+
+impl MetadataObjects for S3Store {
+    fn supports_pinned_range(&self) -> bool {
+        true
+    }
+
+    fn sibling(self: &Arc<Self>) -> Result<Arc<Self>, ObjectError> {
+        S3Store::sibling(self).map(Arc::new)
+    }
+
+    async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        S3Store::read(self, target, limit).await
+    }
+
+    async fn read_bounded(
+        &self,
+        target: ReadTarget,
+        limit: usize,
+    ) -> Result<BoundedRead, ObjectError> {
+        S3Store::read_bounded(self, target, limit).await
+    }
+
+    async fn read_range(
+        &self,
+        pin: &ObjectIdentity,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<Bytes, ObjectError> {
+        S3Store::read_range(self, pin, start, end, limit).await
+    }
+
+    async fn put(
+        &self,
+        key: ObjectKey,
+        bytes: ObjectBytes,
+        condition: WriteCondition,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        S3Store::put(self, key, bytes, condition).await
+    }
+
+    async fn close(&self) {
+        S3Store::close(self).await
+    }
+}
+
 fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
     use std::error::Error as _;
 

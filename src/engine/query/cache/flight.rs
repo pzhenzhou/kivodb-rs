@@ -78,9 +78,7 @@ impl<T: Clone> Flights<T> {
                     key,
                     result: candidate,
                 };
-                let outcome = fetch().await;
-                leader.result.send_replace(Some(outcome.clone()));
-                return outcome;
+                return leader.complete(fetch().await);
             }
         }
     }
@@ -135,9 +133,7 @@ impl<T: Clone> Flights<T> {
                     key,
                     result: candidate,
                 };
-                let outcome = fetch().await;
-                leader.result.send_replace(Some(outcome.clone()));
-                return outcome;
+                return leader.complete(fetch().await);
             }
         }
     }
@@ -156,6 +152,16 @@ struct Leader<'a, T> {
     flights: &'a Flights<T>,
     key: StoreKey,
     result: Arc<Flight<T>>,
+}
+
+impl<T: Clone> Leader<'_, T> {
+    fn complete(self, outcome: Outcome<T>) -> Outcome<T> {
+        // Drop removes the flight before a query-local failure wakes waiters.
+        if !outcome.as_ref().is_err_and(super::query_local) {
+            self.result.send_replace(Some(outcome.clone()));
+        }
+        outcome
+    }
 }
 
 impl<T> Drop for Leader<'_, T> {

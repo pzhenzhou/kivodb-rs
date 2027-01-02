@@ -257,12 +257,16 @@ impl<S: DataObjects + 'static> Ready<S> {
         } else {
             None
         };
+        let metadata_name = |state: &FreezeState, i: usize, id: &str| {
+            if state.physical.removed_blooms(i).is_some() {
+                format!("metadata-live-{id}")
+            } else {
+                format!("metadata-{id}")
+            }
+        };
         for i in 0..state.data.files.len() {
             let file = &state.data.files[i];
-            let name = format!("metadata-{}", file.id);
-            if state.objects.contains_key(&name) {
-                continue;
-            }
+            let name = metadata_name(state, i, &file.id);
             let mut refs = Vec::with_capacity(1 + file.blooms.len());
             let sparse_name = format!("sparse-{}", file.id);
             let sparse_ref = state
@@ -278,7 +282,16 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .get(&bloom_name)
                     .cloned()
                     .ok_or_else(|| corrupt("missing uploaded bloom reference"))?;
-                refs.push((Some(*key), bloom_ref));
+                // Physical builds can upload before a catch-up invalidates a key.
+                if state
+                    .physical
+                    .removed_blooms(i)
+                    .is_some_and(|keys| keys.contains(key))
+                {
+                    retired.push(&self.writer, &bloom_ref)?;
+                } else {
+                    refs.push((Some(*key), bloom_ref));
+                }
             }
             // This descriptor contains only object identities. Statistics and
             // Bloom payloads stay in their binary artifacts.
@@ -332,7 +345,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .get(&data_name)
                 .cloned()
                 .ok_or_else(|| corrupt("missing uploaded data reference"))?;
-            let metadata = state.receipt(&format!("metadata-{}", file.id))?;
+            let metadata = state.receipt(&metadata_name(state, i, &file.id))?;
             let descriptor = Arc::new(
                 DataFileRef::new(
                     file.id.clone(),

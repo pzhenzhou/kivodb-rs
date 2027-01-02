@@ -1,12 +1,13 @@
 //! Round resources, publication capabilities and observers.
 //! Only the checkpoint owner may move a bundle between stages.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
 use super::checkpoint_local::{CatchUp, ConfirmedLocal, LocalSample};
 use super::checkpoint_remote::Remote;
+use super::lanes::ServiceHealth;
 use super::proposal::{Bundle, Proposal};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
@@ -15,7 +16,7 @@ use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::{self, LocalReady, Utilization};
 use crate::common::identity::{CommitPoint, TableHistory};
 use crate::domain::error::EngineError;
-use crate::object_store::{ObjectBytes, ObjectVersion};
+use crate::object_store::ObjectBytes;
 use crate::visibility::ReadView;
 /// Bounded latest completed pre-CAS round; these objects are possible orphans.
 #[derive(Clone, Debug)]
@@ -29,11 +30,9 @@ pub struct OrphanDiagnostic {
     pub outcome_unknown: bool,
 }
 
-#[derive(Clone)]
 pub(in crate::write) struct FenceAttempt {
     pub(in crate::write) current: Current,
     pub(in crate::write) bytes: ObjectBytes,
-    pub(in crate::write) version: ObjectVersion,
 }
 
 #[must_use]
@@ -70,22 +69,27 @@ pub(in crate::write) struct PendingPublication {
     pub(in crate::write) prepared: Arc<ReadView>,
     pub(in crate::write) catalog: Option<Result<Arc<Catalog>, EngineError>>,
     pub(in crate::write) mode: InstallMode,
-    pub(in crate::write) confirmed: std::sync::OnceLock<ConfirmedLocal>,
+    pub(in crate::write) confirmed: OnceLock<ConfirmedLocal>,
     pub(in crate::write) authority: crate::protection::PreparedAuthority,
-    pub(in crate::write) fence: Mutex<Option<FenceAttempt>>,
+    pub(in crate::write) fence: OnceLock<FenceAttempt>,
 }
 
 async fn wait_for_completion<T: Clone>(
     mut receiver: watch::Receiver<Option<Result<T, EngineError>>>,
+    health: &ServiceHealth,
 ) -> Result<T, EngineError> {
+    let mut changed = health.subscribe();
     loop {
         if let Some(result) = receiver.borrow_and_update().clone() {
             return result;
         }
-        receiver
-            .changed()
-            .await
-            .map_err(|_| crate::write::failed())?;
+        if health.is_failed() {
+            return Err(crate::write::failed());
+        }
+        tokio::select! {
+            result = receiver.changed() => result.map_err(|_| crate::write::failed())?,
+            result = changed.changed() => result.map_err(|_| crate::write::failed())?,
+        }
     }
 }
 
@@ -93,6 +97,7 @@ async fn wait_for_completion<T: Clone>(
 #[must_use]
 #[derive(Clone)]
 pub struct PublicationWaiter {
+    pub(in crate::write) health: Arc<ServiceHealth>,
     /// Identity of the publication. Waiters that join it report the same value.
     pub publication_id: String,
     pub(in crate::write) completion: watch::Receiver<Option<Result<CommitPoint, EngineError>>>,
@@ -102,7 +107,7 @@ impl PublicationWaiter {
     /// Wait for the publication result: the checkpoint CSN or its error.
     /// Returns the component failure error when the owner ends without a result.
     pub async fn wait(self) -> Result<CommitPoint, EngineError> {
-        wait_for_completion(self.completion).await
+        wait_for_completion(self.completion, &self.health).await
     }
 }
 
@@ -182,12 +187,13 @@ pub struct CheckpointSample {
 /// Cancellation drops only observation. Build and cleanup remain service-owned.
 #[derive(Clone)]
 pub struct PendingCheckpointBuild {
+    pub(in crate::write) health: Arc<ServiceHealth>,
     pub(in crate::write) completion: watch::Receiver<Option<Result<LocalReady, EngineError>>>,
 }
 
 impl PendingCheckpointBuild {
     pub async fn wait(self) -> Result<LocalReady, EngineError> {
-        wait_for_completion(self.completion).await
+        wait_for_completion(self.completion, &self.health).await
     }
 }
 
@@ -350,6 +356,7 @@ pub(in crate::write) struct RoundSnapshot {
 
 /// One capture of the checkpoint owner for automatic maintenance decisions.
 pub(in crate::write) struct MaintenanceCapture {
+    pub(in crate::write) credit_ready: bool,
     pub(in crate::write) round: RoundSnapshot,
     pub(in crate::write) target: Option<u64>,
     pub(in crate::write) pending: bool,
@@ -406,7 +413,7 @@ pub(in crate::write) enum ResolutionStart {
 }
 
 pub(in crate::write) struct FinishPublication {
-    pub(in crate::write) pending: bool,
+    pub(in crate::write) disposition: Option<super::retry::ResolutionDisposition>,
     pub(in crate::write) attempts: usize,
     pub(in crate::write) failure: Option<EngineError>,
     pub(in crate::write) compaction_failure: Option<EngineError>,

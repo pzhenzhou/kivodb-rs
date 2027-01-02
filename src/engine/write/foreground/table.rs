@@ -80,7 +80,7 @@ impl WriteTable {
                 pending: HashMap::new(),
                 accepted: 0,
                 pending_bytes: 0,
-                pending_remap: 0,
+                pending_remap: Default::default(),
                 suffix: Default::default(),
             }),
             publication: Mutex::new(PublicationState {
@@ -92,10 +92,15 @@ impl WriteTable {
             analytics_full_rebases: AtomicU64::new(0),
             #[cfg(test)]
             analytics_overlay_rows: AtomicU64::new(0),
-            checkpoint: Mutex::new(CheckpointState::new(service.pressure.clone())),
+            checkpoint: Mutex::new(CheckpointState::new(
+                service.pressure.clone(),
+                service.health.clone(),
+            )),
             compaction: Mutex::new(Arc::new(CompactionState::default())),
             checkpoint_idle: watch::channel(true).0,
+            checkpoint_tasks: watch::channel(0).0,
             maintenance: Mutex::new(MaintenanceState::default()),
+            credit_pressure_generation: AtomicU64::new(0),
             maintenance_scheduled: AtomicBool::new(false),
             maintenance_idle: watch::channel(true).0,
             timer_done: watch::channel(true).0,
@@ -183,6 +188,38 @@ impl WriteTable {
         Ok(())
     }
 
+    pub(crate) fn withdraw_bootstrap(&self) -> Result<(), EngineError> {
+        let manifest = self
+            .inner
+            .publication
+            .lock()
+            .map_err(|_| EngineError::Closed)?
+            .index
+            .view
+            .base
+            .clone();
+        if let Some(manifest) = manifest {
+            self.inner
+                .service
+                .protection
+                .withdraw_bootstrap(self.identity(), &manifest)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn registered(service: &WriteService) -> Vec<Self> {
+        let tables = service.tables();
+        tables
+            .snapshot()
+            .into_iter()
+            .map(|inner| Self {
+                inner,
+                tables: tables.clone(),
+            })
+            .collect()
+    }
+
+    /// Keep sealed writers discoverable until the close owner drains them.
     pub(crate) fn seal(&self) {
         self.inner.gc_owner.seal();
         self.inner.index_stopped.store(true, Ordering::Release);
@@ -198,7 +235,6 @@ impl WriteTable {
             Ok(mut gate) => gate.closed = true,
             Err(_) => mark_service_failed(&self.inner.service),
         }
-        self.tables.unregister(self.identity());
         self.inner
             .service
             .resources
@@ -370,13 +406,15 @@ impl WriteTable {
     }
 
     fn replay_pending(&self) -> Result<u64, EngineError> {
-        let state = self
+        let mut state = self
             .inner
             .publication
             .lock()
             .map_err(|_| crate::write::failed())?;
-        if let Some(error) = &state.index.failure {
-            return Err(error.clone());
+        // Restore owns this inactive table. Consume the terminal error so
+        // discard does not report the same failure as a cleanup error.
+        if let Some(error) = state.index.failure.take() {
+            return Err(error);
         }
         Ok(state.runs.committed_csn() - state.index.view.indexed_csn())
     }
@@ -647,21 +685,36 @@ impl WriteTable {
             result => result?,
         };
         let reservation = runs::RevisionReservation {
+            admitted: None,
             raw: Some(lease.take("raw retained")),
             q: Some(Arc::new(lease.take("Q retained"))),
             workspace,
         };
-        self.inner
+        // Restore is the only writer. A rejected append can release charged
+        // claims, so finish the private candidate outside publication.
+        let mut next = self
+            .inner
             .publication
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| crate::write::failed())?
             .runs
-            .append_reserved(
-                self.identity(),
-                record,
-                self.inner.service.config.write.retained_bytes,
-                reservation,
-            )
+            .clone();
+        next.append_reserved(
+            self.identity(),
+            record,
+            self.inner.service.config.write.retained_bytes,
+            reservation,
+        )?;
+        let old = {
+            let mut publication = self
+                .inner
+                .publication
+                .lock()
+                .map_err(|_| crate::write::failed())?;
+            std::mem::replace(&mut publication.runs, next)
+        };
+        drop(old);
+        Ok(())
     }
 
     pub(super) fn available(&self) -> Result<(), EngineError> {
@@ -705,7 +758,7 @@ impl WriteTable {
     /// Capture T=Q once. Repeated requests coalesce through LocalReady. This
     /// method neither waits for I nor publishes remote checkpoint authority.
     pub fn request_checkpoint(&self) -> Result<PendingCheckpointBuild, EngineError> {
-        checkpointing::request_build(&self.inner)
+        checkpointing::request_build(&self.inner, checkpointing::BuildIntent::Normal)
     }
 
     /// Check immediately for structurally eligible maintenance at fixed C.

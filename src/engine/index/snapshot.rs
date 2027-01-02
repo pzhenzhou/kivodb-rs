@@ -4,7 +4,7 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow_buffer::{BooleanBufferBuilder, bit_util};
+use arrow_buffer::BooleanBufferBuilder;
 use imbl::OrdMap;
 
 use super::overlay::OverlayPage;
@@ -15,6 +15,18 @@ use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::domain::record::{CommitBody, MutationKind};
 use crate::storage::runs::RunPin;
+
+#[path = "remap.rs"]
+pub(crate) mod remap;
+use crate::format::page::FileKey;
+use crate::storage::analytics::FileState;
+
+pub(crate) struct RemapPlan {
+    pub required: u64,
+    pub pricing: remap::RemapPricing,
+    fixed: u64,
+    map: remap::MapCost,
+}
 
 #[path = "update_segment.rs"]
 pub(crate) mod update_segment;
@@ -76,16 +88,6 @@ impl FileOverlay {
         rows.saturating_mul(fields)
             .saturating_mul(1024)
             .saturating_add(payload)
-    }
-
-    // Before I, every cell can land in a distinct window. Once Q
-    // publishes, only windows actually touched consume the revision lease.
-    pub(crate) fn suffix_reservation(rows: u64, fields: u64, payload: u64) -> u64 {
-        // Budget one tile per cell, copied values and interleave scratch.
-        // Each predecessor also pays for a COW location and a sparse mask.
-        Self::tile_reservation(rows, fields, payload)
-            .saturating_mul(3)
-            .saturating_add(Self::reservation(rows))
     }
 
     /// Reserve room for a copied map path and tile. A no-match decision
@@ -184,6 +186,8 @@ impl RebaseKeys {
 /// Immutable roots. All access paths describe the same complete revision prefix.
 #[derive(Clone, Default)]
 pub struct IndexSnapshot {
+    #[cfg(test)]
+    pub(crate) remap_sample: remap::Sample,
     updates: Arc<super::UpdateSegment>,
     generations: imbl::Vector<Arc<std::sync::OnceLock<crate::resources::Lease>>>,
     charges: imbl::Vector<(u64, Arc<crate::resources::Lease>)>,
@@ -235,6 +239,8 @@ impl IndexSnapshot {
             }
         }
         Self {
+            #[cfg(test)]
+            remap_sample: Default::default(),
             updates: Default::default(),
             generations: Default::default(),
             charges,
@@ -568,29 +574,52 @@ impl IndexSnapshot {
         Ok(overlay)
     }
 
-    pub(crate) fn physical_bytes(
+    /// Count every possible output selection page, including its rounded
+    /// Boolean builder. The input mask and position vector are separate.
+    pub(crate) fn physical_plan(
         &self,
-        inputs: &[crate::storage::analytics::FileState],
-        outputs: Option<&[crate::storage::analytics::FileState]>,
-    ) -> u64 {
-        let mut bytes =
-            Self::ROOT_BYTES.saturating_add(self.updates.member_remap_bytes(inputs, outputs));
-        for f in inputs {
-            let key = crate::format::page::FileKey::from_file(f.data());
-            let masks = self.overlay.get(&key).map_or(0, |overlay| {
-                overlay
-                    .pages
-                    .values()
-                    .map(|page| page.offsets().count() as u64)
-                    .sum()
-            });
-            bytes = bytes
-                .saturating_add(4096)
-                .saturating_add(f.data().row_count().div_ceil(8) + 64)
-                .saturating_add(masks.saturating_mul(256))
-                .saturating_add(self.updates.remap_bytes(&key));
+        inputs: &[FileState],
+        outputs: &[FileState],
+        allowance: u64,
+    ) -> Result<RemapPlan, EngineError> {
+        let members = self
+            .updates
+            .member_remap_bytes(inputs, Some(outputs), allowance)?;
+        let mut fixed =
+            Self::ROOT_BYTES as u128 + members.owners as u128 + 4096 * inputs.len() as u128;
+        for file in outputs {
+            fixed += remap::file_bytes(file.data().row_count().div_ceil(PAGE_ROWS));
         }
-        bytes
+        let mut required = fixed + members.bytes - members.owners as u128;
+        for file in inputs {
+            let key = FileKey::from_file(file.data());
+            if let Some(overlay) = self.overlay.get(&key) {
+                for page in overlay.pages.values() {
+                    required += page.offsets().count() as u128 * remap::DELETION as u128;
+                }
+            }
+            required += u128::from(remap::mask_bytes(file.data().row_count()));
+            required += self.updates.remap_bytes(&key);
+        }
+        Ok(RemapPlan {
+            required: required.try_into().map_err(|_| remap::exhausted())?,
+            pricing: members.pricing,
+            fixed: fixed as u64,
+            map: members.map,
+        })
+    }
+
+    pub(crate) fn retained_remap(&self, outputs: &[FileState]) -> u64 {
+        let Ok(members) = self.updates.member_remap_bytes(outputs, None, 0) else {
+            return u64::MAX;
+        };
+        let mut bytes = Self::ROOT_BYTES as u128 + members.bytes;
+        for file in outputs {
+            let key = FileKey::from_file(file.data());
+            let pages = self.overlay.get(&key).map_or(0, |o| o.pages.len());
+            bytes += remap::file_bytes(pages as u64) + self.updates.remap_bytes(&key);
+        }
+        u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 
     /// Remap only overlays of replaced input files. Other roots and their leases
@@ -604,23 +633,28 @@ impl IndexSnapshot {
         lease: impl Into<Arc<crate::resources::Lease>>,
         limit: u64,
     ) -> Result<(Self, u64), EngineError> {
-        use crate::format::page::FileKey;
         use crate::format::row_selection::Domain;
-        let mut roots = self.clone();
         let lease = lease.into();
+        let plan = self.physical_plan(inputs, outputs, 0)?;
+        if plan.required > limit.min(lease.amount("index handoff")) {
+            return Err(remap::exhausted());
+        }
+        let mut budget = remap::RemapBudget::new(plan.required, plan.map);
+        budget.charge(plan.fixed)?;
+        let mut moved = update_segment::MovedColumns::default();
+        let mut roots = self.clone();
         roots.predecessors = None;
         let mut changed = std::collections::BTreeMap::<(usize, u64), BooleanBufferBuilder>::new();
         let mut rows = 0u64;
-        let mut cost = 0u64;
         for (index, input) in inputs.iter().enumerate() {
             let key = FileKey::from_file(input.data());
             if self.updates.contains(&super::Container::Base(key.clone())) {
-                cost += Arc::make_mut(&mut roots.updates).remap(
-                    schema,
+                Arc::make_mut(&mut roots.updates).remap(
+                    &mut moved,
                     input,
                     outputs,
                     |ord| lookup(index, ord),
-                    limit.saturating_sub(cost),
+                    &mut budget,
                     &lease,
                 )?;
             }
@@ -636,15 +670,9 @@ impl IndexSnapshot {
             if overlay.domain != domain {
                 return Err(corrupt("compaction input overlay domain"));
             }
-            cost = cost.saturating_add(4096);
             for (number, page) in &overlay.pages {
                 for local in page.offsets() {
-                    cost = cost.saturating_add(256);
-                    if cost > limit {
-                        return Err(EngineError::ResourceExhausted {
-                            resource: "compaction overlay work",
-                        });
-                    }
+                    budget.charge(remap::DELETION)?;
                     let (output, ordinal) = lookup(index, number * PAGE_ROWS + local as u64)?;
                     let file = outputs
                         .get(output)
@@ -657,15 +685,6 @@ impl IndexSnapshot {
                         Entry::Vacant(entry) => {
                             let span = (file.data().row_count() - ordinal / PAGE_ROWS * PAGE_ROWS)
                                 .min(PAGE_ROWS) as usize;
-                            // Arrow rounds buffer capacity to 64 bytes. Charge
-                            // each new output page before allocating its bits.
-                            let bytes = bit_util::round_upto_multiple_of_64(span.div_ceil(8));
-                            cost = cost.saturating_add(bytes as u64);
-                            if cost > limit {
-                                return Err(EngineError::ResourceExhausted {
-                                    resource: "compaction overlay work",
-                                });
-                            }
                             let mut bits = BooleanBufferBuilder::new(span);
                             bits.append_n(span, false);
                             entry.insert(bits)
@@ -677,10 +696,8 @@ impl IndexSnapshot {
             }
             roots.overlay.remove(&key);
         }
-        if cost > limit || cost > lease.amount("index handoff") {
-            return Err(EngineError::ResourceExhausted {
-                resource: "compaction overlay work",
-            });
+        if !Arc::ptr_eq(&roots.updates, &self.updates) {
+            moved.finish(Arc::make_mut(&mut roots.updates), schema, &lease)?;
         }
         for ((output, number), mut bits) in changed {
             let file = outputs[output].data();
@@ -698,6 +715,15 @@ impl IndexSnapshot {
             overlay.remap_lease = Some(lease.clone());
             overlay.pages.insert(number, page);
             roots.overlay.insert(key, overlay);
+        }
+        #[cfg(test)]
+        {
+            roots.remap_sample = remap::Sample {
+                charged: budget.charged,
+                reserved: lease.amount("index handoff"),
+                limit,
+                retained: roots.retained_remap(outputs),
+            };
         }
         Ok((roots, rows))
     }

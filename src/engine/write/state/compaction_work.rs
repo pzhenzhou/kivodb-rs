@@ -133,6 +133,7 @@ impl Work {
         &mut self,
         target: CommitPoint,
         automatic: bool,
+        health: &Arc<crate::write::lanes::ServiceHealth>,
     ) -> Result<BeginCheck, EngineError> {
         match self.stage {
             Stage::Idle => {}
@@ -150,6 +151,7 @@ impl Work {
                     check.explicit_joined = true;
                 }
                 return Ok(BeginCheck::Existing(PendingCheckpointBuild {
+                    health: health.clone(),
                     completion: self.completion.subscribe(),
                 }));
             }
@@ -168,6 +170,7 @@ impl Work {
         self.enter(Stage::Checking);
         Ok(BeginCheck::Started(
             PendingCheckpointBuild {
+                health: health.clone(),
                 completion: self.completion.subscribe(),
             },
             joined,

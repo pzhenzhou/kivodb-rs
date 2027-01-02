@@ -12,6 +12,7 @@ use futures_util::TryStreamExt;
 
 use super::pk::{KeyHit, KeyLookup};
 use super::pk_fetch::RowFetch;
+use crate::checkpoint::build::BuildExit;
 use crate::common::identity::TableHistory;
 use crate::common::schema::{LogicalType, TableDef};
 use crate::domain::error::EngineError;
@@ -175,6 +176,8 @@ impl QueryService {
                         charge.try_grow(retained).map_err(from_datafusion)?;
                         let mut positions = vec![None; count];
                         let mut batches = Vec::new();
+                        #[cfg(test)]
+                        service.probe.mutation.wait().await;
                         let context = service.context(
                             &registration,
                             &snapshot,
@@ -508,24 +511,39 @@ impl QueryService {
         view: Arc<crate::visibility::ReadView>,
         keys: Vec<EncodedKey>,
         deadline: tokio::time::Instant,
-    ) -> Result<(RecordBatch, MemoryReservation), EngineError> {
+        check_gate: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(RecordBatch, MemoryReservation), BuildExit> {
+        fn admission(error: EngineError) -> BuildExit {
+            match error {
+                EngineError::Closed | EngineError::Dropped | EngineError::DropPending { .. } => {
+                    BuildExit::Interrupted(error)
+                }
+                other => BuildExit::Failed(other),
+            }
+        }
         let expired = EngineError::MaintenanceDeadline {
             phase: "patch consolidation",
         };
         if tokio::time::Instant::now() >= deadline {
-            return Err(expired);
+            return Err(expired.into());
         }
         let budget = self.config.query.max_query_memory_bytes;
         let id = self.consolidations.next_id();
-        let registration = self.consolidations.register(
-            id,
-            Registering {
-                table: view.identity().clone(),
-                visibility: Visibility::Indexed,
-                metrics: Arc::new(QueryMetrics::mutation()),
-                memory: self.memory.view("checkpoint consolidation".into(), budget),
-            },
-        )?;
+        let registration = self
+            .consolidations
+            .register(
+                id,
+                Registering {
+                    table: view.identity().clone(),
+                    visibility: Visibility::Indexed,
+                    metrics: Arc::new(QueryMetrics::mutation()),
+                    memory: self.memory.view("checkpoint consolidation".into(), budget),
+                },
+            )
+            .map_err(admission)?;
+        // Register first. An earlier DROP is visible at the gate and a later
+        // DROP sees the queued registration. The gate guard stays in the callback.
+        check_gate().map_err(admission)?;
         let mut observer = crate::query::Observer(Some(registration.clone()));
         let service = self.clone();
         let mut task = self.read.spawn(async move {
@@ -542,8 +560,9 @@ impl QueryService {
                         registration.clone(),
                     ))
                 })
-                .await?;
-            registration.start_running()?;
+                .await
+                .map_err(admission)?;
+            registration.start_running().map_err(admission)?;
             let snapshot = Arc::new(snapshot.with_grant(grant.delta));
             let operators = Arc::new(GrantedQueryPool::new(
                 registration.clone(),
@@ -601,7 +620,7 @@ impl QueryService {
             grant
                 .try_grow(batch.get_array_memory_size())
                 .map_err(from_datafusion)?;
-            Ok((batch, grant))
+            Ok::<_, BuildExit>((batch, grant))
         });
 
         // Borrow the handle so the deadline cannot detach accepted work.
@@ -616,7 +635,7 @@ impl QueryService {
                 let joined = task.await.map(drop);
                 self.consolidations.wait_for_removal(id).await?;
                 joined.map_err(crate::checkpoint::worker_error)?;
-                Err(expired)
+                Err(expired.into())
             }
         }
     }
@@ -814,7 +833,7 @@ mod tests {
             let pin = Arc::downgrade(&view);
             let keys = vec![EncodedKey::from_record(&[1, 3]).unwrap()];
             let deadline = Instant::now() + Duration::from_secs(1);
-            let attempt = service.consolidate(view, keys, deadline);
+            let attempt = service.consolidate(view, keys, deadline, || Ok(()));
             tokio::pin!(attempt);
             tokio::select! {
                 _ = &mut attempt => panic!("consolidation ended before admission"),
@@ -827,9 +846,9 @@ mod tests {
             time::advance(Duration::from_secs(1)).await;
             assert!(matches!(
                 attempt.await,
-                Err(EngineError::MaintenanceDeadline {
+                Err(BuildExit::Failed(EngineError::MaintenanceDeadline {
                     phase: "patch consolidation",
-                })
+                }))
             ));
             survivors.push((waiter.upgrade().is_some(), pin.upgrade().is_some()));
         }
@@ -858,7 +877,7 @@ mod tests {
         let mut entered = service.hooks.consolidation.subscribe();
         let view = Arc::new(snapshot::empty_snapshot().view().as_ref().clone());
         let deadline = Instant::now() + Duration::from_secs(1);
-        let attempt = service.consolidate(view.clone(), Vec::new(), deadline);
+        let attempt = service.consolidate(view.clone(), Vec::new(), deadline, || Ok(()));
         tokio::pin!(attempt);
         assert!(futures_util::poll!(&mut attempt).is_pending());
         entered.changed().await.unwrap();
@@ -871,10 +890,15 @@ mod tests {
             service.config.query.queue_limit
         );
         service.seal();
-        assert!(matches!(attempt.await, Err(EngineError::Closed)));
         assert!(matches!(
-            service.consolidate(view, Vec::new(), deadline).await,
-            Err(EngineError::Closed)
+            attempt.await,
+            Err(BuildExit::Interrupted(EngineError::Closed))
+        ));
+        assert!(matches!(
+            service
+                .consolidate(view, Vec::new(), deadline, || Ok(()))
+                .await,
+            Err(BuildExit::Interrupted(EngineError::Closed))
         ));
         let drain = service.drained();
         tokio::pin!(drain);

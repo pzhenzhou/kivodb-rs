@@ -77,6 +77,8 @@ pub(crate) mod checkpoint_build;
 mod checkpointing;
 #[path = "maintenance_coord/compaction/mod.rs"]
 pub(crate) mod compaction;
+#[path = "maintenance_coord/credit.rs"]
+mod credit;
 #[path = "maintenance_coord/exact.rs"]
 mod exact;
 #[path = "maintenance_coord/garbage.rs"]
@@ -233,3 +235,7 @@ mod preparation_tests;
 #[cfg(test)]
 #[path = "test_suites/write_path/group_commit/hooks.rs"]
 mod group_commit_hooks;
+
+#[cfg(test)]
+#[path = "test_suites/maintenance/credit_progress_tests.rs"]
+mod credit_progress_tests;

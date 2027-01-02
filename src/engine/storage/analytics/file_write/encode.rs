@@ -252,7 +252,7 @@ impl<S: DataObjects> FileWriter<S> {
                     // No observer can hold this private artifact yet. Shrinking
                     // succeeds without acquiring capacity; failed writes retain
                     // the original bound through their armed cleanup guard.
-                    let mut completed = Arc::try_unwrap(temporary)
+                    let completed = Arc::try_unwrap(temporary)
                         .map_err(|_| invalid("escaped artifact reservation"))?;
                     completed.resize(
                         "file temporary",
@@ -709,7 +709,7 @@ impl<S: DataObjects> FileWriter<S> {
                 .ok_or_else(|| invalid("escaped private file"))?
                 .lease = empty.clone();
         }
-        let mut completed =
+        let completed =
             Arc::try_unwrap(temporary).map_err(|_| invalid("escaped temporary reservation"))?;
         for growth in grown {
             completed.merge(growth);

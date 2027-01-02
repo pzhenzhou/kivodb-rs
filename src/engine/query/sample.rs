@@ -48,6 +48,8 @@ pub(super) enum ScanInput {
 /// Recorders of one table. A query records once, when its registration ends.
 #[derive(Debug, Default)]
 pub(crate) struct QueryMetrics {
+    #[cfg(test)]
+    pub(crate) before_finish: std::sync::Mutex<Option<crate::runtime::probe::Hold>>,
     pub(in crate::query) owner: ReadOwner,
     queries: AtomicU64,
     scan_polls: AtomicU64,
@@ -170,6 +172,11 @@ impl QueryMetrics {
     }
 
     pub(crate) fn finished(&self, elapsed: Duration, error: Option<ErrorClass>) {
+        #[cfg(test)]
+        if let Some(hold) = self.before_finish.lock().unwrap().take() {
+            let _ = hold.entered.send(());
+            let _ = hold.release.recv();
+        }
         self.queries.fetch_add(1, Ordering::Relaxed);
         if let Some(class) = error {
             self.errors[class as usize].fetch_add(1, Ordering::Relaxed);

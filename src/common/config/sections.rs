@@ -130,8 +130,16 @@ impl CatalogConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_duration(self.io_timeout, false, "catalog.io_timeout")?;
         validate_duration(self.operation_timeout, false, "catalog.operation_timeout")?;
-        validate_duration(self.receipt_ttl, false, "catalog.receipt_ttl")?;
-        validate_duration(self.drop_retention, true, "catalog.drop_retention")?;
+        for (duration, allow_zero, field) in [
+            (self.receipt_ttl, false, "catalog.receipt_ttl"),
+            (self.drop_retention, true, "catalog.drop_retention"),
+        ] {
+            validate_duration(duration, allow_zero, field)?;
+            ensure(
+                duration.is_zero() || duration >= Duration::from_millis(1),
+                &format!("{field} must be at least 1 ms when positive"),
+            )?;
+        }
         ensure(
             (1..=64 << 20).contains(&self.max_snapshot_bytes),
             "catalog.max_snapshot_bytes must be in 1..=64 MiB",
@@ -561,4 +569,35 @@ impl WriteConfig {
             "write.wait_bytes_limit must be positive",
         )
     }
+}
+
+#[test]
+fn catalog_retention_millisecond_boundary() {
+    let mut accepted = Vec::new();
+    for nanos in [0, 1, 1_000, 999_999, 1_000_000, 1_500_000] {
+        let duration = Duration::from_nanos(nanos);
+        let ttl = CatalogConfig {
+            receipt_ttl: duration,
+            ..Default::default()
+        };
+        let retention = CatalogConfig {
+            drop_retention: duration,
+            ..Default::default()
+        };
+        for (config, field, valid) in [
+            (ttl, "catalog.receipt_ttl", nanos >= 1_000_000),
+            (
+                retention,
+                "catalog.drop_retention",
+                nanos == 0 || nanos >= 1_000_000,
+            ),
+        ] {
+            match config.validate() {
+                Ok(()) if !valid => accepted.push((field, nanos)),
+                Err(error) => assert!(!valid && error.to_string().contains(field), "{error}"),
+                Ok(()) => {}
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
 }

@@ -28,6 +28,7 @@ use crate::wal::{WalExecutor, WalStore};
 pub(crate) struct WriteService {
     core: Arc<ServiceCore>,
     tables: Arc<TableRegistry>,
+    credit: super::credit::Coordinator,
 }
 
 impl Deref for WriteService {
@@ -67,6 +68,10 @@ impl WriteService {
 
     pub(crate) fn cancel_query(&self, id: crate::query::QueryId) -> Result<(), EngineError> {
         self.core.queries.cancel(id)
+    }
+
+    pub(crate) async fn close_cache(&self) {
+        self.core.queries.close_cache().await;
     }
 
     pub(crate) fn seal_queries(&self) {
@@ -125,12 +130,24 @@ impl WriteService {
         &self,
         identity: TableHistory,
         initial: crate::wal::SchemaDefinition,
-    ) -> Result<(), crate::wal::WalError> {
+    ) -> Result<crate::wal::NewHistory, crate::wal::WalError> {
         self.core.wal.create_history(identity, initial).await
     }
 
+    pub(crate) async fn abandon_wal_history(
+        &self,
+        history: &crate::wal::NewHistory,
+    ) -> Result<(), crate::wal::WalError> {
+        self.core.wal.abandon(history).await
+    }
+
     pub(crate) async fn close_wal(&self) -> Result<(), Arc<crate::wal::WalError>> {
-        self.core.wal.close().await
+        let joined = self.credit.stop().await;
+        self.core.wal.close().await?;
+        if !joined {
+            return Err(Arc::new(crate::wal::WalError::Failed));
+        }
+        Ok(())
     }
 
     pub(crate) async fn retire_exact(&self, identity: &TableHistory) -> Result<(), EngineError> {
@@ -334,7 +351,7 @@ impl WriteService {
             resources: resources.clone(),
             cpu: Arc::new(Semaphore::new(config.write.prepare_workers)),
             finalizers: Arc::new(Semaphore::new(config.write.commit_workers)),
-            health: ServiceHealth::default(),
+            health: Arc::new(ServiceHealth::default()),
             index_lane,
             checkpoint_lane,
             maintenance_lane,
@@ -349,9 +366,12 @@ impl WriteService {
             queries,
             executors,
         });
+        let tables = Arc::new(TableRegistry::new(&core));
+        let credit = super::credit::Coordinator::start(&core, tables.clone());
         Ok(Arc::new(Self {
             core,
-            tables: Arc::new(TableRegistry::default()),
+            tables,
+            credit,
         }))
     }
 }

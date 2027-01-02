@@ -34,7 +34,7 @@ impl Drop for NodeCharge {
     fn drop(&mut self) {
         if let Self::Retained { lease, reservation } = self
             && let Some(pool) = reservation.upgrade()
-            && let Ok(mut pool) = pool.lock()
+            && let Ok(pool) = pool.lock()
             && let Some(lease) = lease.take()
         {
             pool.merge(lease);

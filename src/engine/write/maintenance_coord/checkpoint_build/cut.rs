@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use crate::checkpoint::analytics::sort::{Reader, Row, Run, Sorter};
-use crate::checkpoint::build::Directory;
+use crate::checkpoint::build::{BuildExit, Directory};
 use crate::checkpoint::{corrupt, io, key_error};
 use crate::common::config::CheckpointConfig;
 use crate::directory::DirectorySnapshot;
@@ -210,7 +210,7 @@ pub(super) fn build(
     cfg: &CheckpointConfig,
     deadline: Instant,
     columns: super::columns::Changes,
-) -> Result<Prepared, EngineError> {
+) -> Result<Prepared, BuildExit> {
     let format = view.history_format().ok_or_else(|| corrupt("cut format"))?;
     let snapshot = view
         .directories()
@@ -271,7 +271,8 @@ pub(super) fn build(
         if Instant::now() >= deadline {
             return Err(EngineError::MaintenanceDeadline {
                 phase: "cut winners",
-            });
+            }
+            .into());
         }
         let raw = view
             .tail()
@@ -281,7 +282,7 @@ pub(super) fn build(
             mutations, payload, ..
         } = &raw.record.body
         else {
-            return Err(corrupt("cut record"));
+            return Err(corrupt("cut record").into());
         };
         let mutation = mutations
             .get(winner.mutation as usize)
@@ -290,7 +291,7 @@ pub(super) fn build(
             || (matches!(rows, Winners::External { .. })
                 && mutation.payload_row.unwrap_or(u64::MAX) != winner.payload_row)
         {
-            return Err(corrupt("cut identity"));
+            return Err(corrupt("cut identity").into());
         }
         winner.payload_row = mutation.payload_row.unwrap_or(u64::MAX);
         let logical = EncodedKey::from_record(&winner.primary)?;
@@ -331,7 +332,7 @@ pub(super) fn build(
                 request.flush(&mut hits, dir, cfg)?;
                 request.budget = indexing::lookup_budget(table)?;
                 if !request.budget.try_add(key.as_bytes().len()) {
-                    return Err(corrupt("oversized cut key"));
+                    return Err(corrupt("oversized cut key").into());
                 }
             }
             request.keys.push(key);
@@ -350,7 +351,7 @@ pub(super) fn build(
             let (_, keys, slots) = bound.as_ref().ok_or_else(|| corrupt("cut keys"))?;
             let row = winner.payload_row as usize;
             if keys.logical_primary_at(row).map_err(key_error)?.as_bytes() != mutation.primary_key {
-                return Err(corrupt("cut primary"));
+                return Err(corrupt("cut primary").into());
             }
             winner.cluster = keys
                 .cluster_at(slots, row)

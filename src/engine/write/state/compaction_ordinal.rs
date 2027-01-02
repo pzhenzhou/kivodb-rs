@@ -21,6 +21,12 @@ impl Batch {
             .patches()
             .objects()
             .fold(0u64, |total, o| total.saturating_add(o.length()));
+        // Cross-cut trimming may read the persisted selection during publication.
+        if let crate::storage::analytics::SelectionMode::Flat(selection) =
+            entry.state.deleted().mode()
+        {
+            bytes = bytes.saturating_add(selection.length());
+        }
         if entry
             .ordinal
             .get()
@@ -172,7 +178,7 @@ impl State {
             charge = total;
         }
         if count == 0 {
-            self.ordinal_retry = Some((generation, 0));
+            self.ordinal_retry.get_or_insert((generation, 0));
             return Err(EngineError::ResourceExhausted {
                 resource: "compaction rolling IO budget",
             });
@@ -192,15 +198,19 @@ impl State {
         outcome: Result<&checkpoint::LocalReady, &EngineError>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        if let Some(batch) = &self.ordinal
+            && self
+                .catalog
+                .as_ref()
+                .is_none_or(|c| c.generation != batch.generation)
+        {
+            self.ordinal = None;
+            return self.settle_io(config, None);
+        }
         match outcome {
             Ok(report) => self.lifecycle.ordinal_built(report),
             Err(error) => {
-                if let Some(batch) = self.ordinal.take()
-                    && self
-                        .catalog
-                        .as_ref()
-                        .is_some_and(|c| c.generation == batch.generation)
-                {
+                if let Some(batch) = self.ordinal.take() {
                     if matches!(error, EngineError::CompactionNoBenefit) {
                         self.dirty |= batch.more;
                         self.ordinal_retry = None;

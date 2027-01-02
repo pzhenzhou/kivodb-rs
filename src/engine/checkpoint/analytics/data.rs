@@ -630,6 +630,7 @@ mod tests {
             run: crate::common::identity::RunId::fresh(),
             logical_bytes: parent_bytes,
             cumulative_bytes: parent_bytes,
+            cumulative_remap: Default::default(),
             cumulative_mutations: 64,
             cumulative_results: 1,
             retention: Arc::new(crate::storage::Retention::new(None)),

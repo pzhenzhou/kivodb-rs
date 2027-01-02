@@ -176,6 +176,10 @@ pub(in crate::write) struct Paths {
 }
 
 impl Paths {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &CanonicalPath> {
+        self.edits.iter().map(|(path, _)| path)
+    }
+
     pub(in crate::write) fn revision_credit(
         &self,
         updates: &crate::index::UpdateSegment,
@@ -186,7 +190,8 @@ impl Paths {
             .iter()
             .map(|(p, _)| p.encoded().len() as u64)
             .sum();
-        updates.member_cost(rows, self.edits.len(), bytes)
+        let chunks = crate::index::UpdateSegment::clustered_chunks(rows);
+        updates.member_cost(chunks, self.edits.len(), bytes)
     }
 
     fn values(&self) -> impl Iterator<Item = &ArrayRef> {
@@ -196,11 +201,13 @@ impl Paths {
     pub(in crate::write) fn measure(
         &self,
         shape: &mut crate::common::config::WriteShape,
-    ) -> Result<(), EngineError> {
+    ) -> Result<u64, EngineError> {
+        let mut sets = 0;
         for a in self.values() {
             crate::write::input_shape::measure_column(shape, a, 0, a.len(), true)?;
+            sets += 1;
         }
-        Ok(())
+        Ok(crate::write::input_shape::payload_bytes(shape, sets, 0))
     }
 
     pub(in crate::write) fn detach(&mut self, bytes: u64) -> Result<(), EngineError> {

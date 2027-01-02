@@ -905,6 +905,11 @@ impl FileState {
         })
     }
 
+    /// A descriptor replacement leaves the data identity and deletion domain intact.
+    pub(crate) fn replace_metadata(&mut self, metadata: Arc<ObjectRef>) {
+        Arc::make_mut(&mut self.data).metadata = metadata;
+    }
+
     pub(crate) fn with_patches(mut self, patches: FilePatches) -> Self {
         self.patches = patches;
         self

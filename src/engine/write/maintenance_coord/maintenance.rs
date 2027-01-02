@@ -136,11 +136,13 @@ pub(super) fn sample(table: &Table) -> MaintenanceSample {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .populate_retry_sample(&mut sample);
-    let summary = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .orphan_summary();
+    let summary = match table.checkpoint.lock() {
+        Ok(state) => state.orphan_summary(),
+        Err(_) => {
+            sample.failure = Some(super::table_core::poisoned(table));
+            return sample;
+        }
+    };
     sample.compaction_active = summary.compacting;
     match compaction_lock(table).and_then(|state| state.sample(&table.service.config.compaction)) {
         Ok((compaction, busy)) => {
@@ -368,6 +370,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
 
     let cfg = &table.service.config.checkpoint;
     let MaintenanceCapture {
+        credit_ready,
         round,
         pending,
         blocked,
@@ -375,15 +378,14 @@ pub(super) async fn turn(table: &Arc<Table>) {
         bound,
         attempts,
         failure,
-    } = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .maintenance_capture();
+    } = match table.checkpoint.lock() {
+        Ok(state) => state.maintenance_capture(),
+        Err(_) => return mark_service_failed(&table.service),
+    };
     if round.working || pending || blocked || !cfg.publish || !bound {
         return;
     }
-    let Ok(backlog_driving) = super::table_core::checkpoint_pressure(table) else {
+    let Ok(pressure) = super::table_core::checkpoint_pressure(table) else {
         mark_service_failed(&table.service);
         return;
     };
@@ -392,9 +394,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
             mark_service_failed(&table.service);
             return;
         };
-        let decision = owner.evaluate_driving(c, q, backlog_driving, bytes, rows, cfg);
+        let decision = owner.evaluate_driving(c, q, pressure.backlog, bytes, rows, cfg);
         owner.pressure(c < q && decision.0, &table.service.pressure);
-        decision
+        // Advisory demand is valid for this decision only. Never latch it in
+        // MaintenanceState::driving or authorize an optional rewrite.
+        if pressure.credit || credit_ready {
+            (true, false, false)
+        } else {
+            decision
+        }
     };
     if !table
         .maintenance
@@ -512,11 +520,10 @@ pub(super) async fn turn(table: &Arc<Table>) {
         let result = checkpointing::discard_local(table).await;
         match result {
             Ok(()) => {
-                table
-                    .checkpoint
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear_round_failure();
+                match table.checkpoint.lock() {
+                    Ok(mut state) => state.clear_round_failure(),
+                    Err(_) => return mark_service_failed(&table.service),
+                }
                 if let Some(end) = retry {
                     let Ok(mut p) = table.publication.lock() else {
                         mark_service_failed(&table.service);
@@ -560,9 +567,14 @@ pub(super) async fn turn(table: &Arc<Table>) {
         if compacting && !exact_rewrite {
             compaction::request(table, compaction::Request::Automatic).map(|_| ())
         } else {
-            checkpointing::request_build(table).map(|_| {
+            let intent = if pressure.credit && advance {
+                checkpointing::BuildIntent::Credit
+            } else {
+                checkpointing::BuildIntent::Normal
+            };
+            checkpointing::request_build(table, intent).map(|_| {
                 use crate::common::metrics::Pressure;
-                let trigger = if backlog_driving {
+                let trigger = if pressure.backlog || pressure.credit {
                     Pressure::Urgent
                 } else {
                     Pressure::Normal

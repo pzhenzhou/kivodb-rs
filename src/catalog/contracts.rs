@@ -13,8 +13,8 @@ use crate::object_store::*;
 /// Version of the catalog namespace published by DDL.
 pub type CatalogGeneration = u64;
 
-/// Caller-known ID survives cancellation before the CREATE reply. Reuse requires
-/// the same normalized request; it is not permission to submit a different DDL.
+/// The caller knows this ID before awaiting CREATE. While publication is pending
+/// or the receipt is live, reuse requires the same normalized request.
 #[derive(Clone, Debug)]
 pub struct CreateOptions {
     pub operation_id: String,
@@ -31,7 +31,8 @@ pub struct DdlReceipt {
     pub request_digest: [u8; 32],
     pub expires_at_ms: u64,
 }
-/// DROP retries retain the caller-known ID and normalized name/options.
+/// DROP retries retain the caller-known ID and normalized name/options while
+/// publication is pending or the receipt is live.
 #[derive(Clone, Debug)]
 pub struct DropOptions {
     pub operation_id: String,

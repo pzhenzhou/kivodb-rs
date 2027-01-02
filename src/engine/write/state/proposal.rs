@@ -5,7 +5,7 @@ use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
 use crate::checkpoint::LocalReady;
-use crate::checkpoint::build::{Directory, Failure, Input};
+use crate::checkpoint::build::{BuildExit, Directory, Failure, Input};
 use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::compaction::mapping::Mapping;
 use crate::checkpoint::compaction::{AttemptStage, Readers};
@@ -36,7 +36,7 @@ pub(crate) trait Backend: Send + Sync {
         directory: Directory,
         config: CheckpointConfig,
         deadline: Instant,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>>;
+    ) -> BoxFuture<'_, Result<Bundle, Failure<BuildExit>>>;
 }
 
 /// Missing composition dependencies fail explicitly; there is no legacy fallback.
@@ -48,13 +48,13 @@ impl Backend for UnavailableBackend {
 
     fn compact<'a>(
         &'a self,
-        input: Input,
-        directory: Directory,
-        config: CheckpointConfig,
+        _: Input,
+        _: Directory,
+        _: CheckpointConfig,
         _: Option<Readers>,
         _: &'a mut AttemptStage,
     ) -> BoxFuture<'a, Result<Bundle, Failure>> {
-        self.build(input, directory, config, Instant::now())
+        Box::pin(async { Err(unavailable()) })
     }
 
     fn build(
@@ -63,17 +63,20 @@ impl Backend for UnavailableBackend {
         _: Directory,
         _: CheckpointConfig,
         _: Instant,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
-        Box::pin(async {
-            Err(Failure {
-                error: EngineError::Unsupported {
-                    operation: "analytics checkpoint dependencies",
-                },
-                debt: None,
-                cleanup_failure: None,
-                utilization: Default::default(),
-            })
-        })
+    ) -> BoxFuture<'_, Result<Bundle, Failure<BuildExit>>> {
+        Box::pin(async { Err(unavailable()) })
+    }
+}
+
+fn unavailable<E: From<EngineError>>() -> Failure<E> {
+    Failure {
+        error: EngineError::Unsupported {
+            operation: "analytics checkpoint dependencies",
+        }
+        .into(),
+        debt: None,
+        cleanup_failure: None,
+        utilization: Default::default(),
     }
 }
 

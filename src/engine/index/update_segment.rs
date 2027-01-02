@@ -20,6 +20,7 @@ use crate::index::EncodedKey;
 mod members;
 pub(crate) use members::MemberPlan;
 
+use super::remap::{self, RemapBudget, column_bytes};
 use crate::domain::path::Stamp;
 const WINDOW: u64 = 8192;
 
@@ -78,6 +79,23 @@ impl Tile {
         changes: &BTreeMap<u16, usize>,
         incoming: impl Fn(usize) -> Stamp,
     ) -> Result<Self, EngineError> {
+        Self::assemble(def, field, old, changes, incoming, |rows| {
+            let mut inputs = vec![values.as_ref()];
+            if let Some(tile) = old {
+                inputs.push(tile.values.as_ref());
+            }
+            interleave(&inputs, rows).map_err(corrupt)
+        })
+    }
+
+    fn assemble(
+        def: &TableDef,
+        field: FieldId,
+        old: Option<&Self>,
+        changes: &BTreeMap<u16, usize>,
+        incoming: impl Fn(usize) -> Stamp,
+        materialize: impl FnOnce(&[(usize, usize)]) -> Result<ArrayRef, EngineError>,
+    ) -> Result<Self, EngineError> {
         let prior = old.map_or(&[][..], |t| t.ordinals.as_ref());
         let mut offsets = Vec::with_capacity(prior.len() + changes.len());
         let mut rows = Vec::with_capacity(offsets.capacity());
@@ -98,11 +116,7 @@ impl Tile {
         }
         offsets.extend_from_slice(&prior[next..]);
         rows.extend((next..prior.len()).map(|i| (1, i)));
-        let mut inputs = vec![values.as_ref()];
-        if let Some(tile) = old {
-            inputs.push(tile.values.as_ref());
-        }
-        let values = interleave(&inputs, &rows).map_err(corrupt)?;
+        let values = materialize(&rows)?;
         let declared = def
             .fields()
             .iter()
@@ -198,6 +212,7 @@ pub(crate) struct UpdateSegment {
     members: members::Members,
     columns: OrdMap<FieldId, OrdMap<Window, Arc<Tile>>>,
     base_locations: OrdMap<EncodedKey, ExactLocation>,
+    // Sum of key bytes, rebinding and one possible position per location.
     location_costs: OrdMap<FileKey, u64>,
     tail_maxima: OrdMap<FieldId, u64>,
     maxima: OrdMap<(FieldId, Container), u64>,
@@ -205,16 +220,12 @@ pub(crate) struct UpdateSegment {
 }
 
 impl UpdateSegment {
-    pub(super) fn remap_bytes(&self, input: &FileKey) -> u64 {
+    pub(super) fn remap_bytes(&self, input: &FileKey) -> u128 {
         let source = Container::Base(input.clone());
-        let mut bytes = self.location_costs.get(input).copied().unwrap_or_default();
+        let mut bytes = self.location_costs.get(input).copied().unwrap_or_default() as u128;
         for id in self.columns.keys() {
             for tile in self.tiles(*id, &source) {
-                bytes = bytes.saturating_add(super::FileOverlay::suffix_reservation(
-                    tile.ordinals.len() as u64,
-                    1,
-                    tile.values.get_array_memory_size() as u64,
-                ));
+                bytes += column_bytes(&tile.values);
             }
         }
         bytes
@@ -624,7 +635,8 @@ impl UpdateSegment {
         let file = &location.file;
         let fresh = !self.location_costs.contains_key(file);
         let bytes = key.as_bytes().len() as u64;
-        *self.location_costs.entry(file.clone()).or_default() += bytes + 4096;
+        *self.location_costs.entry(file.clone()).or_default() +=
+            bytes + remap::LOCATION + remap::POSITION;
         let retained = 128
             + bytes
             + (file.cluster_min().len() + file.file_id().len()) as u64
@@ -644,7 +656,7 @@ impl UpdateSegment {
                 .location_costs
                 .get_mut(&old.file)
                 .expect("cached file");
-            *bytes -= key.as_bytes().len() as u64 + 4096;
+            *bytes -= key.as_bytes().len() as u64 + remap::LOCATION + remap::POSITION;
             if *bytes == 0 {
                 segment.location_costs.remove(&old.file);
             }
@@ -712,16 +724,11 @@ impl UpdateSegment {
         file: &FileKey,
         rows: usize,
         mut lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
-        limit: u64,
+        budget: &mut RemapBudget,
     ) -> Result<Vec<(u64, usize, u64)>, EngineError> {
-        use arrow_buffer::{BooleanBufferBuilder, bit_util};
-        let mask = bit_util::round_upto_multiple_of_64(rows.div_ceil(8)) as u64;
-        let pressure = || EngineError::ResourceExhausted {
-            resource: "compaction patch remap",
-        };
-        if mask > limit {
-            return Err(pressure());
-        }
+        use arrow_buffer::BooleanBufferBuilder;
+        let mask = remap::mask_bytes(rows as u64);
+        budget.charge(mask)?;
         let mut seen = BooleanBufferBuilder::new(rows);
         seen.advance(rows);
         for loc in self.base_locations.values().filter(|loc| &loc.file == file) {
@@ -738,9 +745,7 @@ impl UpdateSegment {
         }
         let selected = seen.finish();
         let count = selected.count_set_bits();
-        if count as u64 * 24 > limit - mask {
-            return Err(pressure());
-        }
+        budget.charge(count as u64 * remap::POSITION)?;
         let mut positions = Vec::with_capacity(count);
         for ordinal in selected.set_indices() {
             let (target, row) = lookup(ordinal as u64)?;
@@ -753,17 +758,16 @@ impl UpdateSegment {
     /// the same logical predecessor as the input at the installed checkpoint.
     pub(super) fn remap(
         &mut self,
-        def: &TableDef,
+        moved: &mut MovedColumns,
         state: &crate::storage::analytics::FileState,
         outputs: &[crate::storage::analytics::FileState],
         lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
-        limit: u64,
+        budget: &mut RemapBudget,
         lease: &Arc<crate::resources::Lease>,
-    ) -> Result<u64, EngineError> {
+    ) -> Result<(), EngineError> {
         let input = FileKey::from_file(state.data());
         let positions =
-            self.relocation(&input, state.data().row_count() as usize, lookup, limit)?;
-        let limit = limit - positions.len() as u64 * 24;
+            self.relocation(&input, state.data().row_count() as usize, lookup, budget)?;
         let resolve = |ordinal| {
             let i = positions
                 .binary_search_by_key(&ordinal, |p| p.0)
@@ -778,16 +782,17 @@ impl UpdateSegment {
         self.location_costs.remove(&input);
         let pinned = self.base_locations.clone();
         for (key, old) in pinned.iter().filter(|(_, loc)| loc.file == input) {
+            let rebind = key.as_bytes().len() as u64 + remap::LOCATION;
+            budget.charge(rebind)?;
             let loc = self
                 .base_locations
                 .get_mut(key)
                 .expect("cached predecessor");
             (loc.file, loc.ordinal) = resolve(old.ordinal)?;
-            *self.location_costs.entry(loc.file.clone()).or_default() +=
-                key.as_bytes().len() as u64 + 4096;
+            *self.location_costs.entry(loc.file.clone()).or_default() += rebind + remap::POSITION;
         }
         let source = Container::Base(input);
-        let mut work = self.remap_members(&source, resolve, lease)?;
+        self.remap_members(&source, resolve, lease, budget)?;
         for id in self.columns.keys().copied().collect::<Vec<_>>() {
             let windows = self.columns.get_mut(&id).expect("existing field");
             let keys = windows
@@ -796,40 +801,75 @@ impl UpdateSegment {
                 .collect::<Vec<_>>();
             let max = self.maxima.remove(&(id, source.clone()));
             for key in keys {
+                let cost = column_bytes(&windows[&key].values);
+                budget.charge(cost.try_into().map_err(|_| remap::exhausted())?)?;
                 let tile = windows.remove(&key).expect("existing window");
-                let mut changes = Changes::new();
-                work = work.saturating_add(
-                    tile.values.get_array_memory_size() as u64 + 256 * tile.ordinals.len() as u64,
-                );
-                if work > limit {
-                    return Err(EngineError::ResourceExhausted {
-                        resource: "compaction patch remap",
-                    });
-                }
                 for (row, ordinal) in tile.physical_rows(key.1) {
                     let (file, ord) = resolve(ordinal)?;
-                    let (window, offset) = Container::Base(file).locate(ord);
-                    changes.entry(window).or_default().insert(offset, row);
-                }
-                for (dest, rows) in changes {
-                    let mut next = Tile::replace(
-                        def,
-                        id,
-                        windows.get(&dest).map(AsRef::as_ref),
-                        &tile.values,
-                        &rows,
-                        |i| tile.stamps.as_ref().expect("Dynamic stamp")[i],
-                    )?;
-                    next.remap = Some(lease.clone());
+                    let (dest, offset) = Container::Base(file).locate(ord);
                     if let Some(max) = max {
                         let bound = self.maxima.entry((id, dest.0.clone())).or_default();
                         *bound = (*bound).max(max);
                     }
-                    windows.insert(dest, Arc::new(next));
+                    moved
+                        .0
+                        .entry((id, dest))
+                        .or_default()
+                        .insert(offset, (tile.clone(), row));
                 }
             }
         }
-        Ok(work)
+        Ok(())
+    }
+}
+
+// Materialize a destination once. Replacing a partial tile per source
+// would repeatedly copy earlier values, including arbitrarily large Lists.
+type MovedRows = BTreeMap<u16, (Arc<Tile>, usize)>;
+#[derive(Default)]
+pub(super) struct MovedColumns(BTreeMap<(FieldId, Window), MovedRows>);
+impl MovedColumns {
+    pub(super) fn finish(
+        self,
+        segment: &mut UpdateSegment,
+        def: &TableDef,
+        lease: &Arc<crate::resources::Lease>,
+    ) -> Result<(), EngineError> {
+        for ((id, dest), rows) in self.0 {
+            let refs = rows.values().collect::<Vec<_>>();
+            let arrays = refs
+                .iter()
+                .map(|(tile, _)| tile.values.as_ref())
+                .collect::<Vec<_>>();
+            let indices = refs
+                .iter()
+                .enumerate()
+                .map(|(i, (_, row))| (i, *row))
+                .collect::<Vec<_>>();
+            let changes = rows
+                .keys()
+                .enumerate()
+                .map(|(i, &offset)| (offset, i))
+                .collect();
+            let mut tile = Tile::assemble(
+                def,
+                id,
+                None,
+                &changes,
+                |i| {
+                    let (tile, row) = refs[i];
+                    tile.stamps.as_ref().expect("Dynamic stamp")[*row]
+                },
+                |_| interleave(&arrays, &indices).map_err(corrupt),
+            )?;
+            tile.remap = Some(lease.clone());
+            segment
+                .columns
+                .get_mut(&id)
+                .expect("existing field")
+                .insert(dest, Arc::new(tile));
+        }
+        Ok(())
     }
 }
 

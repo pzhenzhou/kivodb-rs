@@ -522,7 +522,7 @@ mod recovery;
 
 mod fixtures;
 use fixtures::fixture_with_ids;
-pub(super) use fixtures::{Hooks, batch, close, config, definition, fixture, until};
+pub(super) use fixtures::{Hooks, batch, close, config, definition, fixture, handoff_lease, until};
 
 pub(super) fn base_values(view: &ReadView) -> Vec<crate::directory::ExactLocation> {
     view.directories()

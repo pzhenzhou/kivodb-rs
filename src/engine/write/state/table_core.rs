@@ -28,10 +28,12 @@ use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Ge
 use crate::common::config::KivoConfig;
 use crate::common::identity::{CommitPoint, OperationId, TableHistory};
 use crate::common::schema::TableDef;
-use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
+use crate::domain::error::{EngineError, UnknownCause};
+use crate::domain::record::RemapDemand;
 use crate::gc;
 use crate::index::base::{OperationSource, PkSnapshot};
 use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
+use crate::resources::write_credit::{self, GrowthTier, WriteCreditWaiter};
 use crate::resources::{Lease, Ledger, ReservedPool, Retained};
 use crate::storage::analytics::{HistoryFormat, file_write};
 use crate::visibility::ReadView;
@@ -347,7 +349,7 @@ pub(crate) struct ServiceCore {
     pub(in crate::write) directory_workspace: Arc<ReservedPool>,
     pub(in crate::write) cpu: Arc<Semaphore>,
     pub(in crate::write) finalizers: Arc<Semaphore>,
-    pub(in crate::write) health: ServiceHealth,
+    pub(in crate::write) health: Arc<ServiceHealth>,
     pub(in crate::write) index_lane: IndexLane<Table>,
     pub(in crate::write) checkpoint_lane: CheckpointLane<Table>,
     pub(in crate::write) maintenance_lane: MaintenanceLane<Table>,
@@ -477,7 +479,10 @@ pub(crate) struct Table {
     pub(in crate::write) checkpoint: Mutex<CheckpointState>,
     pub(in crate::write) compaction: Mutex<Arc<CompactionState>>,
     pub(in crate::write) checkpoint_idle: watch::Sender<bool>,
+    /// Independently owned tasks must drain even if the round mutex is poisoned.
+    pub(in crate::write) checkpoint_tasks: watch::Sender<usize>,
     pub(in crate::write) maintenance: Mutex<MaintenanceState>,
+    pub(in crate::write) credit_pressure_generation: AtomicU64,
     pub(in crate::write) maintenance_scheduled: AtomicBool,
     pub(in crate::write) maintenance_idle: watch::Sender<bool>,
     pub(in crate::write) timer_done: watch::Sender<bool>,
@@ -545,16 +550,38 @@ impl IndexHost for Table {
     }
 }
 
+#[must_use]
+pub(in crate::write) struct CheckpointTask(watch::Sender<usize>);
+
+impl Drop for CheckpointTask {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+impl Table {
+    /// Called before spawn under lane or gate admission, or by the close owner.
+    pub(in crate::write) fn checkpoint_task(&self) -> CheckpointTask {
+        self.checkpoint_tasks.send_modify(|count| *count += 1);
+        CheckpointTask(self.checkpoint_tasks.clone())
+    }
+
+    pub(in crate::write) async fn drain_checkpoint_tasks(&self) {
+        let mut tasks = self.checkpoint_tasks.subscribe();
+        let _ = tasks.wait_for(|count| *count == 0).await;
+    }
+}
+
 impl CheckpointHost for Table {
     fn is_stopped(&self) -> bool {
         self.index_stopped.load(Ordering::Acquire)
     }
 
     fn cancel_queued_checkpoint(&self) {
-        self.checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel_queued(&self.checkpoint_idle);
+        match self.checkpoint.lock() {
+            Ok(mut state) => state.cancel_queued(&self.checkpoint_idle),
+            Err(_) => self.service.health.mark_failed(),
+        }
     }
 
     fn checkpoint_workers_limit(&self) -> usize {
@@ -569,15 +596,22 @@ impl CheckpointHost for Table {
             .ok()
     }
 
-    fn take_queued_checkpoint(&self) -> crate::checkpoint::build::Input {
-        self.checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take_queued_build(&self.checkpoint_idle)
+    fn take_queued_checkpoint(&self) -> Option<crate::checkpoint::build::Input> {
+        match self.checkpoint.lock() {
+            Ok(mut state) => Some(state.take_queued_build(&self.checkpoint_idle)),
+            Err(_) => {
+                self.service.health.mark_failed();
+                None
+            }
+        }
     }
 
     fn spawn_checkpoint_worker(&self, fut: BoxFuture<'static, ()>) {
-        self.service.executors.checkpoint.clone().spawn(fut);
+        let task = self.checkpoint_task();
+        self.service.executors.checkpoint.clone().spawn(async move {
+            let _task = task;
+            fut.await;
+        });
     }
 }
 
@@ -643,10 +677,10 @@ pub(in crate::write) struct Accepted {
     pub(in crate::write) table: Arc<Table>,
     pub(in crate::write) operation: OnceLock<OperationId>,
     pub(in crate::write) completion: watch::Sender<Option<Result<CommitResult, EngineError>>>,
-    pub(in crate::write) lease: Mutex<Lease>,
+    pub(in crate::write) lease: Lease,
     pub(in crate::write) bytes: AtomicU64,
     pub(in crate::write) q_workspace: AtomicU64,
-    pub(in crate::write) remap: u64,
+    pub(in crate::write) remap: RemapDemand,
     pub(in crate::write) accepted: Instant,
     pub(in crate::write) wal_started: Arc<AtomicBool>,
 }
@@ -661,29 +695,39 @@ impl Accepted {
 
     pub(in crate::write) fn tighten(&self, bytes: u64) -> Result<(), EngineError> {
         let old = self.bytes.load(Ordering::Acquire);
-        if bytes > old {
-            return Err(EngineError::ReservationRejected(Arc::new(
-                ResourceRejection {
-                    dimension: "prepare model bound",
-                    history: Some(self.table.definition.identity().clone()),
-                    required: bytes,
-                    available: old,
-                    limit: old,
-                    phase: "prepare",
-                },
-            )));
+        if bytes == old {
+            return Ok(());
         }
-        self.lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resize("accepted bytes", bytes, "prepare")?;
+        self.lease.resize("accepted bytes", bytes, "prepare")?;
+        let mut gate = self.table.gate.lock().map_err(|_| {
+            self.table.service.health.mark_failed();
+            failed()
+        })?;
+        if bytes < old {
+            gate.pending_bytes -= old - bytes;
+        } else {
+            let pending = gate.pending_bytes.saturating_add(bytes - old);
+            let backlog = &self.table.service.config.backlog;
+            if backlog.enabled && pending > backlog.pending_bytes {
+                // Drop subtracts the original pending bytes and releases the resized lease.
+                return Err(EngineError::Backlog {
+                    reason: "prepare accepted headroom",
+                });
+            }
+            gate.pending_bytes = pending;
+        }
         self.bytes.store(bytes, Ordering::Release);
-        self.table
-            .gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_bytes -= old - bytes;
         Ok(())
+    }
+
+    pub(in crate::write) fn settle_retained(
+        &self,
+        raw: u64,
+        state: u64,
+        tier: GrowthTier,
+        timeout: Duration,
+    ) -> Result<Option<WriteCreditWaiter>, EngineError> {
+        write_credit::resize_retained(&self.lease, raw, state, tier, timeout)
     }
 
     // Tickets can disappear before the worker ends. Only the completion owner
@@ -721,18 +765,17 @@ impl Drop for Accepted {
             self.fail("Accepted::drop", error);
         }
         // Drain is a release barrier, including the final accepted-work lease.
-        if let Ok(lease) = self.lease.get_mut() {
-            let empty = lease.take_many(&[]);
-            drop(mem::replace(lease, empty));
-        } else {
-            self.table.service.health.mark_failed();
-        }
+        let empty = Lease::from_reserved(self.table.service.resources.clone(), Vec::new());
+        drop(mem::replace(&mut self.lease, empty));
         let mut gate = self.table.gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(operation) = self.operation.get() {
             gate.pending.remove(operation);
         }
         gate.accepted -= 1;
-        gate.pending_remap -= self.remap;
+        gate.pending_remap = gate
+            .pending_remap
+            .checked_sub(self.remap)
+            .expect("accepted remap demand");
         gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
         drop(gate);
         #[cfg(test)]
@@ -745,17 +788,7 @@ impl Drop for Accepted {
 }
 
 pub(in crate::write) fn check_available(table: &Table, gate: &Gate) -> Result<(), EngineError> {
-    if gate.dropped {
-        return Err(EngineError::Dropped);
-    }
-    if let Some(operation) = &gate.drop_pending {
-        return Err(EngineError::DropPending {
-            operation: operation.clone(),
-        });
-    }
-    if gate.closed {
-        return Err(EngineError::Closed);
-    }
+    gate.check_lifecycle()?;
     if !gate.active {
         return Err(EngineError::NotFound);
     }
@@ -765,7 +798,7 @@ pub(in crate::write) fn check_available(table: &Table, gate: &Gate) -> Result<()
     if let Some(error) = &table
         .publication
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| poisoned(table))?
         .index
         .failure
     {
@@ -774,7 +807,7 @@ pub(in crate::write) fn check_available(table: &Table, gate: &Gate) -> Result<()
     if let Some(error) = table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| poisoned(table))?
         .publication_failure()
     {
         return Err(error);
@@ -783,7 +816,7 @@ pub(in crate::write) fn check_available(table: &Table, gate: &Gate) -> Result<()
 }
 
 pub(in crate::write) fn available(table: &Table) -> Result<(), EngineError> {
-    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    let gate = table.gate.lock().map_err(|_| poisoned(table))?;
     check_available(table, &gate)
 }
 
@@ -1085,15 +1118,21 @@ pub(super) fn checkpoint_debt(table: &Table) -> Result<(u64, u64, u64, u64), Eng
     ))
 }
 
-pub(super) fn checkpoint_pressure(table: &Table) -> Result<bool, EngineError> {
+pub(super) struct CheckpointPressure {
+    pub(super) backlog: bool,
+    pub(super) credit: bool,
+}
+
+pub(super) fn checkpoint_pressure(table: &Table) -> Result<CheckpointPressure, EngineError> {
+    let selected = table.credit_pressure_generation.load(Ordering::Acquire);
+    let credit = table
+        .service
+        .resources
+        .credit_pressure(table.definition.identity(), selected);
     let backlog = table
         .backlog
         .lock()
         .map_err(|_| failed())?
         .needs_checkpoint(&table.service.config);
-    Ok(backlog
-        || crate::resources::write_credit::waiting(
-            &table.service.resources,
-            table.definition.identity(),
-        ))
+    Ok(CheckpointPressure { backlog, credit })
 }

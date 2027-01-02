@@ -24,8 +24,8 @@
 //! Rank 10: TableGarbage       Table::garbage (optional GC turn state)
 //! Rank 11: ExactMaintenance   WriteService::exact_maintenance (exact PK rewrite requests)
 //! Rank 12: TableLeaf          Leaf mutexes that NEVER acquire another write mutex:
-//!                             protection registry state, TableRegistry::tables, Table::{pk_source, operation_source,
-//!                             file_writers, checkpoint_writers}, Accepted::lease,
+//!                             query registries, protection registry state, TableRegistry::tables, Table::{pk_source, operation_source,
+//!                             file_writers, checkpoint_writers},
 //!                             checkpoint_state::PendingPublication::fence, checkpoint_build::Ready::state,
 //!                             operation_id::State, Lease::claims
 //! ```
@@ -81,9 +81,19 @@ pub(super) enum LockRank {
 #[cfg(test)]
 const DOCUMENTED_NESTINGS: &[(LockRank, LockRank, &str)] = &[
     (
+        LockRank::TableGate,
+        LockRank::TableLeaf,
+        "WriteTable::begin_drop -> stop_table_queries",
+    ),
+    (
         LockRank::TableMaintenance,
         LockRank::TableLeaf,
         "publication::install authority swap",
+    ),
+    (
+        LockRank::ResourcesLedger,
+        LockRank::TableLeaf,
+        "Lease::resize, resize_retained and Lease::shrink",
     ),
     (
         LockRank::ResourcesLedger,
@@ -225,6 +235,7 @@ mod tests {
         // Valid multi-subsystem chains observed in production.
         let valid_chains: &[&[LockRank]] = &[
             &[LockRank::ResourcesLedger, LockRank::TableGate],
+            &[LockRank::ResourcesLedger, LockRank::TableLeaf],
             &[
                 LockRank::TablePublication,
                 LockRank::TableCheckpoint,
@@ -269,6 +280,7 @@ mod tests {
             (LockRank::TableGarbage, LockRank::TableGate),
             (LockRank::CompactionWork, LockRank::TableCheckpoint),
             (LockRank::TableLeaf, LockRank::TableGate),
+            (LockRank::TableLeaf, LockRank::ResourcesLedger),
             (LockRank::TablePublication, LockRank::TablePublication),
             (LockRank::TableGate, LockRank::ResourcesLedger),
         ];

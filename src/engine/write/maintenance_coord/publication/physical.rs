@@ -7,7 +7,6 @@ use crate::checkpoint;
 use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
-use crate::index::snapshot::FileOverlay;
 use crate::resources::Claim;
 use crate::visibility::ReadView;
 use crate::write::checkpoint_round::PhysicalCompletionBudget;
@@ -53,22 +52,14 @@ pub(super) async fn prepare(
     let root = live.roots.clone();
     let mapping = relocation.mapping.clone();
     let destinations = relocation.outputs.clone();
-    let shape = super::on_cpu(table, move || {
-        root.physical_bytes(&mapping.inputs, Some(&destinations))
-    })
-    .await?;
-    let outputs = relocation.outputs.iter().fold(0u64, |total, file| {
-        let pages = file
-            .data()
-            .row_count()
-            .div_ceil(crate::format::SELECTION_PAGE_ROWS as u64);
-        total
-            .saturating_add(4096)
-            .saturating_add(pages.saturating_mul(24576))
-    });
     let cfg = &table.service.config.write;
     let ledger = &table.service.resources;
-    let base = shape.saturating_add(outputs);
+    let allowance = cfg.accepted_bytes;
+    let plan = super::on_cpu(table, move || {
+        root.physical_plan(&mapping.inputs, &destinations, allowance)
+    })
+    .await??;
+    let base = plan.required;
     // Keep a seed and at most one in-progress replacement. Mapping
     // storage belongs to the commit lease. Primary, live and revision
     // charges are shared. Leave one full advancing handoff available.
@@ -77,7 +68,7 @@ pub(super) async fn prepare(
         let claim = Claim::global("index handoff", 0, cfg.index_handoff_pool_bytes);
         let available = tx.available(&claim).saturating_sub(cfg.index_handoff_bytes);
         let limit = (available / 2).min(base.saturating_add(cfg.accepted_bytes));
-        if limit <= base {
+        if limit < base {
             return Err(capacity());
         }
         let lease = ledger.reserve(
@@ -91,7 +82,11 @@ pub(super) async fn prepare(
         )?;
         (Arc::new(lease), limit)
     };
-    let suffix = Arc::new(PhysicalSuffix::default());
+    let suffix = Arc::new(PhysicalSuffix {
+        pricing: plan.pricing,
+        remaining: Default::default(),
+        retired: Default::default(),
+    });
     {
         // Admission and I are captured together. A request crossing
         // commit may be counted twice, but can never escape both sets.
@@ -104,17 +99,13 @@ pub(super) async fn prepare(
             return Err(checkpoint::corrupt("physical suffix owner"));
         }
         let h = live.indexed_csn();
-        let i = p.runs.committed_csn();
-        let committed = FileOverlay::suffix_reservation(
-            p.runs.prefix_mutations(i) - p.runs.prefix_mutations(h),
-            table.definition.fields().len() as u64,
-            p.runs.prefix_bytes(i) - p.runs.prefix_bytes(h),
-        );
+        let committed = p.runs.remap_since(h).ok_or_else(failed)?;
+        let demand = committed
+            .checked_add(gate.pending_remap)
+            .ok_or_else(capacity)?;
         let remaining = limit
             .checked_sub(base)
-            .and_then(|n| n.checked_sub(committed))
-            .and_then(|n| n.checked_sub(gate.pending_remap))
-            .filter(|n| *n > 0)
+            .and_then(|n| n.checked_sub(plan.pricing.quote(demand)?))
             .ok_or_else(capacity)?;
         suffix.remaining.store(remaining, Ordering::Relaxed);
         gate.suffix = Arc::downgrade(&suffix);
@@ -210,6 +201,6 @@ pub(super) async fn catch_up(
 pub(super) fn installed(budget: &PhysicalCompletionBudget, view: &ReadView) {
     budget.lease.shrink(
         "index handoff",
-        view.roots.physical_bytes(&budget.relocation.outputs, None),
+        view.roots.retained_remap(&budget.relocation.outputs),
     );
 }
