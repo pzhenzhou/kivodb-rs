@@ -1,18 +1,20 @@
-//! Put admission and request ownership transfer.
-use std::collections::BTreeSet;
+//! Write admission and request ownership transfer.
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use super::input_shape::{self, UpdateShape};
+use super::mutation::Kind;
 use super::table::WriteTable;
 use super::table_core::{Accepted, check_available};
 use crate::api::{CommitResult, PendingWrite, Put, Writer};
 use crate::common::config;
-use crate::common::schema::ValueMode;
+use crate::common::schema::{TableDef, ValueMode};
 use crate::domain::error::{EngineError, ResourceRejection};
 use crate::domain::record::RemapDemand;
+use crate::index::snapshot::FileOverlay;
 use crate::resources::{Claim, Lease, write_credit};
 use crate::write::{failed, input, worker};
 
@@ -99,6 +101,102 @@ impl Writer for WriteTable {
     }
 }
 
+enum Revision {
+    Put {
+        keys: u64,
+    },
+    Delete {
+        keys: u64,
+    },
+    Paths {
+        primary: u64,
+        tiles: u64,
+        payload: u64,
+    },
+    Update(UpdateShape),
+}
+
+impl Revision {
+    fn remap_keys(&self) -> u64 {
+        match self {
+            Self::Put { keys } | Self::Delete { keys } => *keys,
+            Self::Paths { primary, .. } => *primary,
+            Self::Update(update) => update.full.max(update.primary),
+        }
+    }
+
+    // Only the key estimate changes on a measured retry. Stored secondary
+    // keys can be unknown even when the primary and patch are fully supplied.
+    fn cost(
+        &self,
+        def: &TableDef,
+        rows: u64,
+        write: &config::WriteConfig,
+        measure: Option<&arrow_array::RecordBatch>,
+    ) -> Result<(u64, u64), EngineError> {
+        let retained = write.index_retained_bytes;
+        let raw = write.retained_bytes;
+        let primary = |keys| {
+            if let Some(batch) = measure
+                && let Ok(cost) = input::delete_input_cost(def, batch, retained, raw)
+            {
+                return cost;
+            }
+            let (state, scratch) = config::index_revision_cost(rows, keys, 0, 0, 0, retained, raw);
+            let extra = if matches!(self, Self::Delete { .. }) {
+                rows.saturating_mul(64)
+            } else {
+                0
+            };
+            (state, scratch.saturating_add(extra))
+        };
+        let full = |keys| {
+            let measured = match self {
+                Self::Put { .. } => input::index_cost,
+                _ => input::update_input_cost,
+            };
+            if let Some(batch) = measure
+                && let Ok(cost) = measured(def, batch, retained, raw)
+            {
+                return Ok(cost);
+            }
+            input::index_cost_from_totals(def, rows as usize, rows, keys, retained, raw)
+        };
+        let masked = |(state, scratch): (u64, u64)| {
+            (
+                state.saturating_add(FileOverlay::reservation(rows)),
+                scratch,
+            )
+        };
+        Ok(match self {
+            Self::Put { keys } => masked(full(*keys)?),
+            Self::Delete { keys } => masked(primary(*keys)),
+            Self::Paths {
+                primary: keys,
+                tiles,
+                payload,
+            } => {
+                let (state, scratch) = primary(*keys);
+                (
+                    state.saturating_add(*tiles).saturating_add(*payload),
+                    scratch.saturating_add(*tiles),
+                )
+            }
+            Self::Update(update) => {
+                let (state, scratch) = masked(full(update.full)?);
+                let Some(tiles) = update.patch_tiles else {
+                    return Ok((state, scratch));
+                };
+                let (patch, work) = primary(update.primary);
+                (
+                    state.max(patch.saturating_add(tiles)),
+                    scratch.max(work.saturating_add(tiles)),
+                )
+            }
+        })
+    }
+}
+
 struct PreparedSubmit {
     columns: input::Columns,
     raw_bytes: u64,
@@ -134,12 +232,6 @@ impl WriteTable {
             })
             .transpose()?;
         let path_bytes = request.as_ref().map_or(0, |p| p.bytes());
-        let path_credit = if let Some(p) = &request {
-            let view = self.read_view()?;
-            p.revision_credit(&view.roots().updates(), records.num_rows())
-        } else {
-            0
-        };
         let retained = input::input_bytes(records).saturating_add(path_bytes);
         if retained > config.dynamic.max_input_bytes as u64 {
             return Err(EngineError::ReservationRejected(Arc::new(
@@ -165,58 +257,60 @@ impl WriteTable {
                     return Err(error);
                 }
             };
-        columns.1 = request;
-        let mut shape = input::shape(&self.inner.definition, records, retained)?;
-        if let Some(request) = &columns.1 {
-            request.measure(&mut shape)?;
-        }
-        let key_fields = self
-            .inner
-            .definition
-            .keys()
-            .iter()
-            .map(|k| k.fields.len() as u64)
-            .sum::<u64>();
-        let bytes = shape.reservation(
-            self.inner.definition.value_mode() == ValueMode::Dynamic,
-            key_fields,
-            self.inner.service.config.wal.max_record_bytes,
-        );
-        let (fields, paths, path_depth) = if kind == Some(crate::write::mutation::Kind::Delete) {
-            // A Delete has only primary-key tombstones, even when all keys match.
-            (0, 0, 0)
-        } else {
-            let definition = &self.inner.definition;
-            let fields = definition
-                .keys()
-                .iter()
-                .flat_map(|k| &k.fields)
-                .collect::<BTreeSet<_>>();
-            let depth = fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1);
-            (fields.len() as u64, definition.keys().len() as u64, depth)
+        let def = &self.inner.definition;
+        let key_fields = def.keys().iter().map(|k| k.fields.len() as u64).sum();
+        let (shape, revision) = match (kind, request.as_ref()) {
+            (Some(Kind::Update), None) => {
+                let cluster = self
+                    .inner
+                    .history_format
+                    .as_ref()
+                    .map_or(&[][..], |format| format.layout().cluster_fields());
+                let (shape, update) = input_shape::update_shape(
+                    def,
+                    records,
+                    retained,
+                    columns.supplied(def, records),
+                    cluster,
+                    key_fields,
+                )?;
+                (shape, Revision::Update(update))
+            }
+            (Some(Kind::Delete), Some(paths)) => {
+                // Only locator roots are bound here. Account for SetPath values separately.
+                let mut shape = input::shape(def, records, retained)?;
+                let primary = input_shape::primary_bytes(def, shape.rows, shape.expanded);
+                let payload = paths.measure(&mut shape)?;
+                let tiles =
+                    paths.revision_credit(&self.read_view()?.roots().updates(), records.num_rows());
+                (
+                    shape,
+                    Revision::Paths {
+                        primary,
+                        tiles,
+                        payload,
+                    },
+                )
+            }
+            (kind, None) => {
+                let shape = input::shape(def, records, retained)?;
+                let keys = input_shape::key_bytes(shape.rows, shape.expanded, key_fields);
+                let revision = if kind.is_none() {
+                    Revision::Put { keys }
+                } else {
+                    Revision::Delete { keys }
+                };
+                (shape, revision)
+            }
+            (_, Some(_)) => return Err(input::invalid("unexpected path edits")),
         };
-        let key_bound = shape
-            .expanded
-            .saturating_mul(key_fields + 3)
-            .saturating_mul(2)
-            .saturating_add(
-                (records.num_rows() as u64)
-                    .saturating_mul(key_fields + 3)
-                    .saturating_mul(128),
-            );
-        let (q_state, q_work) = config::index_revision_cost(
-            records.num_rows() as u64,
-            key_bound,
-            fields,
-            paths,
-            path_depth,
-            self.inner.service.config.write.index_retained_bytes,
-            self.inner.service.config.write.retained_bytes,
+        columns.1 = request;
+        let bytes = shape.reservation(
+            def.value_mode() == ValueMode::Dynamic,
+            key_fields,
+            config.wal.max_record_bytes,
         );
-        let masks = crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64)
-            .saturating_add(path_credit);
-        let q_state = q_state.saturating_add(masks);
-        let q_work = q_work.saturating_add((records.num_rows() as u64).saturating_mul(64));
+        let (q_state, q_work) = revision.cost(def, shape.rows, &config.write, None)?;
         let mut global = Claim::global(
             "Q retained",
             q_state,
@@ -236,19 +330,7 @@ impl WriteTable {
             || q_state > resources.available(&history)
         {
             drop(resources);
-            let measured = match kind {
-                Some(crate::write::mutation::Kind::Delete) => input::delete_input_cost,
-                Some(crate::write::mutation::Kind::Update) => input::update_input_cost,
-                None => input::index_cost,
-            };
-            let (state, work) = measured(
-                &self.inner.definition,
-                records,
-                config.write.index_retained_bytes,
-                config.write.retained_bytes,
-            )
-            .map(|(state, work)| (state.saturating_add(masks), work))
-            .unwrap_or((q_state, q_work));
+            let (state, work) = revision.cost(def, shape.rows, &config.write, Some(records))?;
             global.amount = state;
             history.amount = state;
             work
@@ -289,7 +371,7 @@ impl WriteTable {
             global,
             history,
         ];
-        let remap = columns.remap_demand(&self.inner.definition, kind, &shape, key_bound, bytes)?;
+        let remap = columns.remap_demand(def, kind, &shape, revision.remap_keys(), bytes)?;
         Ok(PreparedSubmit {
             remap,
             columns,

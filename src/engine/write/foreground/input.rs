@@ -182,7 +182,7 @@ impl PrimaryRuns {
     }
 }
 
-fn index_cost_from_totals(
+pub(super) fn index_cost_from_totals(
     def: &TableDef,
     rows: usize,
     runs: u64,
@@ -254,6 +254,16 @@ fn decoded_key_type(
 pub(super) struct Columns(Vec<(usize, usize)>, pub(super) Option<assignment::Paths>);
 
 impl Columns {
+    pub(super) fn supplied<'a>(
+        &'a self,
+        def: &'a TableDef,
+        batch: &'a RecordBatch,
+    ) -> impl Iterator<Item = (&'a Field, &'a ArrayRef)> {
+        self.0
+            .iter()
+            .map(|&(declared, index)| (&def.fields()[declared], batch.column(index)))
+    }
+
     /// Bound the normalized assignments from the same declarations used
     /// to bind the request. A full-row fallback needs only a deletion bit.
     pub(super) fn remap_demand(

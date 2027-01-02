@@ -650,3 +650,6 @@ async fn pinned_indexed_borrower_requires_local_floor_progress() {
     assert_eq!(held, borrowed);
     db.close().await.unwrap();
 }
+
+#[path = "credit_progress_tests/round2.rs"]
+mod round2;

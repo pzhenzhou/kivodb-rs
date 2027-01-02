@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{self, Instant};
 
-use super::{Claim, Key, Lease, Ledger, Transaction};
+use super::{Claim, Key, Lease, Ledger, Resize, Transaction, WaitClaims};
 use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 
@@ -68,20 +68,46 @@ impl WriteCreditConfig {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum WaitKind {
+pub(super) enum CreditScope {
+    Admission,
+    Retained,
+}
+
+pub(crate) enum GrowthTier {
+    CommitHead,
+    Prepare,
+}
+
+// The commit worker consumes prepared writes. Let it finish before funding
+// work that would sit behind it, and preserve FIFO within each tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum QueueTier {
+    CommitHead,
+    Prepare,
+    Admission,
+}
+
+enum WaitKind {
     Admission(u64),
-    // The commit owner already holds the accepted request and byte leases.
-    Growth { limit: u64 },
+    Growth {
+        tier: GrowthTier,
+        targets: [(&'static str, u64); 2],
+        credit_limit: u64,
+        initial_blocker: Arc<ResourceRejection>,
+    },
 }
 
 type GrantReceiver = oneshot::Receiver<Result<Vec<Claim>, EngineError>>;
 
 #[derive(Debug)]
 struct WriteWaiter {
+    tier: QueueTier,
     id: u64,
     credit_needed: u64,
     raw_bytes: u64,
+    // Already charged to this history. A grant converts these bytes without
+    // releasing credit. Every other queue exit refunds them.
+    funded_source: Vec<Claim>,
     claims: Vec<Claim>,
     deadline: Instant,
     grant: oneshot::Sender<Result<Vec<Claim>, EngineError>>,
@@ -151,8 +177,8 @@ pub(super) struct WriteCreditState {
 enum Front {
     Empty,
     Blocked,
-    Delivered,
-    Refunded,
+    Delivered { empty: bool },
+    Refunded { empty: bool },
 }
 
 impl WriteCreditState {
@@ -218,6 +244,10 @@ impl WriteCreditState {
             table.closed = true;
             while let Some(waiter) = table.waiters.pop_front() {
                 self.waiting_bytes = self.waiting_bytes.saturating_sub(waiter.raw_bytes);
+                let refund = refund_claims(charges, &waiter.funded_source);
+                if self.enabled {
+                    table.release(refund, &mut self.usage);
+                }
                 let _ = waiter.grant.send(Err(reason.clone()));
             }
         }
@@ -249,6 +279,14 @@ impl WriteCreditState {
             .get(identity)
             .filter(|t| !t.closed)
             .map_or(0, |t| t.available(self.float_avail(), self.headroom()))
+    }
+
+    fn waiter(&self, identity: &TableHistory, id: u64) -> Option<&WriteWaiter> {
+        self.tables
+            .get(identity)?
+            .waiters
+            .iter()
+            .find(|w| w.id == id)
     }
 
     fn has_waiters(&self, identity: &TableHistory) -> bool {
@@ -289,14 +327,14 @@ impl WriteCreditState {
     }
 
     fn expire_waiters(&mut self, charges: &mut HashMap<Key, u64>, now: Instant) {
-        if self.prune_expired(now) {
+        if self.prune_expired(charges, now) {
             // Every observer of expiry must reconsider the new FIFO heads
             // before a fresh request can claim the released capacity.
             self.grant_waiters(charges, None);
         }
     }
 
-    fn prune_expired(&mut self, now: Instant) -> bool {
+    fn prune_expired(&mut self, charges: &mut HashMap<Key, u64>, now: Instant) -> bool {
         if self.rr_order.is_empty() {
             return false;
         }
@@ -304,14 +342,19 @@ impl WriteCreditState {
         let mut empty_tables = Vec::new();
         for (id, table) in &mut self.tables {
             let before = table.waiters.len();
+            let mut refund = 0;
             table.waiters.retain(|w| {
                 if w.deadline <= now {
                     self.waiting_bytes = self.waiting_bytes.saturating_sub(w.raw_bytes);
+                    refund += refund_claims(charges, &w.funded_source);
                     false
                 } else {
                     true
                 }
             });
+            if self.enabled && refund != 0 {
+                table.release(refund, &mut self.usage);
+            }
             expired |= before != table.waiters.len();
             if before > 0 && table.waiters.is_empty() {
                 empty_tables.push(id.clone());
@@ -326,14 +369,19 @@ impl WriteCreditState {
     fn enqueue_waiter(
         &mut self,
         identity: &TableHistory,
-        credit_needed: u64,
-        kind: WaitKind,
-        claims: Vec<Claim>,
+        kind: &WaitKind,
+        request: WaitClaims,
         deadline: Instant,
     ) -> Result<(u64, GrantReceiver, bool), EngineError> {
-        let raw_bytes = match kind {
-            WaitKind::Admission(raw) => raw,
-            WaitKind::Growth { .. } => 0,
+        let (tier, raw_bytes) = match kind {
+            WaitKind::Admission(raw) => (QueueTier::Admission, *raw),
+            WaitKind::Growth { tier, .. } => (
+                match tier {
+                    GrowthTier::CommitHead => QueueTier::CommitHead,
+                    GrowthTier::Prepare => QueueTier::Prepare,
+                },
+                0,
+            ),
         };
         let limit = self.config.map_or(64 << 20, |cfg| cfg.wait_bytes_limit);
         if self.waiting_bytes.saturating_add(raw_bytes) > limit {
@@ -341,34 +389,39 @@ impl WriteCreditState {
                 resource: "write backpressure wait bytes",
             });
         }
-        self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
-        let id = self.next_waiter_id;
-        let (tx, rx) = oneshot::channel();
         let table = self
             .tables
             .get_mut(identity)
             .filter(|t| !t.closed)
             .ok_or(EngineError::Closed)?;
-        let was_empty = table.waiters.is_empty();
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
+        let id = self.next_waiter_id;
+        let (tx, rx) = oneshot::channel();
         let waiter = WriteWaiter {
+            tier,
             id,
-            credit_needed,
+            credit_needed: request.credit_needed,
             raw_bytes,
-            claims,
+            funded_source: request.funded_source,
+            claims: request.claims,
             deadline,
             grant: tx,
         };
-        // An accepted head precedes every request still awaiting admission.
-        match kind {
-            WaitKind::Admission(_) => table.waiters.push_back(waiter),
-            WaitKind::Growth { .. } => table.waiters.push_front(waiter),
-        }
-        self.waiting_bytes = self.waiting_bytes.saturating_add(raw_bytes);
-        if was_empty && !self.rr_order.iter().any(|queued| queued == identity) {
+        let pos = table
+            .waiters
+            .iter()
+            .position(|w| w.tier > tier)
+            .unwrap_or(table.waiters.len());
+        table.waiters.insert(pos, waiter);
+        if tier < QueueTier::Admission {
+            self.rr_order.retain(|id| id != identity);
+            self.rr_order.push_front(identity.clone());
+        } else if pos == 0 {
             self.rr_order.push_back(identity.clone());
         }
+        self.waiting_bytes = self.waiting_bytes.saturating_add(raw_bytes);
         self.demand_changed();
-        Ok((id, rx, was_empty || matches!(kind, WaitKind::Growth { .. })))
+        Ok((id, rx, pos == 0))
     }
 
     fn cancel_waiter(
@@ -377,22 +430,26 @@ impl WriteCreditState {
         waiter_id: u64,
         charges: &mut HashMap<Key, u64>,
     ) {
-        let exposed_head;
+        let wake;
         if let Some(table) = self.tables.get_mut(identity)
             && let Some(pos) = table.waiters.iter().position(|w| w.id == waiter_id)
             && let Some(removed) = table.waiters.remove(pos)
         {
             self.waiting_bytes = self.waiting_bytes.saturating_sub(removed.raw_bytes);
-            exposed_head = pos == 0 && !table.waiters.is_empty();
+            let exposed_head = pos == 0 && !table.waiters.is_empty();
+            wake = exposed_head || !removed.funded_source.is_empty();
+            let refund = refund_claims(charges, &removed.funded_source);
+            if self.enabled && refund != 0 {
+                table.release(refund, &mut self.usage);
+            }
             if table.waiters.is_empty() {
                 self.rr_order.retain(|id| id != identity);
             }
         } else {
             return;
         }
-        if exposed_head {
-            // A smaller successor may fit without another lease release.
-            self.wake_waiters(charges, None);
+        if wake {
+            self.wake_waiters(charges, Some(identity));
         } else {
             self.demand_changed();
         }
@@ -409,7 +466,7 @@ impl WriteCreditState {
         if self.rr_order.is_empty() {
             return;
         }
-        self.prune_expired(self.now());
+        self.prune_expired(charges, self.now());
         self.grant_waiters(charges, released_table);
     }
 
@@ -424,7 +481,7 @@ impl WriteCreditState {
                         break;
                     }
                     Front::Blocked => break,
-                    Front::Delivered | Front::Refunded => {}
+                    Front::Delivered { .. } | Front::Refunded { .. } => {}
                 }
             }
         }
@@ -436,12 +493,16 @@ impl WriteCreditState {
             match self.try_grant_front(charges, &id, self.float_avail()) {
                 Front::Empty => {}
                 Front::Blocked => self.rr_order.push_back(id),
-                Front::Delivered => {
-                    self.rr_order.push_back(id);
+                Front::Delivered { empty } => {
+                    if !empty {
+                        self.rr_order.push_back(id);
+                    }
                     remaining = self.rr_order.len();
                 }
-                Front::Refunded => {
-                    self.rr_order.push_front(id);
+                Front::Refunded { empty } => {
+                    if !empty {
+                        self.rr_order.push_front(id);
+                    }
                     remaining = self.rr_order.len();
                 }
             }
@@ -468,25 +529,23 @@ impl WriteCreditState {
         }
         let waiter = table.waiters.pop_front().expect("checked front");
         self.waiting_bytes -= waiter.raw_bytes;
+        undo_claims(charges, &waiter.funded_source);
         apply_claims(charges, &waiter.claims);
         if self.enabled {
             table.charge(waiter.credit_needed, &mut self.usage);
         }
-        let result = match waiter.grant.send(Ok(waiter.claims)) {
-            Ok(()) => Front::Delivered,
+        // Even the final pop can free capacity for a previously blocked table.
+        let empty = table.waiters.is_empty();
+        match waiter.grant.send(Ok(waiter.claims)) {
+            Ok(()) => Front::Delivered { empty },
             Err(Ok(claims)) => {
-                undo_claims(charges, &claims);
+                let refund = refund_claims(charges, &claims);
                 if self.enabled {
-                    table.release(waiter.credit_needed, &mut self.usage);
+                    table.release(refund, &mut self.usage);
                 }
-                Front::Refunded
+                Front::Refunded { empty }
             }
             Err(Err(_)) => unreachable!("sent a grant"),
-        };
-        if table.waiters.is_empty() {
-            Front::Empty
-        } else {
-            result
         }
     }
 
@@ -532,6 +591,12 @@ fn apply_claims(charges: &mut HashMap<Key, u64>, claims: &[Claim]) {
     }
 }
 
+/// Return the credit to refund, counting the history copy of Q only.
+fn refund_claims(charges: &mut HashMap<Key, u64>, claims: &[Claim]) -> u64 {
+    undo_claims(charges, claims);
+    credit_bytes_for_claims(claims).map_or(0, |(_, bytes)| bytes)
+}
+
 fn undo_claims(charges: &mut HashMap<Key, u64>, claims: &[Claim]) {
     for claim in claims {
         if claim.amount == 0 {
@@ -571,52 +636,49 @@ pub(crate) fn resize_retained(
     lease: &Lease,
     raw: u64,
     q: u64,
+    tier: GrowthTier,
     timeout: Duration,
 ) -> Result<Option<WriteCreditWaiter>, EngineError> {
-    let mut targets = [(RAW_RETAINED, raw), (Q_RETAINED, q)];
+    let targets = [(RAW_RETAINED, raw), (Q_RETAINED, q)];
     let mut tx = lease.ledger.lock();
-    let mut claims = lease.claims.lock().map_err(|_| Lease::poisoned_claims())?;
-    let mine = claims.as_mut_slice();
-    let waiter = if let Some(short) = tx.reserve_resize(mine, &targets, "decided mutation")? {
-        if timeout.is_zero() || raw + q > short.limit {
-            return Err(EngineError::ReservationRejected(Arc::new(short)));
-        }
-        let growth = split_growth(mine, &mut targets, short.required);
-        Some(WriteCreditWaiter::enqueue(
-            &mut tx,
-            &lease.ledger,
-            short.history.as_ref().expect("history credit"),
-            short.required,
-            WaitKind::Growth { limit: short.limit },
-            growth,
-            timeout,
-        )?)
-    } else {
-        None
+    let mut mine = lease.claims.lock().map_err(|_| Lease::poisoned_claims())?;
+    let Resize::Transient {
+        blocker,
+        history,
+        credit_limit,
+        static_fit,
+    } = tx.reserve_resize(&mine, &targets, "decided mutation")?
+    else {
+        tx.apply_resize(&mut mine, &targets);
+        return Ok(None);
     };
-    tx.apply_resize(mine, &targets);
-    Ok(waiter)
-}
-
-/// Transfer existing credit first. Keep the positive net increment out of
-/// the resized lease until the grant arrives, including both copies of Q.
-fn split_growth(mine: &[Claim], targets: &mut [(&'static str, u64)], required: u64) -> Vec<Claim> {
-    let mut remaining = required;
-    let mut growth = Vec::new();
-    for (dimension, amount) in targets.iter_mut() {
-        let mut claims = mine.iter().filter(|c| c.key.dimension == *dimension);
-        let first = claims.next().expect("retained reservation");
-        let delta = remaining.min(amount.saturating_sub(first.amount));
-        if delta != 0 {
-            *amount -= delta;
-            remaining -= delta;
-            growth.extend(std::iter::once(first).chain(claims).map(|c| Claim {
-                amount: delta,
-                ..c.clone()
-            }));
-        }
+    if timeout.is_zero() {
+        return Err(EngineError::ReservationRejected(blocker));
     }
-    growth
+    let history = history.expect("retained history");
+    let split = super::split_growth(&mine, targets, static_fit);
+    let kind = WaitKind::Growth {
+        tier,
+        targets,
+        credit_limit,
+        initial_blocker: blocker,
+    };
+    let funded = split
+        .request
+        .funded_source
+        .first()
+        .map(|c| (c.key.dimension, c.amount));
+    // Queue first. If insertion fails, the lease still owns every byte.
+    let waiter = WriteCreditWaiter::enqueue(
+        &mut tx,
+        &lease.ledger,
+        &history,
+        kind,
+        split.request,
+        timeout,
+    )?;
+    tx.apply_growth(&history, &mut mine, &split.base, split.surplus, funded);
+    Ok(Some(waiter))
 }
 
 struct CreditDeadline {
@@ -644,13 +706,12 @@ impl WriteCreditWaiter {
         tx: &mut Transaction<'_>,
         ledger: &Arc<Ledger>,
         identity: &TableHistory,
-        credit_needed: u64,
         kind: WaitKind,
-        claims: Vec<Claim>,
+        request: WaitClaims,
         timeout: Duration,
-    ) -> Result<WriteCreditWaiter, EngineError> {
-        let (waiter_id, rx, deadline) =
-            tx.queue_write(identity, credit_needed, kind, claims, timeout)?;
+    ) -> Result<Self, EngineError> {
+        let credit_needed = request.credit_needed;
+        let (waiter_id, rx, deadline) = tx.queue_write(identity, &kind, request, timeout)?;
         Ok(WriteCreditWaiter {
             ledger: ledger.clone(),
             identity: identity.clone(),
@@ -670,52 +731,59 @@ impl WriteCreditWaiter {
                 self.settled = true;
                 result.map(|claims| Lease::from_reserved(self.ledger.clone(), claims))
             }
-            None => {
-                // Remove waiter from queue; if a grant raced right before drop,
-                // refund it cleanly outside the lock.
-                self.settled = true;
-                let available_bytes = {
-                    let mut tx = self.ledger.lock();
-                    tx.cancel_write_waiter(&self.identity, self.waiter_id);
-                    tx.available_write_credit(&self.identity)
-                };
-                if let Ok(Ok(claims)) = self.rx.try_recv() {
-                    drop(Lease::from_reserved(self.ledger.clone(), claims));
-                }
-                if let WaitKind::Growth { limit } = self.kind {
-                    return Err(EngineError::ReservationRejected(Arc::new(
-                        ResourceRejection {
-                            dimension: "write credit",
-                            history: Some(self.identity.clone()),
-                            required: self.credit_needed,
-                            available: available_bytes,
-                            limit,
-                            phase: "decided mutation",
-                        },
-                    )));
-                }
-                Err(EngineError::AdmissionTimeout {
+            None => Err(self.timeout_error()),
+        }
+    }
+
+    fn timeout_error(&mut self) -> EngineError {
+        let error = {
+            let mut tx = self.ledger.lock();
+            let error = match &self.kind {
+                WaitKind::Admission(_) => EngineError::AdmissionTimeout {
                     identity: self.identity.clone(),
                     waited: self.timeout,
                     needed_bytes: self.credit_needed,
-                    available_bytes,
-                })
-            }
+                    available_bytes: tx.available_write_credit(&self.identity),
+                },
+                WaitKind::Growth {
+                    targets,
+                    credit_limit,
+                    initial_blocker,
+                    ..
+                } => {
+                    let current =
+                        tx.growth_blocker(&self.identity, self.waiter_id, targets, *credit_limit);
+                    EngineError::ReservationRejected(
+                        current.map_or_else(|| initial_blocker.clone(), Arc::new),
+                    )
+                }
+            };
+            tx.cancel_write_waiter(&self.identity, self.waiter_id);
+            error
+        };
+        self.settled = true;
+        self.refund_race().unwrap_or(error)
+    }
+
+    // A grant that won the ledger race owns all converted claims. Drop its
+    // lease only after unlocking the ledger. Preserve a terminal close error.
+    fn refund_race(&mut self) -> Option<EngineError> {
+        match self.rx.try_recv() {
+            Ok(Ok(claims)) => drop(Lease::from_reserved(self.ledger.clone(), claims)),
+            Ok(Err(error)) => return Some(error),
+            Err(_) => {}
         }
+        None
     }
 }
 
 impl Drop for WriteCreditWaiter {
     fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        {
-            let mut tx = self.ledger.lock();
-            tx.cancel_write_waiter(&self.identity, self.waiter_id);
-        }
-        if let Ok(Ok(claims)) = self.rx.try_recv() {
-            drop(Lease::from_reserved(self.ledger.clone(), claims));
+        if !self.settled {
+            self.ledger
+                .lock()
+                .cancel_write_waiter(&self.identity, self.waiter_id);
+            self.refund_race();
         }
     }
 }
@@ -754,13 +822,13 @@ impl Transaction<'_> {
     fn queue_write(
         &mut self,
         identity: &TableHistory,
-        credit_needed: u64,
-        kind: WaitKind,
-        claims: Vec<Claim>,
+        kind: &WaitKind,
+        request: WaitClaims,
         timeout: Duration,
     ) -> Result<(u64, GrantReceiver, CreditDeadline), EngineError> {
         use crate::common::metrics::Pressure;
-        let blocker = if let Some(c) = claims.iter().find(|c| c.amount > self.available(c)) {
+        let blocker = if let Some(c) = request.claims.iter().find(|c| c.amount > self.available(c))
+        {
             match c.key.dimension {
                 "accepted requests" => Pressure::AcceptedRequests,
                 "accepted bytes" => Pressure::AcceptedBytes,
@@ -773,15 +841,42 @@ impl Transaction<'_> {
             Pressure::Credit
         };
         let deadline = self.state.write_credit.deadline(timeout);
-        let (waiter_id, rx, first) = self.state.write_credit.enqueue_waiter(
-            identity,
-            credit_needed,
-            kind,
-            claims,
-            deadline.at,
-        )?;
+        let (waiter_id, rx, first) =
+            self.state
+                .write_credit
+                .enqueue_waiter(identity, kind, request, deadline.at)?;
         if first { blocker } else { Pressure::Fifo }.add(1);
         Ok((waiter_id, rx, deadline))
+    }
+
+    fn growth_blocker(
+        &self,
+        identity: &TableHistory,
+        id: u64,
+        targets: &[(&'static str, u64)],
+        limit: u64,
+    ) -> Option<ResourceRejection> {
+        let waiter = self.state.write_credit.waiter(identity, id)?;
+        for (claim, target) in super::resize_claims(&waiter.claims, targets) {
+            if claim.amount > self.available(claim) {
+                let used = self.get(&claim.key).copied().unwrap_or(0);
+                return Some(claim.rejection(
+                    used,
+                    target - claim.amount,
+                    target,
+                    "decided mutation",
+                ));
+            }
+        }
+        let available = self.available_write_credit(identity);
+        (waiter.credit_needed > available).then(|| ResourceRejection {
+            dimension: "write credit",
+            history: Some(identity.clone()),
+            required: waiter.credit_needed,
+            available,
+            limit,
+            phase: "decided mutation",
+        })
     }
 
     fn cancel_write_waiter(&mut self, identity: &TableHistory, id: u64) {
@@ -807,7 +902,8 @@ impl WriteCreditState {
         credit_needed: u64,
         phase: &'static str,
     ) -> Result<Immediate, EngineError> {
-        let table_limit = self.check_write_credit(identity, credit_needed, phase)?;
+        let table_limit =
+            self.check_write_credit(identity, Some(credit_needed), CreditScope::Admission, phase)?;
         self.expire_waiters(charges, self.now());
         if self.has_waiters(identity)
             || !claims_fit(charges, claims)
@@ -819,28 +915,32 @@ impl WriteCreditState {
         Ok(Immediate::Granted)
     }
 
-    fn check_write_credit(
+    /// A missing total means the requested history charges overflowed u64.
+    pub(super) fn check_write_credit(
         &self,
         identity: &TableHistory,
-        credit_needed: u64,
+        credit_needed: Option<u64>,
+        scope: CreditScope,
         phase: &'static str,
     ) -> Result<u64, EngineError> {
         if !self.enabled {
             return Ok(u64::MAX);
         }
+        // A sealed history stays registered while accepted leases pin credit.
+        // They may settle immediately, but enqueue_waiter still rejects waits.
         let table = self
             .tables
             .get(identity)
-            .filter(|t| !t.closed)
+            .filter(|t| !t.closed || matches!(scope, CreditScope::Retained))
             .ok_or(EngineError::Closed)?;
         let table_max = table.exclusive_limit + self.floating_limit;
-        if credit_needed > table_max {
-            let available = self.table_available(identity);
+        if credit_needed.is_none_or(|needed| needed > table_max) {
+            let available = table.available(self.float_avail(), self.headroom());
             return Err(EngineError::ReservationRejected(Arc::new(
                 ResourceRejection {
                     dimension: "write credit",
                     history: Some(identity.clone()),
-                    required: credit_needed,
+                    required: credit_needed.unwrap_or(u64::MAX),
                     available,
                     limit: table_max,
                     phase,
@@ -930,9 +1030,12 @@ pub(crate) fn admit_write(
         &mut tx,
         ledger,
         identity,
-        credit_needed,
         WaitKind::Admission(raw_bytes),
-        claims,
+        WaitClaims {
+            credit_needed,
+            funded_source: Vec::new(),
+            claims,
+        },
         timeout,
     )?;
     Ok(WriteAdmission::Wait { waiter })

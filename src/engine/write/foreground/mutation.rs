@@ -23,6 +23,7 @@ use crate::query::{
     Increment, MutationField, MutationMatches, MutationProjection, MutationRows, QuerySnapshot,
     Visibility,
 };
+use crate::resources::write_credit::{GrowthTier, WriteCreditWaiter};
 use crate::wal::{CommitBody, DataInput, Mutation, MutationKind, PutPayload};
 use crate::write::failed;
 
@@ -315,7 +316,7 @@ struct Attempt {
     base_rows: u64,
 }
 
-type Growth = Box<crate::resources::write_credit::WriteCreditWaiter>;
+type Growth = Box<WriteCreditWaiter>;
 
 pub(super) enum Deferred {
     Lookup(Box<PrefetchedMutation>),
@@ -492,10 +493,10 @@ fn materialize(
     let config = &table.service.config;
     let queue_wait = timing.queue_wait(attempt.started);
     let is_patch = matches!(found.matches, MutationMatches::Patch { .. });
-    let growth_timeout = if matches!(found.matches, MutationMatches::Update { .. }) {
-        config.write.admission_timeout
-    } else {
+    let growth_timeout = if matches!(found.matches, MutationMatches::Delete(_)) {
         Duration::ZERO
+    } else {
+        config.write.admission_timeout
     };
     let mut path_effect = None;
     let (batch, mutations, effect_digest, index_cost) = match found.matches {
@@ -737,21 +738,6 @@ fn materialize(
             resource: "mutation Q workspace",
         });
     }
-    let growth = {
-        let lease = &accepted.lease;
-        #[cfg(test)]
-        if !is_patch {
-            *table.hooks.mutation_credit.lock().unwrap() = Some([
-                lease.amount("raw retained"),
-                lease.amount("Q retained"),
-                raw,
-                state,
-            ]);
-        }
-        crate::resources::write_credit::resize_retained(lease, raw, state, growth_timeout)?
-            .map(Box::new)
-    };
-    accepted.q_workspace.store(workspace, Ordering::Release);
     let encode = if is_patch {
         PutPayload::patch
     } else {
@@ -775,6 +761,19 @@ fn materialize(
     )
     .map_err(wal_rejected)?;
     let size_hint = payload.size_hint().map_err(wal_rejected)?;
+    #[cfg(test)]
+    if !is_patch {
+        *table.hooks.mutation_credit.lock().unwrap() = Some([
+            accepted.lease.amount("raw retained"),
+            accepted.lease.amount("Q retained"),
+            raw,
+            state,
+        ]);
+    }
+    let growth = accepted
+        .settle_retained(raw, state, GrowthTier::CommitHead, growth_timeout)?
+        .map(Box::new);
+    accepted.q_workspace.store(workspace, Ordering::Release);
     let merge_elapsed = attempt.merge_started.elapsed();
     let total_elapsed = timing.residence(attempt.started.elapsed());
     table.write_totals.record_mutation(

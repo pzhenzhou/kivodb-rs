@@ -9,6 +9,7 @@ pub(crate) mod write_credit;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use self::write_credit::CreditScope;
 use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 
@@ -543,67 +544,206 @@ impl Lease {
         let mut claims = self.claims.lock().map_err(|_| Lease::poisoned_claims())?;
         let mine = claims.as_mut_slice();
         let targets = [(dimension, amount)];
-        if let Some(short) = tx.reserve_resize(mine, &targets, phase)? {
-            return Err(EngineError::ReservationRejected(Arc::new(short)));
+        if let Resize::Transient { blocker, .. } = tx.reserve_resize(mine, &targets, phase)? {
+            return Err(EngineError::ReservationRejected(blocker));
         }
         tx.apply_resize(mine, &targets);
         Ok(())
     }
 }
 
+enum Resize {
+    Immediate,
+    Transient {
+        blocker: Arc<ResourceRejection>,
+        history: Option<TableHistory>,
+        credit_limit: u64,
+        static_fit: bool,
+    },
+}
+
+impl Claim {
+    fn rejection(
+        &self,
+        used: u64,
+        own: u64,
+        target: u64,
+        phase: &'static str,
+    ) -> ResourceRejection {
+        ResourceRejection {
+            dimension: self.key.dimension,
+            history: self.key.history.clone(),
+            required: target,
+            available: self.limit.saturating_sub(used - own),
+            limit: self.limit,
+            phase,
+        }
+    }
+}
+
+/// Keep the same diagnostic order for submission leases and merged leases.
+/// Targets are in raw then Q order. History precedes the global Q mirror.
+fn resize_claims<'a>(
+    mine: &'a [Claim],
+    targets: &'a [(&'static str, u64)],
+) -> impl Iterator<Item = (&'a Claim, u64)> {
+    targets.iter().flat_map(move |&(dimension, amount)| {
+        [true, false].into_iter().flat_map(move |local| {
+            mine.iter()
+                .filter(move |c| c.key.dimension == dimension && c.key.history.is_some() == local)
+                .map(move |c| (c, amount))
+        })
+    })
+}
+
+struct WaitClaims {
+    credit_needed: u64,
+    funded_source: Vec<Claim>,
+    claims: Vec<Claim>,
+}
+
+struct GrowthSplit {
+    base: [(&'static str, u64); 2],
+    request: WaitClaims,
+    surplus: u64,
+}
+
+/// A transfer has one shrinking and one growing dimension. Convert the
+/// funded part now if the destination fits, otherwise keep its original
+/// charges in the queue. Only the net increase needs new credit.
+fn split_growth(
+    mine: &[Claim],
+    targets: [(&'static str, u64); 2],
+    static_fit: bool,
+) -> GrowthSplit {
+    let mut increase = 0_u64;
+    let mut decrease = 0_u64;
+    for (claim, target) in resize_claims(mine, &targets) {
+        if write_credit::is_write_credit_key(&claim.key) {
+            increase = increase.saturating_add(target.saturating_sub(claim.amount));
+            decrease = decrease.saturating_add(claim.amount.saturating_sub(target));
+        }
+    }
+    let transfer = increase.min(decrease);
+    let eager = if static_fit { transfer } else { 0 };
+    let mut request = WaitClaims {
+        credit_needed: increase - transfer,
+        funded_source: Vec::new(),
+        claims: Vec::new(),
+    };
+    let mut base = targets;
+    for (claim, target) in resize_claims(mine, &targets) {
+        if target > claim.amount {
+            let delta = target - claim.amount - eager;
+            let index = usize::from(claim.key.dimension == write_credit::Q_RETAINED);
+            base[index].1 = target - delta;
+            request.claims.push(Claim {
+                amount: delta,
+                ..claim.clone()
+            });
+        } else if target < claim.amount && transfer > eager {
+            request.funded_source.push(Claim {
+                amount: transfer - eager,
+                ..claim.clone()
+            });
+        }
+    }
+    GrowthSplit {
+        base,
+        request,
+        surplus: decrease - transfer,
+    }
+}
+
 impl Transaction<'_> {
-    /// Validate all dimensions before charging the net retained change.
-    /// Only a credit shortfall can be deferred by the write owner.
+    /// The ledger and the source claims stay locked through apply_resize.
+    /// A transient result leaves both balances unchanged for queue insertion.
     fn reserve_resize(
         &mut self,
         mine: &[Claim],
         targets: &[(&'static str, u64)],
         phase: &'static str,
-    ) -> Result<Option<ResourceRejection>, EngineError> {
+    ) -> Result<Resize, EngineError> {
         let mut history = None;
-        let mut before = 0;
-        let mut after = 0;
-        for &(dimension, amount) in targets {
-            for claim in mine.iter().filter(|c| c.key.dimension == dimension) {
-                let used = self.get(&claim.key).copied().unwrap_or(0);
-                let available = claim.limit.saturating_sub(used - claim.amount);
-                if amount > available {
-                    return Err(EngineError::ReservationRejected(Arc::new(
-                        ResourceRejection {
-                            dimension,
-                            history: claim.key.history.clone(),
-                            required: amount,
-                            available,
-                            limit: claim.limit,
-                            phase,
-                        },
-                    )));
-                }
-                if write_credit::is_write_credit_key(&claim.key) {
-                    history = claim.key.history.as_ref();
-                    before += claim.amount;
-                    after += amount;
-                }
+        let mut before = 0_u64;
+        let mut after = Some(0_u64);
+        let used = |claim: &Claim| self.get(&claim.key).copied().unwrap_or(0);
+        for (claim, amount) in resize_claims(mine, targets) {
+            if amount > claim.limit {
+                let error = claim.rejection(used(claim), claim.amount, amount, phase);
+                return Err(EngineError::ReservationRejected(Arc::new(error)));
+            }
+            if write_credit::is_write_credit_key(&claim.key) {
+                history = claim.key.history.as_ref();
+                before = before.saturating_add(claim.amount);
+                after = after.and_then(|total| total.checked_add(amount));
+            }
+        }
+        // Only a joint resize supplies the final retained total. A generic
+        // single-dimension resize stays nonblocking and can shrink on close.
+        let credit_limit = match (history, targets) {
+            (Some(id), [_, _]) => self.state.write_credit.check_write_credit(
+                id,
+                after,
+                CreditScope::Retained,
+                phase,
+            )?,
+            _ => 0,
+        };
+        for (claim, amount) in resize_claims(mine, targets) {
+            let total = used(claim);
+            if amount > claim.limit.saturating_sub(total - claim.amount) {
+                return Ok(Resize::Transient {
+                    blocker: Arc::new(claim.rejection(total, claim.amount, amount, phase)),
+                    history: history.cloned(),
+                    credit_limit,
+                    static_fit: false,
+                });
             }
         }
         if let Some(id) = history {
+            let after = after.unwrap_or(u64::MAX);
             if after < before {
                 self.state.write_credit.release_bytes(id, before - after);
             } else if after > before
                 && let Err((available, limit)) =
                     self.state.write_credit.try_charge(id, after - before)
             {
-                return Ok(Some(ResourceRejection {
-                    dimension: "write credit",
+                return Ok(Resize::Transient {
+                    blocker: Arc::new(ResourceRejection {
+                        dimension: "write credit",
+                        history: Some(id.clone()),
+                        required: after - before,
+                        available,
+                        limit,
+                        phase,
+                    }),
                     history: Some(id.clone()),
-                    required: after - before,
-                    available,
-                    limit,
-                    phase,
-                }));
+                    credit_limit,
+                    static_fit: true,
+                });
             }
         }
-        Ok(None)
+        Ok(Resize::Immediate)
+    }
+
+    fn apply_growth(
+        &mut self,
+        history: &TableHistory,
+        mine: &mut [Claim],
+        base: &[(&'static str, u64)],
+        surplus: u64,
+        funded: Option<(&'static str, u64)>,
+    ) {
+        // Detach the queue's funded bytes without changing ledger counters.
+        // Both copies of Q transfer together.
+        if let Some((source, amount)) = funded {
+            for claim in mine.iter_mut().filter(|c| c.key.dimension == source) {
+                claim.amount -= amount;
+            }
+        }
+        self.state.write_credit.release_bytes(history, surplus);
+        self.apply_resize(mine, base);
     }
 
     fn apply_resize(&mut self, mine: &mut [Claim], targets: &[(&'static str, u64)]) {

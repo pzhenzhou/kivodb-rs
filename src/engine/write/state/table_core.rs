@@ -28,11 +28,12 @@ use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Ge
 use crate::common::config::KivoConfig;
 use crate::common::identity::{CommitPoint, OperationId, TableHistory};
 use crate::common::schema::TableDef;
-use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
+use crate::domain::error::{EngineError, UnknownCause};
 use crate::domain::record::RemapDemand;
 use crate::gc;
 use crate::index::base::{OperationSource, PkSnapshot};
 use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
+use crate::resources::write_credit::{self, GrowthTier, WriteCreditWaiter};
 use crate::resources::{Lease, Ledger, ReservedPool, Retained};
 use crate::storage::analytics::{HistoryFormat, file_write};
 use crate::visibility::ReadView;
@@ -694,26 +695,39 @@ impl Accepted {
 
     pub(in crate::write) fn tighten(&self, bytes: u64) -> Result<(), EngineError> {
         let old = self.bytes.load(Ordering::Acquire);
-        if bytes > old {
-            return Err(EngineError::ReservationRejected(Arc::new(
-                ResourceRejection {
-                    dimension: "prepare model bound",
-                    history: Some(self.table.definition.identity().clone()),
-                    required: bytes,
-                    available: old,
-                    limit: old,
-                    phase: "prepare",
-                },
-            )));
+        if bytes == old {
+            return Ok(());
         }
         self.lease.resize("accepted bytes", bytes, "prepare")?;
+        let mut gate = self.table.gate.lock().map_err(|_| {
+            self.table.service.health.mark_failed();
+            failed()
+        })?;
+        if bytes < old {
+            gate.pending_bytes -= old - bytes;
+        } else {
+            let pending = gate.pending_bytes.saturating_add(bytes - old);
+            let backlog = &self.table.service.config.backlog;
+            if backlog.enabled && pending > backlog.pending_bytes {
+                // Drop subtracts the original pending bytes and releases the resized lease.
+                return Err(EngineError::Backlog {
+                    reason: "prepare accepted headroom",
+                });
+            }
+            gate.pending_bytes = pending;
+        }
         self.bytes.store(bytes, Ordering::Release);
-        self.table
-            .gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_bytes -= old - bytes;
         Ok(())
+    }
+
+    pub(in crate::write) fn settle_retained(
+        &self,
+        raw: u64,
+        state: u64,
+        tier: GrowthTier,
+        timeout: Duration,
+    ) -> Result<Option<WriteCreditWaiter>, EngineError> {
+        write_credit::resize_retained(&self.lease, raw, state, tier, timeout)
     }
 
     // Tickets can disappear before the worker ends. Only the completion owner

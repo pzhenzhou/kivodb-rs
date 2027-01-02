@@ -17,6 +17,7 @@ use super::table_core::{
 use crate::api::CommitResult;
 use crate::domain::error::{EngineError, UnknownCause};
 use crate::domain::key::KeyCodec;
+use crate::resources::write_credit::GrowthTier;
 use crate::wal::{
     AppendError, CommitBody, DataInput, EncodedPut, ExecutionError, OperationResult,
     OperationStatus, PutPayload,
@@ -41,7 +42,6 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
             };
             let owner = accepted.clone();
             let output = tokio::spawn(async move {
-                let _permit = permit;
                 #[cfg(test)]
                 owner.table.service.executors.probe.record("prepare");
                 #[cfg(test)]
@@ -118,20 +118,24 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                     .saturating_add(payload.retained_bytes())
                     .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
+                let write = &owner.table.service.config.write;
+                if scratch > write.index_workspace_bytes {
+                    return Err(EngineError::ResourceExhausted {
+                        resource: "prepare Q workspace",
+                    });
+                }
                 owner.tighten(cost)?;
-                let lease = &owner.lease;
-                if raw_cost > lease.amount("raw retained") {
-                    return Err(input::invalid("raw reservation model bound exceeded"));
-                }
-                lease.resize("raw retained", raw_cost, "prepare")?;
-                if state > lease.amount("Q retained")
-                    || scratch > owner.q_workspace.load(Ordering::Acquire)
-                {
-                    return Err(input::invalid("Q reservation model bound exceeded"));
-                }
-                lease.resize("Q retained", state, "encoded keys")?;
-                owner.q_workspace.store(scratch, Ordering::Release);
                 sample.ipc = now.elapsed().saturating_add(sizing_elapsed);
+                drop(permit);
+                if let Some(waiter) = owner.settle_retained(
+                    raw_cost,
+                    state,
+                    GrowthTier::Prepare,
+                    write.admission_timeout,
+                )? {
+                    owner.lease.merge(waiter.acquire().await?);
+                }
+                owner.q_workspace.store(scratch, Ordering::Release);
                 Ok::<_, EngineError>(Prepared {
                     accepted: owner,
                     member_cells: 0,
@@ -155,7 +159,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                         Some(sender) => {
                             // The service owns this wait. Accepted keeps both the
                             // slot and byte reservation; the CPU permit was released
-                            // by the completed preparation task. Close drains Accepted
+                            // before retained settlement. Close drains Accepted
                             // before closing this sender.
                             if sender.send(Work::Put(Box::new(prepared))).await.is_err() {
                                 accepted.fail("worker::prepare", EngineError::Closed);

@@ -172,6 +172,10 @@ impl UpdateSegment {
         self.members.charged
     }
 
+    pub(crate) fn clustered_chunks(rows: usize) -> usize {
+        rows.div_ceil(usize::from(CHUNK))
+    }
+
     /// Before lookup each action could copy a separate, already full chunk.
     pub(crate) fn member_cost(&self, rows: usize, edits: usize, path_bytes: u64) -> u64 {
         let cells = rows.saturating_mul(edits);

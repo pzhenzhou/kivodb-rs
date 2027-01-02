@@ -1,5 +1,6 @@
 use futures_util::FutureExt;
 
+use super::GrowthTier::{CommitHead, Prepare};
 use super::*;
 
 fn grant(ledger: &Arc<Ledger>, id: &TableHistory, amount: u64, raw: u64) -> Lease {
@@ -38,7 +39,7 @@ fn queued(
     waiter
 }
 
-fn held_floor() -> (Arc<Ledger>, TableHistory, TableHistory, Lease) {
+fn pair() -> (Arc<Ledger>, TableHistory, TableHistory) {
     let ledger = Arc::new(Ledger::with_write_credit(
         1,
         WriteCreditConfig::from_limits(1000, 2, 500),
@@ -46,6 +47,11 @@ fn held_floor() -> (Arc<Ledger>, TableHistory, TableHistory, Lease) {
     let (a, b) = (table_id("a"), table_id("b"));
     ledger.register_write_table(a.clone());
     ledger.register_write_table(b.clone());
+    (ledger, a, b)
+}
+
+fn held_floor() -> (Arc<Ledger>, TableHistory, TableHistory, Lease) {
+    let (ledger, a, b) = pair();
     let hold = ledger
         .reserve(&mut ledger.lock(), raw_claims(&a, 900, 1000), "held")
         .unwrap();
@@ -528,7 +534,7 @@ fn raw_growth_uses_released_q_without_an_intermediate_peak() {
     let (ledger, _, b, _hold) = held_floor();
     let lease = retained(&ledger, &b, 20, 80, 1000);
     assert!(
-        resize_retained(&lease, 80, 20, Duration::ZERO)
+        resize_retained(&lease, 80, 20, CommitHead, Duration::ZERO)
             .unwrap()
             .is_none()
     );
@@ -540,7 +546,7 @@ async fn accepted_growth_precedes_waiters_and_merges_both_q_claims() {
     let (ledger, _, b, hold) = held_floor();
     let lease = retained(&ledger, &b, 50, 50, 1000);
     let later = queued(&ledger, &b, 10, 1, 2);
-    let growth = resize_retained(&lease, 60, 70, Duration::from_secs(1))
+    let growth = resize_retained(&lease, 60, 70, CommitHead, Duration::from_secs(1))
         .unwrap()
         .unwrap();
     assert_eq!(ledger.credit_demand().unwrap().0.floating_deficit, 30);
@@ -570,7 +576,7 @@ async fn retained_growth_rechecks_global_q_and_refunds_raced_grants() {
     for outcome in [Outcome::Merge, Outcome::Unregister, Outcome::Cancel] {
         let (ledger, a, b, hold) = held_floor();
         let lease = retained(&ledger, &b, 50, 50, 70);
-        let mut growth = resize_retained(&lease, 60, 70, Duration::from_secs(1))
+        let mut growth = resize_retained(&lease, 60, 70, CommitHead, Duration::from_secs(1))
             .unwrap()
             .unwrap();
         hold.shrink(RAW_RETAINED, 880);
@@ -619,4 +625,422 @@ async fn retained_growth_rechecks_global_q_and_refunds_raced_grants() {
             assert_eq!(after.exclusive_limit, 0);
         }
     }
+}
+
+const WAIT: Duration = Duration::from_secs(1);
+
+fn bounded(ledger: &Arc<Ledger>, id: &TableHistory, raw: u64, q: u64, history_q: u64) -> Lease {
+    // Admission puts the global copy first. Growth reports history pressure first.
+    let claims = vec![
+        Claim::history(RAW_RETAINED, id, raw, 500),
+        Claim::global(Q_RETAINED, q, 500),
+        Claim::history(Q_RETAINED, id, q, history_q),
+    ];
+    ledger
+        .reserve(&mut ledger.lock(), claims, "accepted")
+        .unwrap()
+}
+
+fn balances(ledger: &Ledger, raw: u64, q: u64, waiters: usize) {
+    assert_eq!(raw_total(ledger), raw);
+    assert_eq!(ledger.used(Q_RETAINED), q);
+    let tx = ledger.lock();
+    let credit = &tx.state.write_credit;
+    assert_eq!(credit.usage.total, raw + q);
+    let mut count = 0;
+    let mut floating = 0;
+    let mut local_q = 0;
+    for (id, table) in &credit.tables {
+        let used = |dim| {
+            tx.get(&Claim::history(dim, id, 0, 0).key)
+                .copied()
+                .unwrap_or(0)
+        };
+        local_q += used(Q_RETAINED);
+        assert_eq!(
+            table.exclusive_used + table.floating_used,
+            used(RAW_RETAINED) + used(Q_RETAINED)
+        );
+        floating += table.floating_used;
+        count += table.waiters.len();
+        assert_eq!(
+            credit
+                .rr_order
+                .iter()
+                .filter(|queued| *queued == id)
+                .count(),
+            usize::from(!table.waiters.is_empty())
+        );
+    }
+    assert_eq!(
+        (local_q, floating, count),
+        (q, credit.usage.floating, waiters)
+    );
+    assert_eq!(credit.waiting_bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn funded_q_growth_returns_surplus_before_global_relief() {
+    let (ledger, a, b) = pair();
+    let other = bounded(&ledger, &b, 0, 400, 500);
+    let base = bounded(&ledger, &a, 200, 100, 500);
+    let growth = resize_retained(&base, 50, 200, CommitHead, WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(growth.credit_needed, 0);
+    assert_eq!(
+        (base.amount(RAW_RETAINED), base.amount(Q_RETAINED)),
+        (50, 100)
+    );
+    balances(&ledger, 150, 500, 1);
+    let demand = ledger.credit_demand().unwrap().0;
+    assert_eq!((demand.floating_deficit, demand.global_q_deficit), (0, 100));
+    other.shrink(Q_RETAINED, 300);
+    base.merge(growth.acquire().now_or_never().unwrap().unwrap());
+    assert_eq!(base.amount(Q_RETAINED), 200);
+    balances(&ledger, 50, 500, 0);
+    drop((base, other));
+    balances(&ledger, 0, 0, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn eager_transfer_unblocks_the_other_history_before_credit_returns() {
+    let (ledger, a, b) = pair();
+    let first = bounded(&ledger, &a, 200, 300, 500);
+    let second = bounded(&ledger, &b, 300, 200, 500);
+    let growth = resize_retained(&first, 230, 280, CommitHead, WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(growth.credit_needed, 10);
+    balances(&ledger, 520, 480, 1);
+    assert!(
+        resize_retained(&second, 280, 220, CommitHead, WAIT)
+            .unwrap()
+            .is_none()
+    );
+    balances(&ledger, 500, 500, 1);
+    drop(second);
+    first.merge(growth.acquire().now_or_never().unwrap().unwrap());
+    balances(&ledger, 230, 280, 0);
+    drop(first);
+    balances(&ledger, 0, 0, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_funded_waiter_wakes_an_earlier_blocked_history() {
+    enum Exit {
+        Grant,
+        Refuse,
+        Cancel,
+        Expire,
+        Seal,
+    }
+    for exit in [
+        Exit::Grant,
+        Exit::Refuse,
+        Exit::Cancel,
+        Exit::Expire,
+        Exit::Seal,
+    ] {
+        let (ledger, a, b) = pair();
+        let first = bounded(&ledger, &a, 100, 100, 500);
+        let hold = bounded(&ledger, &a, 300, 0, 500);
+        let second = bounded(&ledger, &b, 100, 400, 500);
+        // A lacks both raw capacity and credit. B has an equal-total transfer
+        // blocked only by the global Q bytes held by A's waiter.
+        let mut growth = resize_retained(&first, 220, 0, CommitHead, WAIT)
+            .unwrap()
+            .unwrap();
+        let next = resize_retained(&second, 50, 450, CommitHead, WAIT * 2)
+            .unwrap()
+            .unwrap();
+        balances(&ledger, 500, 500, 2);
+        assert_eq!(
+            ledger.lock().state.write_credit.rr_order,
+            [b.clone(), a.clone()]
+        );
+        let demand = ledger.credit_demand().unwrap().0;
+        assert_eq!((demand.floating_deficit, demand.global_q_deficit), (20, 50));
+        match exit {
+            Exit::Grant => {
+                hold.shrink(RAW_RETAINED, 280);
+                first.merge(growth.acquire().now_or_never().unwrap().unwrap());
+            }
+            Exit::Refuse => {
+                growth.rx.close();
+                hold.shrink(RAW_RETAINED, 280);
+                drop(growth);
+            }
+            Exit::Cancel => drop(growth),
+            Exit::Expire => {
+                time::advance(WAIT).await;
+                assert!(ledger.credit_demand().is_none());
+                assert!(matches!(
+                    growth.acquire().await,
+                    Err(EngineError::ReservationRejected(_))
+                ));
+            }
+            Exit::Seal => {
+                ledger.unregister_write_table(&a, EngineError::Closed);
+                assert!(matches!(growth.acquire().await, Err(EngineError::Closed)));
+            }
+        }
+        second.merge(
+            next.acquire()
+                .now_or_never()
+                .expect("no further release")
+                .unwrap(),
+        );
+        balances(
+            &ledger,
+            first.amount(RAW_RETAINED) + hold.amount(RAW_RETAINED) + 50,
+            450,
+            0,
+        );
+        drop((first, second, hold));
+        balances(&ledger, 0, 0, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn impossible_growth_precedes_transient_raw_pressure() {
+    for (raw, q, local, dimension, limit, required) in [
+        (501, 100, 500, RAW_RETAINED, 500, 501),
+        (450, 301, 300, Q_RETAINED, 300, 301),
+        (450, 501, 600, Q_RETAINED, 500, 501),
+        (450, 451, 500, "write credit", 900, 901),
+    ] {
+        let (ledger, a, _) = pair();
+        let base = bounded(&ledger, &a, 100, 100, local);
+        let hold = bounded(&ledger, &a, 200, 100, local);
+        let Err(EngineError::ReservationRejected(error)) =
+            resize_retained(&base, raw, q, CommitHead, WAIT)
+        else {
+            panic!("permanently impossible target was not rejected");
+        };
+        assert_eq!(
+            (error.dimension, error.limit, error.required),
+            (dimension, limit, required)
+        );
+        assert_eq!(error.history.as_ref(), (q != 501).then_some(&a));
+        assert_eq!(error.phase, "decided mutation");
+        assert_eq!(
+            (base.amount(RAW_RETAINED), base.amount(Q_RETAINED)),
+            (100, 100)
+        );
+        balances(&ledger, 300, 200, 0);
+        drop((base, hold));
+        balances(&ledger, 0, 0, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_reports_the_current_scope_and_full_target() {
+    for relieve_history in [false, true] {
+        let (ledger, a, b) = pair();
+        let base = bounded(&ledger, &a, 100, 100, 250);
+        let local = bounded(&ledger, &a, 0, 100, 250);
+        let other = bounded(&ledger, &b, 0, 300, 500);
+        let Err(EngineError::ReservationRejected(short)) =
+            resize_retained(&base, 0, 200, CommitHead, Duration::ZERO)
+        else {
+            panic!("nonblocking resize must reject");
+        };
+        assert_eq!(short.history.as_ref(), Some(&a));
+        balances(&ledger, 100, 500, 0);
+        let growth = resize_retained(&base, 0, 200, CommitHead, WAIT)
+            .unwrap()
+            .unwrap();
+        let borrowers = ledger.credit_demand().unwrap().1;
+        assert!(
+            borrowers
+                .iter()
+                .any(|t| t.identity == a && t.local_history_deficit)
+        );
+        if relieve_history {
+            // This frees enough local Q, but only half of the required global Q.
+            local.shrink(Q_RETAINED, 50);
+        }
+        time::advance(WAIT).await;
+        let Err(EngineError::ReservationRejected(error)) = growth.acquire().await else {
+            panic!("expected timed out Q growth");
+        };
+        assert_eq!(
+            (error.dimension, error.required, error.phase),
+            (Q_RETAINED, 200, "decided mutation")
+        );
+        if relieve_history {
+            assert_eq!(
+                (error.history.as_ref(), error.available, error.limit),
+                (None, 150, 500)
+            );
+        } else {
+            assert_eq!(
+                (error.history.as_ref(), error.available, error.limit),
+                (Some(&a), 150, 250)
+            );
+        }
+        balances(&ledger, 0, if relieve_history { 450 } else { 500 }, 0);
+        drop((base, local, other));
+        balances(&ledger, 0, 0, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_racing_a_grant_refunds_the_converted_claims_once() {
+    for delivered in [false, true] {
+        let (ledger, a, b) = pair();
+        let base = bounded(&ledger, &a, 100, 100, 500);
+        let other = bounded(&ledger, &b, 0, 400, 500);
+        let mut growth = resize_retained(&base, 0, 220, CommitHead, WAIT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(growth.credit_needed, 20);
+        if delivered {
+            // The timer won receive, but the grant beat cancellation to Rank 0.
+            drop(other);
+            balances(&ledger, 0, 220, 0);
+        } else {
+            time::advance(WAIT).await;
+            drop(other);
+            balances(&ledger, 0, 100, 0);
+        }
+        let EngineError::ReservationRejected(error) = growth.timeout_error() else {
+            panic!("expected initial global Q blocker");
+        };
+        assert_eq!(
+            (
+                error.dimension,
+                error.history.as_ref(),
+                error.required,
+                error.available
+            ),
+            (Q_RETAINED, None, 220, 100)
+        );
+        balances(&ledger, 0, 100, 0);
+        drop((growth, base));
+        balances(&ledger, 0, 0, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_growth_times_out_on_raw_then_credit_after_relief() {
+    for relieve_raw in [false, true] {
+        let (ledger, a, b) = pair();
+        let base = bounded(&ledger, &a, 100, 100, 500);
+        let local = bounded(&ledger, &a, 400, 0, 500);
+        let other = bounded(&ledger, &b, 400, 0, 500);
+        let growth = resize_retained(&base, 150, 150, CommitHead, WAIT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(growth.credit_needed, 100);
+        balances(&ledger, 900, 100, 1);
+        if relieve_raw {
+            local.shrink(RAW_RETAINED, 350);
+        }
+        time::advance(WAIT).await;
+        let Err(EngineError::ReservationRejected(error)) = growth.acquire().await else {
+            panic!("expected a retained growth timeout");
+        };
+        let expected = if relieve_raw {
+            ("write credit", 100, 50, 900)
+        } else {
+            (RAW_RETAINED, 150, 100, 500)
+        };
+        assert_eq!(error.history.as_ref(), Some(&a));
+        assert_eq!(
+            (
+                error.dimension,
+                error.required,
+                error.available,
+                error.limit
+            ),
+            expected
+        );
+        drop((base, local, other));
+        balances(&ledger, 0, 0, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overflow_and_closed_history_never_create_growth_waiters() {
+    let (ledger, a, b) = pair();
+    let claims = vec![
+        Claim::history(RAW_RETAINED, &a, 1, u64::MAX),
+        Claim::history(Q_RETAINED, &a, 1, u64::MAX),
+        Claim::global(Q_RETAINED, 1, u64::MAX),
+    ];
+    let base = ledger
+        .reserve(&mut ledger.lock(), claims, "accepted")
+        .unwrap();
+    assert!(
+        matches!(resize_retained(&base, u64::MAX, 1, CommitHead, WAIT),
+        Err(EngineError::ReservationRejected(error)) if error.dimension == "write credit")
+    );
+    balances(&ledger, 1, 1, 0);
+    let other = grant(&ledger, &b, 800, 1);
+    ledger.unregister_write_table(&a, EngineError::Closed);
+    assert!(matches!(
+        admit_write(&ledger, &a, raw_claims(&a, 1, 1000), 1, WAIT, "test"),
+        Err(EngineError::Closed)
+    ));
+    for (raw, q) in [(2, 0), (10, 2), (3, 4)] {
+        assert!(
+            resize_retained(&base, raw, q, CommitHead, WAIT)
+                .unwrap()
+                .is_none()
+        );
+        balances(&ledger, 800 + raw, q, 0);
+    }
+    assert!(matches!(
+        resize_retained(&base, 900, 1, CommitHead, WAIT),
+        Err(EngineError::ReservationRejected(e))
+            if e.dimension == "write credit" && e.limit == 900 && e.available == 193
+    ));
+    // The target fits the history ceiling, but another table owns the float.
+    assert!(matches!(
+        resize_retained(&base, 1, 300, CommitHead, WAIT),
+        Err(EngineError::Closed)
+    ));
+    assert_eq!((base.amount(RAW_RETAINED), base.amount(Q_RETAINED)), (3, 4));
+    balances(&ledger, 803, 4, 0);
+    drop((base, other));
+    balances(&ledger, 0, 0, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn downstream_growth_precedes_fifo_preparation_and_admission() {
+    let (ledger, _, b, hold) = held_floor();
+    let first = grant(&ledger, &b, 20, 1);
+    let head = grant(&ledger, &b, 30, 1);
+    let second = grant(&ledger, &b, 50, 1);
+    let admission = queued(&ledger, &b, 10, 1, 1);
+    let prepare_one = resize_retained(&first, 30, 0, Prepare, WAIT)
+        .unwrap()
+        .unwrap();
+    let commit = resize_retained(&head, 40, 0, CommitHead, WAIT)
+        .unwrap()
+        .unwrap();
+    let prepare_two = resize_retained(&second, 60, 0, Prepare, WAIT)
+        .unwrap()
+        .unwrap();
+    let later = queued(&ledger, &b, 10, 1, 1);
+    let mut grants = Vec::new();
+    for (i, waiter) in [commit, prepare_one, prepare_two, admission, later]
+        .into_iter()
+        .enumerate()
+    {
+        hold.shrink(RAW_RETAINED, 900 - 10 * (i as u64 + 1));
+        assert_eq!(ledger.write_credit_snapshot(&b).waiters, 4 - i);
+        grants.push(
+            waiter
+                .acquire()
+                .now_or_never()
+                .expect("wrong grant order")
+                .unwrap(),
+        );
+        assert_eq!(raw_total(&ledger), 1000);
+    }
+    drop((grants, first, head, second, hold));
+    balances(&ledger, 0, 0, 0);
 }
